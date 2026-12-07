@@ -1,0 +1,1067 @@
+//! The 60 Hz coaching engine shared by live and replay modes:
+//! beeps first (zero lag), then lap recording, live delta, radio delivery and a short
+//! `LiveState` update for the overlay.
+
+use crate::beeps::{BeepEvent, BeepPlayer, BeepScheduler};
+use crate::config::Config;
+use crate::garage61::{Garage61Client, RateLimited};
+use crate::irsdk::{IrsdkEvent, IrsdkReader, LiveSample, SessionInfo};
+use crate::nim::{can_deliver, speak_async, NimCoach, RadioCall};
+use crate::overlay::{lock, NextZoneHud, SharedState, TracePoint};
+use crate::telemetry::{
+    compare_laps, estimate_track_length_m, extract_brake_zones, load_g61_csv,
+    validate_reference_coverage, BrakeZone, LapComparison, RefLookup, Sample,
+};
+use anyhow::{anyhow, bail, Result};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Cooperative shutdown flag shared by the overlay (main thread) and the telemetry worker.
+pub type Shutdown = Arc<AtomicBool>;
+
+fn stopping(flag: &Shutdown) -> bool {
+    flag.load(Ordering::Relaxed)
+}
+
+/// Sleep up to `d`, waking early (within ~25 ms) when shutdown is requested.
+pub fn sleep_interruptible(d: Duration, flag: &Shutdown) {
+    let deadline = Instant::now() + d;
+    loop {
+        if stopping(flag) {
+            return;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(25)));
+    }
+}
+
+/// A loaded reference lap with everything derived from it.
+#[derive(Debug, Clone)]
+pub struct Reference {
+    pub samples: Arc<Vec<Sample>>,
+    pub zones: Vec<BrakeZone>,
+    pub lookup: Arc<RefLookup>,
+    pub track_length_m: f64,
+    pub source: String,
+}
+
+impl Reference {
+    pub fn from_samples(
+        samples: Vec<Sample>,
+        track_length_m: Option<f64>,
+        cfg: &Config,
+        source: &str,
+    ) -> Result<Self> {
+        validate_reference_coverage(&samples)?;
+        let len = track_length_m
+            .filter(|l| l.is_finite() && *l > 100.0)
+            .unwrap_or_else(|| estimate_track_length_m(&samples));
+        let zones = extract_brake_zones(&samples, cfg.min_brake_pct, cfg.min_gap_pct);
+        let lookup = RefLookup::build(&samples, len)
+            .ok_or_else(|| anyhow!("reference lap has too few samples"))?;
+        Ok(Reference {
+            samples: Arc::new(samples),
+            zones,
+            lookup: Arc::new(lookup),
+            track_length_m: len,
+            source: source.to_string(),
+        })
+    }
+
+    pub fn load(path: &Path, track_length_m: Option<f64>, cfg: &Config) -> Result<Self> {
+        let samples = load_g61_csv(path, cfg.sample_hz)?;
+        Self::from_samples(samples, track_length_m, cfg, &path.display().to_string())
+    }
+
+    pub fn describe(&self) -> String {
+        let mut s = format!(
+            "Reference {} | lap {:.3}s | track ~{:.0} m | {} braking zones\n",
+            self.source,
+            self.lookup.lap_time_s,
+            self.track_length_m,
+            self.zones.len()
+        );
+        for z in &self.zones {
+            s.push_str(&format!(
+                "  Zone #{:<2} {:5.1}% (~{:5.0} m) | {} | peak {:3.0}% | G{} | apex {:5.1} km/h\n",
+                z.index,
+                z.start_pct * 100.0,
+                z.start_pct * self.track_length_m,
+                if z.is_light {
+                    "LIGHT BRUSH"
+                } else {
+                    "HEAVY BRAKE"
+                },
+                z.peak_brake_pct,
+                z.target_gear,
+                z.min_speed_kmh
+            ));
+        }
+        s
+    }
+}
+
+/// Resolve the reference CSV: `--ref` > config `reference_csv` > Garage 61 cache/download
+/// for the exact iRacing `(car_id, track_id)` combo.
+pub fn resolve_reference(
+    cfg: &Config,
+    cli_ref: Option<&Path>,
+    combo: Option<(i32, i32)>,
+    track_len: Option<f64>,
+) -> Result<Reference> {
+    let path: PathBuf = if let Some(p) = cli_ref {
+        p.to_path_buf()
+    } else if let Some(p) = cfg
+        .reference_csv
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+    {
+        PathBuf::from(p)
+    } else if let Some((car_id, track_id)) = combo {
+        Garage61Client::new(&cfg.garage61_token, &cfg.cache_dir).get_reference_csv(
+            car_id,
+            track_id,
+            cfg.g61_target_rank,
+            cfg.sample_hz,
+        )?
+    } else {
+        bail!("iRacing did not report CarID/TrackID yet");
+    };
+    Reference::load(&path, track_len, cfg)
+}
+
+/// Same as `resolve_reference` but on a background thread (downloads never stall beeps).
+pub fn resolve_reference_async(
+    cfg: Config,
+    cli_ref: Option<PathBuf>,
+    combo: (i32, i32),
+    track_len: Option<f64>,
+) -> Receiver<Result<Reference>> {
+    let (tx, rx) = mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("reference".into())
+        .spawn(move || {
+            let _ = tx.send(resolve_reference(
+                &cfg,
+                cli_ref.as_deref(),
+                Some(combo),
+                track_len,
+            ));
+        });
+    if let Err(e) = spawned {
+        let (tx2, rx2) = mpsc::channel();
+        let _ = tx2.send(Err(anyhow!("could not spawn reference thread: {e}")));
+        return rx2;
+    }
+    rx
+}
+
+/// First retry delay after a failed reference lookup.
+const RETRY_BASE: Duration = Duration::from_secs(15);
+/// Retry delays double per failure up to this bound.
+const RETRY_MAX: Duration = Duration::from_secs(10 * 60);
+
+/// Bounded exponential backoff: 15 s, 30 s, 60 s, ... capped at 10 min.
+pub fn retry_backoff(failures: u32) -> Duration {
+    let shift = failures.saturating_sub(1).min(16);
+    RETRY_BASE.saturating_mul(1u32 << shift).min(RETRY_MAX)
+}
+
+/// Reference resolution state for the current iRacing combo.
+#[derive(Debug)]
+pub enum RefState {
+    /// Lookup not started yet (or due again).
+    Idle,
+    Pending(Receiver<Result<Reference>>),
+    Resolved,
+    Failed {
+        failures: u32,
+        retry_at: Instant,
+    },
+}
+
+/// Tracks which `(car_id, track_id)` is loaded and when a failed lookup may be retried.
+/// A failure never sticks: it is retried with backoff (honoring `Retry-After` on 429)
+/// and everything is forgotten when iRacing disconnects.
+#[derive(Debug)]
+pub struct ComboTracker {
+    pub key: Option<(i32, i32)>,
+    pub track_len: Option<f64>,
+    pub state: RefState,
+}
+
+impl Default for ComboTracker {
+    fn default() -> Self {
+        ComboTracker {
+            key: None,
+            track_len: None,
+            state: RefState::Idle,
+        }
+    }
+}
+
+impl ComboTracker {
+    /// New session info. Returns true when the combo changed (caller drops the old ref).
+    pub fn observe(&mut self, key: (i32, i32), track_len: Option<f64>) -> bool {
+        if self.key == Some(key) {
+            return false;
+        }
+        *self = ComboTracker {
+            key: Some(key),
+            track_len,
+            state: RefState::Idle,
+        };
+        true
+    }
+
+    /// Forget everything (iRacing disconnected).
+    pub fn reset(&mut self) {
+        *self = ComboTracker::default();
+    }
+
+    /// Should a lookup be started now?
+    pub fn due(&self, now: Instant) -> bool {
+        self.key.is_some()
+            && match self.state {
+                RefState::Idle => true,
+                RefState::Failed { retry_at, .. } => now >= retry_at,
+                RefState::Pending(_) | RefState::Resolved => false,
+            }
+    }
+
+    /// Record a failed lookup; returns the wait before the next attempt.
+    pub fn failed(&mut self, err: &anyhow::Error, now: Instant) -> Duration {
+        let failures = match self.state {
+            RefState::Failed { failures, .. } => failures + 1,
+            _ => 1,
+        };
+        let mut wait = retry_backoff(failures);
+        if let Some(RateLimited(ra)) = err.downcast_ref::<RateLimited>() {
+            wait = wait.max(*ra);
+        }
+        self.state = RefState::Failed {
+            failures,
+            retry_at: now + wait,
+        };
+        wait
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct EngineOptions {
+    /// Play audio cues.
+    pub audio: bool,
+    /// Generate radio calls after each lap.
+    pub radio: bool,
+    /// Speak radio calls (Windows TTS).
+    pub tts: bool,
+    /// Print cues/comparisons to the console.
+    pub log: bool,
+    /// Generate radio calls synchronously and deliver immediately (CLI replay).
+    pub headless: bool,
+}
+
+pub struct CoachEngine {
+    cfg: Config,
+    opts: EngineOptions,
+    state: SharedState,
+    player: BeepPlayer,
+    scheduler: Option<BeepScheduler>,
+    reference: Option<Reference>,
+    nim: NimCoach,
+    radio_tx: Sender<RadioCall>,
+    radio_rx: Receiver<RadioCall>,
+    pending_radio: Option<String>,
+    /// Bumped on every session/reference change or disconnect.
+    session_gen: u64,
+    /// Bumped on every lap start or lap reset. Radio calls are only delivered during the
+    /// lap they were made for (tagged `(session_gen, lap_seq)`).
+    lap_seq: u64,
+    lap_buf: Vec<Sample>,
+    lap_start: Option<f64>,
+    lap_valid: bool,
+    last_pct: Option<f32>,
+    last_time: f64,
+    wraps: i64,
+    pub last_comparison: Option<LapComparison>,
+    pub cues_fired: usize,
+}
+
+impl CoachEngine {
+    pub fn new(cfg: Config, opts: EngineOptions, state: SharedState) -> Self {
+        let (radio_tx, radio_rx) = mpsc::channel();
+        let nim = NimCoach::new(&cfg.nvidia_nim_api_key, &cfg.nvidia_nim_model);
+        {
+            let mut st = lock(&state);
+            st.trace_seconds = f64::from(cfg.overlay.trace_seconds);
+        }
+        CoachEngine {
+            player: BeepPlayer::new(opts.audio && cfg.enable_beeps),
+            cfg,
+            opts,
+            state,
+            scheduler: None,
+            reference: None,
+            nim,
+            radio_tx,
+            radio_rx,
+            pending_radio: None,
+            session_gen: 0,
+            lap_seq: 0,
+            lap_buf: Vec::with_capacity(8192),
+            lap_start: None,
+            lap_valid: false,
+            last_pct: None,
+            last_time: 0.0,
+            wraps: 0,
+            last_comparison: None,
+            cues_fired: 0,
+        }
+    }
+
+    pub fn reference(&self) -> Option<&Reference> {
+        self.reference.as_ref()
+    }
+
+    pub fn set_reference(&mut self, r: Option<Reference>) {
+        self.new_session_gen();
+        self.scheduler = r.as_ref().map(|r| {
+            BeepScheduler::new(
+                &r.zones,
+                r.track_length_m,
+                f64::from(self.cfg.brake_offset_m),
+                self.cfg.include_light_zones,
+            )
+        });
+        {
+            let mut st = lock(&self.state);
+            st.reference = r.as_ref().map(|r| r.lookup.clone());
+            st.zones = Arc::new(r.as_ref().map(|r| r.zones.clone()).unwrap_or_default());
+            st.track_length_m = r.as_ref().map(|r| r.track_length_m).unwrap_or(0.0);
+            if r.is_none() {
+                st.next_zone = None;
+                st.delta_s = None;
+            }
+        }
+        self.reference = r;
+    }
+
+    pub fn set_status(&self, status: &str, connected: bool) {
+        let mut st = lock(&self.state);
+        st.status = status.to_string();
+        st.connected = connected;
+    }
+
+    pub fn set_session(&self, si: &SessionInfo) {
+        let mut st = lock(&self.state);
+        st.track = si.track_display_name.clone();
+        st.car = si.car_screen_name.clone();
+    }
+
+    /// Lost the sim: forget lap progress, countdown state and queued radio calls.
+    pub fn disconnected(&mut self, msg: &str) {
+        self.new_session_gen();
+        self.reset_lap_tracking();
+        let mut st = lock(&self.state);
+        st.status = msg.to_string();
+        st.connected = false;
+        st.delta_s = None;
+        st.next_zone = None;
+        st.trace.clear();
+    }
+
+    /// Invalidate every radio call made for an earlier session.
+    fn new_session_gen(&mut self) {
+        self.session_gen += 1;
+        self.pending_radio = None;
+    }
+
+    /// A new lap (or a reset of the current one): calls for earlier laps are stale.
+    fn new_lap_seq(&mut self) {
+        self.lap_seq += 1;
+        self.pending_radio = None;
+    }
+
+    fn reset_lap_tracking(&mut self) {
+        if self.last_pct.is_some() || self.lap_start.is_some() {
+            self.new_lap_seq();
+        }
+        self.lap_buf.clear();
+        self.lap_start = None;
+        self.lap_valid = false;
+        self.last_pct = None;
+        if let Some(s) = &mut self.scheduler {
+            s.reset();
+        }
+    }
+
+    fn track_len(&self) -> f64 {
+        self.reference
+            .as_ref()
+            .map(|r| r.track_length_m)
+            .unwrap_or(3000.0)
+    }
+
+    /// Process one 60 Hz telemetry frame. Returns the cue that was played, if any.
+    pub fn tick(&mut self, s: &LiveSample) -> Option<BeepEvent> {
+        let pct = s.lap_dist_pct;
+        if !pct.is_finite() || pct < 0.0 {
+            // iRacing reports -1 when the car is not on track (garage, replay camera...).
+            self.reset_lap_tracking();
+            return None;
+        }
+
+        // 1) Beeps first: nothing below can delay a cue.
+        let mut cue = None;
+        if let Some(sch) = &mut self.scheduler {
+            if let Some(ev) = sch.update(pct, s.speed) {
+                if !s.on_pit_road {
+                    self.player.play(ev.tone);
+                    cue = Some(ev);
+                }
+            }
+        }
+        if let Some(ev) = &cue {
+            self.cues_fired += 1;
+            if self.opts.log {
+                println!(
+                    "  [BEEP] Zone #{} ({:4.1}% | G{} | {:.0} km/h) -> {} (t={:+.2}s, {:.0} m)",
+                    ev.zone.index,
+                    ev.zone.start_pct * 100.0,
+                    ev.zone.target_gear,
+                    ev.zone.min_speed_kmh,
+                    if ev.step_s > 0.0 {
+                        format!("{:.1}s", ev.step_s)
+                    } else {
+                        ev.tone.label().to_string()
+                    },
+                    ev.time_to_brake_s,
+                    ev.dist_to_brake_m
+                );
+            }
+        }
+
+        // 2) Lap boundaries.
+        let len = self.track_len();
+        let speed = f64::from(s.speed.max(1.0));
+        match self.last_pct {
+            Some(last) if last > 0.9 && pct < 0.1 => {
+                // Interpolate the S/F crossing between the previous and this sample.
+                let to_line = 1.0 - f64::from(last);
+                let past = f64::from(pct);
+                let frac = if to_line + past > 1e-9 {
+                    to_line / (to_line + past)
+                } else {
+                    1.0
+                };
+                let dt = (s.session_time - self.last_time).max(0.0);
+                let crossing = self.last_time + frac * dt;
+                let cmp = self.finish_lap();
+                self.wraps += 1;
+                self.start_lap(crossing);
+                if let Some(cmp) = cmp {
+                    self.dispatch_radio(cmp);
+                }
+            }
+            Some(last) if (pct - last).abs() > 0.05 => {
+                // Tow / reset / teleport: this lap no longer counts.
+                self.new_lap_seq();
+                self.lap_valid = false;
+                self.lap_start = None;
+                self.lap_buf.clear();
+                if let Some(sch) = &mut self.scheduler {
+                    sch.reset();
+                }
+            }
+            None if pct < 0.02 => self.start_lap(s.session_time - f64::from(pct) * len / speed),
+            _ => {}
+        }
+        self.last_pct = Some(pct);
+        self.last_time = s.session_time;
+        if s.on_pit_road {
+            self.lap_valid = false;
+        }
+
+        // 3) Record the lap + live delta.
+        let elapsed = self.lap_start.map(|t0| s.session_time - t0);
+        if let (Some(e), true) = (elapsed, self.lap_valid) {
+            self.lap_buf.push(Sample {
+                dist: f64::from(pct),
+                speed_ms: s.speed,
+                brake: s.brake,
+                throttle: s.throttle,
+                steer_rad: s.steering_wheel_angle,
+                gear: s.gear,
+                lat_accel: s.lat_accel,
+                abs_active: s.abs_active,
+                elapsed_s: e,
+            });
+        }
+        // `elapsed_at` clamps at 1.0 (full lap time) instead of wrapping to 0.0.
+        let delta = match (elapsed, &self.reference) {
+            (Some(e), Some(r)) => Some(e - r.lookup.elapsed_at(f64::from(pct))),
+            _ => None,
+        };
+
+        // 4) Radio: accept calls for THIS session + lap only; deliver on track, on a
+        // straight, with traffic known to be clear.
+        while let Ok(call) = self.radio_rx.try_recv() {
+            if call.session_gen == self.session_gen && call.lap == self.lap_seq {
+                self.pending_radio = Some(call.text);
+            }
+        }
+        let mut delivered = None;
+        if self.pending_radio.is_some()
+            && !s.on_pit_road
+            && can_deliver(s.lat_accel, s.car_left_right, s.is_on_track)
+        {
+            delivered = self.pending_radio.take();
+            if let Some(msg) = &delivered {
+                println!("[RADIO] {msg}");
+                if self.opts.tts && self.cfg.enable_voice_coach {
+                    speak_async(msg);
+                }
+            }
+        }
+
+        let next_zone = self
+            .scheduler
+            .as_ref()
+            .and_then(|sch| sch.next_zone(pct, s.speed))
+            .map(|nz| NextZoneHud {
+                index: nz.zone.index,
+                gear: nz.zone.target_gear,
+                min_speed_kmh: nz.zone.min_speed_kmh,
+                dist_m: nz.dist_m,
+                is_light: nz.zone.is_light,
+            });
+
+        // 5) Publish to the overlay (short critical section).
+        {
+            let mut st = lock(&self.state);
+            st.connected = true;
+            st.speed_kmh = s.speed * 3.6;
+            st.delta_s = delta;
+            st.next_zone = next_zone;
+            if let Some(msg) = delivered {
+                st.radio = Some(msg);
+            }
+            if let Some(ev) = &cue {
+                st.last_cue = Some(ev.tone.label().to_string());
+            }
+            st.push_trace(TracePoint {
+                pos: self.wraps as f64 + f64::from(pct),
+                t: s.session_time,
+                brake: s.brake,
+                throttle: s.throttle,
+                speed_kmh: s.speed * 3.6,
+            });
+        }
+        cue
+    }
+
+    fn start_lap(&mut self, t0: f64) {
+        self.new_lap_seq();
+        self.lap_start = Some(t0);
+        self.lap_valid = true;
+        self.lap_buf.clear();
+    }
+
+    /// Finalize the current lap (call at the end of a replay to evaluate the last lap).
+    pub fn finish(&mut self) {
+        if let Some(cmp) = self.finish_lap() {
+            self.dispatch_radio(cmp);
+        }
+        self.lap_valid = false;
+    }
+
+    /// Evaluate the lap just completed; returns the comparison if it was a full lap.
+    fn finish_lap(&mut self) -> Option<LapComparison> {
+        let complete = self.lap_valid
+            && self.lap_buf.len() >= 200
+            && self.lap_buf.first().map(|s| s.dist < 0.03).unwrap_or(false)
+            && self.lap_buf.last().map(|s| s.dist > 0.97).unwrap_or(false);
+        if !complete {
+            return None;
+        }
+        let r = self.reference.as_ref()?;
+        let cmp = compare_laps(
+            &self.lap_buf,
+            &r.samples,
+            &r.zones,
+            r.track_length_m,
+            self.cfg.sample_hz,
+        )?;
+        lock(&self.state).last_lap_delta_s = Some(cmp.total_delta_s);
+        if self.opts.log {
+            println!(
+                "[LAP] {:.3}s vs ref {:.3}s ({:+.3}s) {}",
+                cmp.driver_lap_s,
+                cmp.ref_lap_s,
+                cmp.total_delta_s,
+                cmp.to_compact_json()
+            );
+        }
+        self.last_comparison = Some(cmp.clone());
+        Some(cmp)
+    }
+
+    /// Generate the radio call for a finished lap, tagged with the current lap so it is
+    /// dropped if another lap starts (or the session changes) before it can be spoken.
+    fn dispatch_radio(&mut self, cmp: LapComparison) {
+        if !self.opts.radio {
+            return;
+        }
+        if self.opts.headless {
+            let call = self.nim.radio_call(&cmp);
+            println!("[RADIO] {call}");
+            lock(&self.state).radio = Some(call);
+        } else {
+            self.nim
+                .radio_call_async(cmp, self.session_gen, self.lap_seq, self.radio_tx.clone());
+        }
+    }
+}
+
+/// Live iRacing loop. Runs on the engine thread until `shutdown` is set.
+pub fn run_live(
+    mut engine: CoachEngine,
+    cfg: Config,
+    cli_ref: Option<PathBuf>,
+    shutdown: Shutdown,
+) {
+    let mut reader = IrsdkReader::new();
+    let mut combo = ComboTracker::default();
+    let mut last_msg = String::new();
+    engine.set_status("waiting for iRacing...", false);
+    println!("Waiting for iRacing (start a session and get in the car)...");
+
+    while !stopping(&shutdown) {
+        let now = Instant::now();
+        if combo.due(now) {
+            if let Some(key) = combo.key {
+                combo.state = RefState::Pending(resolve_reference_async(
+                    cfg.clone(),
+                    cli_ref.clone(),
+                    key,
+                    combo.track_len,
+                ));
+            }
+        }
+        let result = match &combo.state {
+            RefState::Pending(rx) => match rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(anyhow!("reference thread died"))),
+            },
+            _ => None,
+        };
+        match result {
+            Some(Ok(r)) => {
+                print!("{}", r.describe());
+                let (track, car) = {
+                    let st = lock(&engine.state);
+                    (st.track.clone(), st.car.clone())
+                };
+                engine.set_status(&format!("LIVE {track} \u{b7} {car}"), true);
+                engine.set_reference(Some(r));
+                combo.state = RefState::Resolved;
+            }
+            Some(Err(e)) => {
+                let wait = combo.failed(&e, now);
+                eprintln!(
+                    "[REF] no reference lap: {e:#} (retrying in {}s)",
+                    wait.as_secs()
+                );
+                engine.set_status(
+                    &format!(
+                        "LIVE (no reference lap - traces only, retry in {}s)",
+                        wait.as_secs()
+                    ),
+                    true,
+                );
+            }
+            None => {}
+        }
+
+        match reader.poll(50) {
+            IrsdkEvent::Disconnected(msg) => {
+                if msg != last_msg {
+                    println!("[iRacing] {msg}");
+                    last_msg = msg.clone();
+                }
+                if combo.key.is_some() {
+                    engine.set_reference(None);
+                }
+                combo.reset();
+                engine.disconnected(&msg);
+                sleep_interruptible(Duration::from_secs(1), &shutdown);
+            }
+            IrsdkEvent::NoNewData => {}
+            IrsdkEvent::Sample {
+                sample,
+                session_info,
+            } => {
+                if let Some(si) = session_info {
+                    engine.set_session(&si);
+                    match si.combo() {
+                        Some(key) => {
+                            let len =
+                                (si.track_length_m > 100.0).then_some(f64::from(si.track_length_m));
+                            if combo.observe(key, len) {
+                                println!(
+                                    "[iRacing] {} (CarID {}) @ {} (TrackID {})",
+                                    si.car_screen_name, key.0, si.track_display_name, key.1
+                                );
+                                last_msg.clear();
+                                engine.set_reference(None);
+                                engine.set_status(
+                                    &format!(
+                                        "loading reference for {} @ {}...",
+                                        si.car_screen_name, si.track_display_name
+                                    ),
+                                    true,
+                                );
+                            }
+                        }
+                        None if combo.key.is_none() => {
+                            engine.set_status("waiting for iRacing car/track IDs...", true);
+                        }
+                        None => {}
+                    }
+                }
+                engine.tick(&sample);
+            }
+        }
+    }
+}
+
+/// Feed a recorded lap through the engine as if it were live telemetry.
+/// `realtime` paces samples on the wall clock (scaled by `speed`); `loop_forever` repeats
+/// the lap (each wrap completes a lap -> comparison -> radio call) until `shutdown`.
+pub fn run_replay(
+    engine: &mut CoachEngine,
+    lap: &[Sample],
+    realtime: bool,
+    speed: f64,
+    loop_forever: bool,
+    shutdown: &Shutdown,
+) {
+    let Some(last) = lap.last() else { return };
+    let hz = engine.cfg.sample_hz;
+    let lap_time = last.elapsed_s + 1.0 / hz;
+    let speed = if speed.is_finite() && speed > 0.0 {
+        speed
+    } else {
+        1.0
+    };
+    let start = Instant::now();
+    let mut base = 0.0;
+    let mut n: i32 = 0;
+    loop {
+        for s in lap {
+            if stopping(shutdown) {
+                return;
+            }
+            let t = base + s.elapsed_s;
+            if realtime {
+                let target = Duration::from_secs_f64(t / speed);
+                let now = start.elapsed();
+                if target > now {
+                    sleep_interruptible(target - now, shutdown);
+                }
+            }
+            engine.tick(&LiveSample {
+                session_time: t,
+                lap_dist_pct: s.dist as f32,
+                speed: s.speed_ms,
+                brake: s.brake,
+                throttle: s.throttle,
+                steering_wheel_angle: s.steer_rad,
+                gear: s.gear,
+                lat_accel: s.lat_accel,
+                lap: n,
+                car_left_right: Some(1),
+                is_on_track: true,
+                on_pit_road: false,
+                abs_active: s.abs_active,
+            });
+        }
+        if !loop_forever {
+            engine.finish();
+            return;
+        }
+        base += lap_time;
+        n += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::overlay::LiveState;
+    use crate::telemetry::testutil::synthetic_lap;
+    use std::sync::Mutex;
+
+    fn no_stop() -> Shutdown {
+        Arc::new(AtomicBool::new(false))
+    }
+
+    fn live(s: &Sample, t: f64) -> LiveSample {
+        LiveSample {
+            session_time: t,
+            lap_dist_pct: s.dist as f32,
+            speed: s.speed_ms,
+            brake: s.brake,
+            throttle: s.throttle,
+            gear: s.gear,
+            car_left_right: Some(1),
+            is_on_track: true,
+            ..Default::default()
+        }
+    }
+
+    fn engine_with(reference: &[Sample], radio: bool) -> (CoachEngine, SharedState) {
+        let cfg = Config {
+            brake_offset_m: 0.0,
+            ..Config::default()
+        };
+        let state: SharedState = Arc::new(Mutex::new(LiveState::default()));
+        let opts = EngineOptions {
+            audio: false,
+            radio,
+            tts: false,
+            log: false,
+            headless: true,
+        };
+        let mut e = CoachEngine::new(cfg.clone(), opts, state.clone());
+        let r = Reference::from_samples(reference.to_vec(), Some(3000.0), &cfg, "test").unwrap();
+        e.set_reference(Some(r));
+        (e, state)
+    }
+
+    #[test]
+    fn replay_of_reference_fires_every_cue_and_has_zero_delta() {
+        let lap = synthetic_lap(3000.0, &[(0.2, 0.9, 0.02), (0.6, 0.2, 0.01)], 1.0);
+        let (mut e, state) = engine_with(&lap, true);
+        run_replay(&mut e, &lap, false, 1.0, false, &no_stop());
+        // Heavy zone: 4 cues, light zone: 2 cues.
+        assert_eq!(e.cues_fired, 6);
+        let cmp = e.last_comparison.clone().expect("lap evaluated");
+        assert!(cmp.total_delta_s.abs() < 0.05, "{cmp:?}");
+        let st = lock(&state);
+        assert!(st.delta_s.unwrap().abs() < 0.05);
+        assert!(st.radio.is_some());
+        assert!(!st.trace.is_empty());
+        assert_eq!(st.zones.len(), 2);
+    }
+
+    #[test]
+    fn slower_replay_shows_positive_delta_and_radio_names_zone() {
+        let reference = synthetic_lap(3000.0, &[(0.2, 0.9, 0.02), (0.6, 0.9, 0.02)], 1.0);
+        let slow = synthetic_lap(3000.0, &[(0.2, 0.9, 0.02), (0.58, 0.9, 0.04)], 1.0);
+        let (mut e, state) = engine_with(&reference, true);
+        run_replay(&mut e, &slow, false, 1.0, false, &no_stop());
+        let cmp = e.last_comparison.clone().unwrap();
+        assert!(cmp.total_delta_s > 0.3, "{cmp:?}");
+        assert_eq!(cmp.worst_zones[0].zone, 2);
+        let st = lock(&state);
+        assert!(st.delta_s.unwrap() > 0.3);
+        assert!(
+            st.radio.as_deref().unwrap().starts_with("Zone 2"),
+            "{:?}",
+            st.radio
+        );
+    }
+
+    #[test]
+    fn pit_road_invalidates_lap_and_mutes_cues() {
+        let lap = synthetic_lap(3000.0, &[(0.5, 0.9, 0.02)], 1.0);
+        let (mut e, _state) = engine_with(&lap, false);
+        for (i, s) in lap.iter().enumerate() {
+            e.tick(&LiveSample {
+                session_time: i as f64 / 60.0,
+                lap_dist_pct: s.dist as f32,
+                speed: s.speed_ms,
+                on_pit_road: true,
+                car_left_right: Some(1),
+                is_on_track: true,
+                ..Default::default()
+            });
+        }
+        e.finish();
+        assert_eq!(e.cues_fired, 0);
+        assert!(e.last_comparison.is_none());
+    }
+
+    #[test]
+    fn looping_replay_wraps_and_evaluates_each_lap() {
+        let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
+        let (mut e, _state) = engine_with(&lap, false);
+        // Two passes via manual loop (run_replay with loop_forever never returns).
+        for pass in 0..2 {
+            for s in &lap {
+                e.tick(&live(s, pass as f64 * 100.0 + s.elapsed_s));
+            }
+        }
+        assert!(
+            e.last_comparison.is_some(),
+            "first lap evaluated at the S/F wrap"
+        );
+        assert_eq!(e.cues_fired, 8, "countdown repeats on the second lap");
+    }
+
+    #[test]
+    fn braking_zone_across_start_finish_gives_one_final_cue_per_lap() {
+        use crate::beeps::Tone;
+        let lap = synthetic_lap(3000.0, &[(0.5, 0.9, 0.02), (0.98, 0.9, 0.04)], 1.0);
+        let (mut e, _state) = engine_with(&lap, false);
+        assert_eq!(e.reference().unwrap().zones.len(), 2);
+        let lap_time = lap.last().unwrap().elapsed_s + 1.0 / 60.0;
+        let mut finals = Vec::new();
+        for pass in 0..3 {
+            let mut n = 0;
+            for s in &lap {
+                if let Some(ev) = e.tick(&live(s, pass as f64 * lap_time + s.elapsed_s)) {
+                    if ev.tone == Tone::BrakeNow {
+                        n += 1;
+                    }
+                }
+            }
+            finals.push(n);
+        }
+        // Zone at 0.5 and the S/F-spanning zone at 0.98 each fire exactly once per lap.
+        assert_eq!(finals, vec![2, 2, 2]);
+        assert!(e.last_comparison.is_some());
+    }
+
+    #[test]
+    fn live_delta_does_not_jump_at_the_finish_line() {
+        let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
+        let (mut e, state) = engine_with(&lap, false);
+        for s in &lap {
+            e.tick(&live(s, s.elapsed_s));
+        }
+        // iRacing can report exactly 1.0 on the last sample before the wrap.
+        let last = lap.last().unwrap();
+        let mut at_line = live(last, last.elapsed_s + 1.0 / 60.0);
+        at_line.lap_dist_pct = 1.0;
+        e.tick(&at_line);
+        let d = lock(&state).delta_s.unwrap();
+        assert!(d.abs() < 0.1, "delta at the line: {d}");
+    }
+
+    #[test]
+    fn stale_radio_calls_are_dropped_and_traffic_gates_delivery() {
+        let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
+        let (mut e, state) = engine_with(&lap, true);
+        for s in &lap[..100] {
+            e.tick(&live(s, s.elapsed_s));
+        }
+        let (gen, seq) = (e.session_gen, e.lap_seq);
+        // Call made for an older lap -> dropped.
+        e.radio_tx
+            .send(RadioCall {
+                session_gen: gen,
+                lap: seq - 1,
+                text: "old lap".into(),
+            })
+            .unwrap();
+        // Call for an older session -> dropped.
+        e.radio_tx
+            .send(RadioCall {
+                session_gen: gen - 1,
+                lap: seq,
+                text: "old session".into(),
+            })
+            .unwrap();
+        e.tick(&live(&lap[100], lap[100].elapsed_s));
+        assert!(lock(&state).radio.is_none());
+
+        // Current call, but a car alongside / unknown traffic -> held back.
+        e.radio_tx
+            .send(RadioCall {
+                session_gen: gen,
+                lap: seq,
+                text: "current".into(),
+            })
+            .unwrap();
+        let mut alongside = live(&lap[101], lap[101].elapsed_s);
+        alongside.car_left_right = Some(2);
+        e.tick(&alongside);
+        let mut unknown = live(&lap[102], lap[102].elapsed_s);
+        unknown.car_left_right = None;
+        e.tick(&unknown);
+        assert!(lock(&state).radio.is_none());
+        e.tick(&live(&lap[103], lap[103].elapsed_s));
+        assert_eq!(lock(&state).radio.as_deref(), Some("current"));
+
+        // A lap reset clears anything still pending.
+        e.radio_tx
+            .send(RadioCall {
+                session_gen: gen,
+                lap: seq,
+                text: "pending".into(),
+            })
+            .unwrap();
+        let mut corner = live(&lap[104], lap[104].elapsed_s);
+        corner.lat_accel = 15.0;
+        e.tick(&corner);
+        assert_eq!(e.pending_radio.as_deref(), Some("pending"));
+        let mut towed = live(&lap[104], lap[104].elapsed_s + 1.0);
+        towed.lap_dist_pct = 0.9;
+        e.tick(&towed);
+        assert!(e.pending_radio.is_none());
+    }
+
+    #[test]
+    fn combo_tracker_retries_with_bounded_backoff() {
+        assert_eq!(retry_backoff(1), Duration::from_secs(15));
+        assert_eq!(retry_backoff(2), Duration::from_secs(30));
+        assert_eq!(retry_backoff(40), RETRY_MAX);
+
+        let t0 = Instant::now();
+        let mut c = ComboTracker::default();
+        assert!(!c.due(t0), "no combo yet");
+        assert!(c.observe((67, 476), Some(2410.0)));
+        assert!(!c.observe((67, 476), None), "same combo");
+        assert!(c.due(t0));
+        let w1 = c.failed(&anyhow!("network down"), t0);
+        assert_eq!(w1, Duration::from_secs(15));
+        assert!(!c.due(t0 + Duration::from_secs(14)));
+        assert!(c.due(t0 + w1), "transient failures are retried");
+        let w2 = c.failed(&anyhow!(RateLimited(Duration::from_secs(300))), t0);
+        assert_eq!(w2, Duration::from_secs(300), "Retry-After honored");
+        c.state = RefState::Resolved;
+        assert!(!c.due(t0 + Duration::from_secs(3600)));
+        // Disconnect forgets everything; the same combo is resolved again afterwards.
+        c.reset();
+        assert!(c.key.is_none());
+        assert!(c.observe((67, 476), None));
+        assert!(c.due(t0));
+    }
+
+    #[test]
+    fn partial_reference_is_rejected() {
+        let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
+        let partial: Vec<Sample> = lap.iter().copied().filter(|s| s.dist < 0.7).collect();
+        let cfg = Config::default();
+        assert!(Reference::from_samples(partial, Some(3000.0), &cfg, "p").is_err());
+    }
+
+    #[test]
+    fn replay_stops_on_shutdown() {
+        let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
+        let (mut e, _state) = engine_with(&lap, false);
+        let stop: Shutdown = Arc::new(AtomicBool::new(true));
+        // loop_forever + realtime would never return without the flag.
+        run_replay(&mut e, &lap, true, 1.0, true, &stop);
+        assert_eq!(e.cues_fired, 0);
+    }
+}

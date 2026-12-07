@@ -1,0 +1,51 @@
+# Builds and tests iracing-coach.exe on Windows (MSVC) and uploads it as an artifact.
+#
+# This file assumes iracing-coach-rs/ is the repository root. If the crate lives in a
+# subfolder of a bigger repo, move this file to <repo>/.github/workflows/ and replace
+# every "." crate path below (working-directory, workspaces, artifact path) with the
+# subfolder, e.g. "iracing-coach-rs".
+name: build-windows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: .
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Stage artifact
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/iracing-coach.exe dist/
+          Copy-Item config.example.json dist/
+          Copy-Item README.md dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: iracing-coach-windows-x64
+          path: ./dist/
+          if-no-files-found: error

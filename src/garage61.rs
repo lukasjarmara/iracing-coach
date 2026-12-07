@@ -1,0 +1,459 @@
+//! Garage 61 public API client (`https://garage61.net/api/v1`) with an on-disk CSV cache.
+//!
+//! The live combo is identified by iRacing's exact numeric IDs (`CarID`, `TrackID`), which
+//! are resolved against the `platform` / `platform_id` fields of Garage 61's `/cars` and
+//! `/tracks` catalogs. Display names are never used for matching, so a different layout
+//! of the same track can't be picked by accident.
+//!
+//! Visibility: `/laps` only returns laps the token's account is allowed to see (your own
+//! laps, laps shared with your teams, and whatever else Garage 61 exposes to that account).
+//! Only laps whose telemetry can be downloaded are used.
+
+use crate::telemetry::{parse_g61_csv, validate_reference_coverage};
+use anyhow::{anyhow, bail, Context, Result};
+use serde_json::Value;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const API_BASE: &str = "https://garage61.net/api/v1";
+/// Garage 61 `platform` value for iRacing catalog entries.
+pub const PLATFORM_IRACING: &str = "iracing";
+/// Cached CSVs smaller than this are treated as broken downloads.
+const MIN_CACHE_BYTES: u64 = 1000;
+/// Hard cap on a single CSV download.
+pub const MAX_CSV_BYTES: u64 = 64 * 1024 * 1024;
+/// Download at most this many candidate laps per lookup.
+const MAX_DOWNLOAD_ATTEMPTS: usize = 3;
+/// Default wait after HTTP 429 without a usable `Retry-After`.
+const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(60);
+/// Upper bound on any server-requested wait.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
+
+/// Garage 61 asked us to slow down (HTTP 429). Carries the requested wait.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RateLimited(pub Duration);
+
+impl std::fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Garage 61 rate limit (HTTP 429), retry after {}s",
+            self.0.as_secs()
+        )
+    }
+}
+
+impl std::error::Error for RateLimited {}
+
+/// `Retry-After` seconds -> bounded wait (HTTP-date form falls back to the default).
+pub fn parse_retry_after(header: Option<&str>) -> Duration {
+    header
+        .and_then(|h| h.trim().parse::<u64>().ok())
+        .map(Duration::from_secs)
+        .unwrap_or(DEFAULT_RETRY_AFTER)
+        .clamp(Duration::from_secs(1), MAX_RETRY_AFTER)
+}
+
+/// `./cache/iracing_car_<car_id>__track_<track_id>.csv`
+pub fn cache_path(cache_dir: &Path, car_id: i32, track_id: i32) -> PathBuf {
+    cache_dir.join(format!("iracing_car_{car_id}__track_{track_id}.csv"))
+}
+
+fn items(v: &Value) -> Vec<&Value> {
+    match v
+        .get("items")
+        .and_then(Value::as_array)
+        .or_else(|| v.as_array())
+    {
+        Some(a) => a.iter().collect(),
+        None => Vec::new(),
+    }
+}
+
+fn id_string(v: &Value) -> Option<String> {
+    match v.get("id")? {
+        Value::String(s) if !s.is_empty() => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+/// First present field among `keys` (snake_case and camelCase spellings).
+fn field<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a Value> {
+    keys.iter().find_map(|k| v.get(*k).filter(|x| !x.is_null()))
+}
+
+fn as_i64(v: &Value) -> Option<i64> {
+    match v {
+        Value::Number(n) => n.as_i64(),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
+/// Resolve an iRacing numeric ID (`CarID` / `TrackID`) to the Garage 61 catalog id via the
+/// `platform` + `platform_id` fields. Errors when nothing or more than one distinct record
+/// matches: never guess a car or a track layout.
+pub fn match_platform_id(catalog: &Value, iracing_id: i32, what: &str) -> Result<String> {
+    let mut ids: Vec<String> = items(catalog)
+        .into_iter()
+        .filter(|it| {
+            field(it, &["platform"])
+                .and_then(Value::as_str)
+                .is_some_and(|p| p.eq_ignore_ascii_case(PLATFORM_IRACING))
+        })
+        .filter(|it| {
+            field(it, &["platform_id", "platformId"]).and_then(as_i64)
+                == Some(i64::from(iracing_id))
+        })
+        .filter_map(id_string)
+        .collect();
+    ids.sort();
+    ids.dedup();
+    match ids.len() {
+        0 => bail!("Garage 61 has no iRacing {what} with platform_id {iracing_id}"),
+        1 => Ok(ids.remove(0)),
+        n => bail!(
+            "Garage 61 has {n} iRacing {what}s with platform_id {iracing_id} ({}): refusing to guess",
+            ids.join(", ")
+        ),
+    }
+}
+
+fn flag(v: &Value, keys: &[&str]) -> Option<bool> {
+    field(v, keys).and_then(Value::as_bool)
+}
+
+/// Lap entries usable as a reference: clean and with downloadable telemetry. Entries that
+/// explicitly say otherwise are dropped; missing flags are tolerated (a failed download
+/// then simply moves on to the next candidate).
+pub fn usable_laps(laps: &Value) -> Vec<&Value> {
+    items(laps)
+        .into_iter()
+        .filter(|l| id_string(l).is_some())
+        .filter(|l| flag(l, &["unclean"]) != Some(true) && flag(l, &["clean"]) != Some(false))
+        .filter(|l| {
+            flag(
+                l,
+                &[
+                    "canViewTelemetry",
+                    "can_view_telemetry",
+                    "hasTelemetry",
+                    "has_telemetry",
+                ],
+            ) != Some(false)
+        })
+        .collect()
+}
+
+/// Candidate order for a 1-based `rank`: the rank-th lap first, then slower laps, then
+/// faster ones (as a last resort).
+pub fn candidate_order(len: usize, rank: usize) -> Vec<usize> {
+    if len == 0 {
+        return Vec::new();
+    }
+    let start = rank.max(1).min(len) - 1;
+    (start..len).chain((0..start).rev()).collect()
+}
+
+/// Read at most `cap` bytes; error (instead of silently truncating) when there is more.
+pub fn read_capped<R: Read>(reader: R, cap: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .context("reading lap CSV")?;
+    if bytes.len() as u64 > cap {
+        bail!("lap CSV exceeds the {} MiB limit", cap / (1024 * 1024));
+    }
+    Ok(bytes)
+}
+
+/// Parse and validate CSV bytes as a full reference lap.
+pub fn validate_csv(bytes: &[u8], hz: f64) -> Result<()> {
+    if (bytes.len() as u64) < MIN_CACHE_BYTES {
+        bail!("suspiciously small CSV ({} bytes)", bytes.len());
+    }
+    let samples = parse_g61_csv(bytes, hz)?;
+    validate_reference_coverage(&samples)
+}
+
+/// Unique sibling temp path (PID + timestamp + process-wide counter).
+fn temp_path(dest: &Path) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let name = dest
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "lap.csv".into());
+    dest.with_file_name(format!("{name}.{}.{nanos}.{n}.part", std::process::id()))
+}
+
+/// Atomically publish already-validated bytes at `dest`.
+pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    let tmp = temp_path(dest);
+    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    if let Err(e) = std::fs::rename(&tmp, dest) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("renaming to {}", dest.display()));
+    }
+    Ok(())
+}
+
+pub struct Garage61Client {
+    token: String,
+    cache_dir: PathBuf,
+    agent: ureq::Agent,
+}
+
+impl Garage61Client {
+    pub fn new(token: &str, cache_dir: impl Into<PathBuf>) -> Self {
+        Garage61Client {
+            token: token.trim().to_string(),
+            cache_dir: cache_dir.into(),
+            agent: ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(8))
+                .timeout(Duration::from_secs(30))
+                .user_agent(concat!("iracing-coach/", env!("CARGO_PKG_VERSION")))
+                .build(),
+        }
+    }
+
+    pub fn has_token(&self) -> bool {
+        !self.token.is_empty()
+    }
+
+    /// Cached, valid reference CSV for this combo. An invalid cached file (e.g. from an
+    /// older version) is removed so it can be re-downloaded.
+    pub fn cached_reference(&self, car_id: i32, track_id: i32, hz: f64) -> Option<PathBuf> {
+        let p = cache_path(&self.cache_dir, car_id, track_id);
+        let bytes = std::fs::read(&p).ok()?;
+        match validate_csv(&bytes, hz) {
+            Ok(()) => Some(p),
+            Err(e) => {
+                eprintln!("[G61] discarding invalid cached {}: {e:#}", p.display());
+                let _ = std::fs::remove_file(&p);
+                None
+            }
+        }
+    }
+
+    fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<ureq::Response> {
+        let mut req = self
+            .agent
+            .get(&format!("{API_BASE}{path}"))
+            .set("Authorization", &format!("Bearer {}", self.token))
+            .set("Accept", "application/json, text/csv");
+        for (k, v) in query {
+            req = req.query(k, v);
+        }
+        match req.call() {
+            Ok(r) => Ok(r),
+            Err(ureq::Error::Status(429, resp)) => Err(anyhow!(RateLimited(parse_retry_after(
+                resp.header("Retry-After")
+            )))),
+            Err(e) => Err(anyhow!(e)).with_context(|| format!("GET {API_BASE}{path}")),
+        }
+    }
+
+    fn get_json(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
+        self.get(path, query)?
+            .into_json::<Value>()
+            .with_context(|| format!("decoding JSON from {path}"))
+    }
+
+    /// Return a local path to a validated reference lap CSV for the exact iRacing
+    /// `(car_id, track_id)`, downloading the `target_rank`-th fastest usable lap once.
+    pub fn get_reference_csv(
+        &self,
+        car_id: i32,
+        track_id: i32,
+        target_rank: usize,
+        hz: f64,
+    ) -> Result<PathBuf> {
+        if let Some(p) = self.cached_reference(car_id, track_id, hz) {
+            return Ok(p);
+        }
+        let combo = format!("iRacing car {car_id} @ track {track_id}");
+        if !self.has_token() {
+            bail!("no Garage 61 token configured and no cached reference for {combo}");
+        }
+        let g61_car = match_platform_id(&self.get_json("/cars", &[])?, car_id, "car")?;
+        let g61_track = match_platform_id(&self.get_json("/tracks", &[])?, track_id, "track")?;
+
+        let rank = target_rank.max(1);
+        let limit = (rank + 5).max(10).to_string();
+        // Server-side `unclean=false`; usable_laps() re-checks clean + telemetry flags.
+        let laps = self.get_json(
+            "/laps",
+            &[
+                ("cars", &g61_car),
+                ("tracks", &g61_track),
+                ("unclean", "false"),
+                ("limit", &limit),
+            ],
+        )?;
+        let list = usable_laps(&laps);
+        if list.is_empty() {
+            bail!("no clean laps with telemetry visible to this Garage 61 token for {combo}");
+        }
+
+        let mut last_err = None;
+        for i in candidate_order(list.len(), rank)
+            .into_iter()
+            .take(MAX_DOWNLOAD_ATTEMPTS)
+        {
+            let Some(lap_id) = id_string(list[i]) else {
+                continue;
+            };
+            eprintln!("[G61] downloading reference lap {lap_id} for {combo}");
+            match self.download_lap(&lap_id, car_id, track_id, hz) {
+                Ok(p) => return Ok(p),
+                Err(e) if e.downcast_ref::<RateLimited>().is_some() => return Err(e),
+                Err(e) => {
+                    eprintln!("[G61] lap {lap_id} unusable: {e:#}");
+                    last_err = Some(e);
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow!("no downloadable lap for {combo}")))
+    }
+
+    fn download_lap(&self, lap_id: &str, car_id: i32, track_id: i32, hz: f64) -> Result<PathBuf> {
+        let bytes = read_capped(
+            self.get(&format!("/laps/{lap_id}/csv"), &[])?.into_reader(),
+            MAX_CSV_BYTES,
+        )?;
+        // Validate BEFORE it can land in the cache.
+        validate_csv(&bytes, hz).context("Garage 61 lap CSV is not a usable full lap")?;
+        let dest = cache_path(&self.cache_dir, car_id, track_id);
+        write_atomic(&dest, &bytes)?;
+        Ok(dest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::telemetry::testutil::{synthetic_lap, to_csv};
+    use serde_json::json;
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let d =
+            std::env::temp_dir().join(format!("iracing-coach-test-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn cache_paths_use_numeric_ids() {
+        assert_eq!(
+            cache_path(Path::new("cache"), 67, 476),
+            Path::new("cache").join("iracing_car_67__track_476.csv")
+        );
+    }
+
+    #[test]
+    fn platform_id_matching_is_exact_and_rejects_ambiguity() {
+        let tracks = json!({"items": [
+            {"id": 1, "name": "Lime Rock Park", "platform": "iracing", "platform_id": 476},
+            {"id": 2, "name": "Lime Rock Park - Chicanes", "platform": "iracing", "platform_id": 477},
+            {"id": 3, "name": "Lime Rock Park", "platform": "acc", "platform_id": 476},
+            {"id": "x9", "name": "Spa", "platform": "iRacing", "platformId": "163"},
+            {"id": 4, "name": "Dup A", "platform": "iracing", "platform_id": 500},
+            {"id": 5, "name": "Dup B", "platform": "iracing", "platform_id": 500}
+        ]});
+        assert_eq!(match_platform_id(&tracks, 476, "track").unwrap(), "1");
+        assert_eq!(match_platform_id(&tracks, 477, "track").unwrap(), "2");
+        assert_eq!(match_platform_id(&tracks, 163, "track").unwrap(), "x9");
+        assert!(match_platform_id(&tracks, 1, "track").is_err(), "no match");
+        let err = match_platform_id(&tracks, 500, "track").unwrap_err();
+        assert!(err.to_string().contains("refusing to guess"), "{err}");
+        // Bare arrays are accepted too.
+        let arr = json!([{"id": 7, "platform": "iracing", "platform_id": 67}]);
+        assert_eq!(match_platform_id(&arr, 67, "car").unwrap(), "7");
+    }
+
+    #[test]
+    fn lap_selection_skips_unusable_laps() {
+        let laps = json!({"items": [
+            {"id": "a", "canViewTelemetry": false},
+            {"id": "b", "unclean": true},
+            {"id": "c", "clean": false},
+            {"id": "d", "canViewTelemetry": true},
+            {"id": "e"},
+            {"name": "no id"}
+        ]});
+        let ids: Vec<String> = usable_laps(&laps)
+            .into_iter()
+            .filter_map(id_string)
+            .collect();
+        assert_eq!(ids, vec!["d", "e"]);
+        assert_eq!(candidate_order(5, 3), vec![2, 3, 4, 1, 0]);
+        assert_eq!(candidate_order(2, 5), vec![1, 0]);
+        assert!(candidate_order(0, 1).is_empty());
+    }
+
+    #[test]
+    fn capped_read_detects_oversize() {
+        assert_eq!(read_capped(&b"12345"[..], 5).unwrap().len(), 5);
+        assert!(read_capped(&b"123456"[..], 5).is_err());
+    }
+
+    #[test]
+    fn retry_after_is_bounded() {
+        assert_eq!(parse_retry_after(Some("120")), Duration::from_secs(120));
+        assert_eq!(parse_retry_after(None), DEFAULT_RETRY_AFTER);
+        assert_eq!(
+            parse_retry_after(Some("Wed, 21 Oct 2015 07:28:00 GMT")),
+            DEFAULT_RETRY_AFTER
+        );
+        assert_eq!(parse_retry_after(Some("999999")), MAX_RETRY_AFTER);
+        assert_eq!(parse_retry_after(Some("0")), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn cache_hit_needs_no_token_and_bad_cache_is_discarded() {
+        let dir = tmp_dir("cache");
+        let c = Garage61Client::new("", &dir);
+        assert!(c.get_reference_csv(1, 2, 5, 60.0).is_err());
+
+        let p = cache_path(&dir, 1, 2);
+        std::fs::write(&p, vec![b'x'; 2000]).unwrap();
+        assert!(c.get_reference_csv(1, 2, 5, 60.0).is_err());
+        assert!(!p.exists(), "poisoned cache entry removed");
+
+        let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
+        write_atomic(&p, to_csv(&lap).as_bytes()).unwrap();
+        assert_eq!(c.get_reference_csv(1, 2, 5, 60.0).unwrap(), p);
+        let leftovers = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .map(|e| e.path().extension().is_some_and(|x| x == "part"))
+                    .unwrap_or(false)
+            })
+            .count();
+        assert_eq!(leftovers, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_lap_csv_is_rejected_before_caching() {
+        let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
+        let partial: Vec<_> = lap.iter().copied().filter(|s| s.dist < 0.6).collect();
+        assert!(validate_csv(to_csv(&partial).as_bytes(), 60.0).is_err());
+        assert!(validate_csv(to_csv(&lap).as_bytes(), 60.0).is_ok());
+        assert_ne!(temp_path(Path::new("a.csv")), temp_path(Path::new("a.csv")));
+    }
+}

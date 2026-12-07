@@ -1,0 +1,11 @@
+//! iRacing Career Pace Coach: braking countdown beeps, a live dual-trace overlay and an
+//! optional NVIDIA NIM race engineer, driven by iRacing's 60 Hz shared memory.
+
+pub mod beeps;
+pub mod config;
+pub mod engine;
+pub mod garage61;
+pub mod irsdk;
+pub mod nim;
+pub mod overlay;
+pub mod telemetry;
