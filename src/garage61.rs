@@ -148,6 +148,16 @@ pub fn usable_laps(laps: &Value) -> Vec<&Value> {
         .collect()
 }
 
+/// Build a widening sequence of Garage 61 `age` query values so a rare combo or day-1 season
+/// gracefully falls back instead of failing completely.
+pub fn age_fallback_sequence(max_age: Option<i64>) -> Vec<Option<i64>> {
+    match max_age {
+        None | Some(0) => vec![None],
+        Some(-1) => vec![Some(-1), Some(-2), None],
+        Some(a) => vec![Some(a), None],
+    }
+}
+
 /// Candidate order for a 1-based `rank`: the rank-th lap first, then slower laps, then
 /// faster ones (as a last resort).
 pub fn candidate_order(len: usize, rank: usize) -> Vec<usize> {
@@ -273,11 +283,15 @@ impl Garage61Client {
 
     /// Return a local path to a validated reference lap CSV for the exact iRacing
     /// `(car_id, track_id)`, downloading the `target_rank`-th fastest usable lap once.
+    /// `max_age` maps directly to Garage 61's `age` param (`-1` = current season,
+    /// `-2` = last 2 seasons, positive `N` = last `N` days, `None` = all time).
+    /// When `max_age` is set and returns no usable laps, widens automatically (`-1 -> -2 -> all`).
     pub fn get_reference_csv(
         &self,
         car_id: i32,
         track_id: i32,
         target_rank: usize,
+        max_age: Option<i64>,
         hz: f64,
     ) -> Result<PathBuf> {
         if let Some(p) = self.cached_reference(car_id, track_id, hz) {
@@ -292,17 +306,28 @@ impl Garage61Client {
 
         let rank = target_rank.max(1);
         let limit = (rank + 5).max(10).to_string();
-        // Server-side `unclean=false`; usable_laps() re-checks clean + telemetry flags.
-        let laps = self.get_json(
-            "/laps",
-            &[
+
+        let mut laps_json = Value::Null;
+        for age_opt in age_fallback_sequence(max_age) {
+            let age_str = age_opt.map(|a| a.to_string());
+            let mut query: Vec<(&str, &str)> = vec![
                 ("cars", &g61_car),
                 ("tracks", &g61_track),
                 ("unclean", "false"),
                 ("limit", &limit),
-            ],
-        )?;
-        let list = usable_laps(&laps);
+            ];
+            if let Some(ref a) = age_str {
+                query.push(("age", a));
+            }
+            laps_json = self.get_json("/laps", &query)?;
+            if !usable_laps(&laps_json).is_empty() {
+                break;
+            }
+            if age_opt.is_some() {
+                eprintln!("[G61] no usable laps for {combo} with age={age_opt:?}, widening search");
+            }
+        }
+        let list = usable_laps(&laps_json);
         if list.is_empty() {
             bail!("no clean laps with telemetry visible to this Garage 61 token for {combo}");
         }
@@ -426,16 +451,16 @@ mod tests {
     fn cache_hit_needs_no_token_and_bad_cache_is_discarded() {
         let dir = tmp_dir("cache");
         let c = Garage61Client::new("", &dir);
-        assert!(c.get_reference_csv(1, 2, 5, 60.0).is_err());
+        assert!(c.get_reference_csv(1, 2, 5, Some(-1), 60.0).is_err());
 
         let p = cache_path(&dir, 1, 2);
         std::fs::write(&p, vec![b'x'; 2000]).unwrap();
-        assert!(c.get_reference_csv(1, 2, 5, 60.0).is_err());
+        assert!(c.get_reference_csv(1, 2, 5, Some(-1), 60.0).is_err());
         assert!(!p.exists(), "poisoned cache entry removed");
 
         let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
         write_atomic(&p, to_csv(&lap).as_bytes()).unwrap();
-        assert_eq!(c.get_reference_csv(1, 2, 5, 60.0).unwrap(), p);
+        assert_eq!(c.get_reference_csv(1, 2, 5, Some(-1), 60.0).unwrap(), p);
         let leftovers = std::fs::read_dir(&dir)
             .unwrap()
             .filter(|e| {
@@ -455,5 +480,16 @@ mod tests {
         assert!(validate_csv(to_csv(&partial).as_bytes(), 60.0).is_err());
         assert!(validate_csv(to_csv(&lap).as_bytes(), 60.0).is_ok());
         assert_ne!(temp_path(Path::new("a.csv")), temp_path(Path::new("a.csv")));
+    }
+
+    #[test]
+    fn age_fallback_widens_cleanly() {
+        assert_eq!(
+            age_fallback_sequence(Some(-1)),
+            vec![Some(-1), Some(-2), None]
+        );
+        assert_eq!(age_fallback_sequence(Some(30)), vec![Some(30), None]);
+        assert_eq!(age_fallback_sequence(None), vec![None]);
+        assert_eq!(age_fallback_sequence(Some(0)), vec![None]);
     }
 }

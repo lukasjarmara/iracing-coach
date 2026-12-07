@@ -49,8 +49,11 @@ pub struct Config {
     pub enable_beeps: bool,
     /// Speak radio calls with Windows text-to-speech.
     pub enable_voice_coach: bool,
-    /// Pick the N-th fastest public Garage 61 lap as reference (avoids tow/alien laps).
+    /// Pick the N-th fastest Garage 61 lap as reference (avoids freak tow/esports outliers).
     pub g61_target_rank: usize,
+    /// Maximum lap age passed to Garage 61 `GET /laps?age=...`:
+    /// `-1` = current iRacing season (default), `-2` = last 2 seasons, positive `N` = last `N` days, `null` = all time.
+    pub g61_max_age: Option<i64>,
     /// Optional local Garage 61 CSV used instead of downloading.
     pub reference_csv: Option<String>,
     pub cache_dir: String,
@@ -71,6 +74,7 @@ impl Default for Config {
             enable_beeps: true,
             enable_voice_coach: true,
             g61_target_rank: 5,
+            g61_max_age: Some(-1),
             reference_csv: None,
             cache_dir: "cache".to_string(),
             sample_hz: crate::telemetry::DEFAULT_HZ,

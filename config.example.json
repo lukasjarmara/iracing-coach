@@ -9,6 +9,7 @@
   "enable_beeps": true,
   "enable_voice_coach": true,
   "g61_target_rank": 5,
+  "g61_max_age": -1,
   "reference_csv": null,
   "cache_dir": "cache",
   "sample_hz": 60.0,

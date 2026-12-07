@@ -128,6 +128,7 @@ pub fn resolve_reference(
             car_id,
             track_id,
             cfg.g61_target_rank,
+            cfg.g61_max_age,
             cfg.sample_hz,
         )?
     } else {
