@@ -1,5 +1,5 @@
-//! Garage 61 CSV parsing, braking-zone detection, O(1) distance-indexed reference
-//! lookup and corner-by-corner lap comparison.
+//! Garage 61 CSV parsing, corner (Turn N) detection, brake / lift cue detection, O(1)
+//! distance-indexed reference lookup and turn-by-turn feet-and-hands lap comparison.
 
 use anyhow::{anyhow, Context, Result};
 use serde::Serialize;
@@ -13,7 +13,7 @@ pub const DEFAULT_HZ: f64 = 60.0;
 pub const LOOKUP_BUCKETS: usize = 1000;
 /// Brake pressure below which a braking event is considered released.
 const RELEASE_BRAKE_PCT: f32 = 4.0;
-/// Peak brake below this is a "light brush" zone.
+/// Peak brake below this is a light "brush" rather than real braking.
 const LIGHT_ZONE_PEAK_PCT: f32 = 30.0;
 
 /// One telemetry sample (reference CSV or a recorded live lap).
@@ -176,35 +176,74 @@ pub fn estimate_track_length_m(samples: &[Sample]) -> f64 {
     (total / covered).max(500.0)
 }
 
+/// What the driver should do at a cue point.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CueKind {
+    /// Real braking (peak >= 30%).
+    Brake,
+    /// Light brake brush (peak < 30%).
+    Brush,
+    /// Throttle lift without braking (`>= 90%` -> `< 80%`).
+    Lift,
+}
+
+impl CueKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            CueKind::Brake => "BRAKE",
+            CueKind::Brush => "BRUSH",
+            CueKind::Lift => "LIFT",
+        }
+    }
+}
+
+/// A brake or lift cue in the reference lap, tied to the corner (Turn N) it serves.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
-pub struct BrakeZone {
-    /// 1-based zone number in lap order.
-    pub index: usize,
-    /// LapDistPct where the reference driver starts braking.
+pub struct CornerCue {
+    /// Turn number (1-based, lap order of corner apexes from Start/Finish).
+    pub turn: usize,
+    pub kind: CueKind,
+    /// LapDistPct where the reference driver starts braking / lifting.
     pub start_pct: f64,
-    /// LapDistPct where the brake is released.
+    /// LapDistPct where the brake is released / throttle is back.
     pub end_pct: f64,
     /// 0..100
     pub peak_brake_pct: f32,
     /// Lowest gear reached in the corner.
     pub target_gear: i32,
-    /// Apex (minimum) speed.
+    /// Apex (minimum) speed. Internal only: never serialized, never spoken.
+    #[serde(skip)]
     pub min_speed_kmh: f32,
-    /// Peak < 30% brake: a light "brush" rather than a full stop.
-    pub is_light: bool,
 }
 
-/// Auto-detect braking zones: rising edge at `min_brake_pct`, release below 4%,
+impl CornerCue {
+    pub fn is_light(&self) -> bool {
+        self.kind == CueKind::Brush
+    }
+
+    pub fn is_lift(&self) -> bool {
+        self.kind == CueKind::Lift
+    }
+
+    /// "Turn 5"
+    pub fn turn_label(&self) -> String {
+        format!("Turn {}", self.turn)
+    }
+}
+
+/// Auto-detect braking events: rising edge at `min_brake_pct`, release below 4%,
 /// events separated by less than `min_gap_pct` lap distance (trail-brake taps) merge.
+/// `turn` is provisionally the event's sequence number; `build_cues` assigns real turns.
 ///
 /// The lap is treated as circular: braking that is still on at the end of the lap and
-/// already on at its start (a zone spanning Start/Finish, `1.0 -> 0.0`) is merged into
-/// ONE zone starting before the line (`end_pct < start_pct` marks such a wrapped zone).
+/// already on at its start (spanning Start/Finish, `1.0 -> 0.0`) is merged into ONE
+/// event starting before the line (`end_pct < start_pct` marks such a wrapped event).
 pub fn extract_brake_zones(
     samples: &[Sample],
     min_brake_pct: f32,
     min_gap_pct: f64,
-) -> Vec<BrakeZone> {
+) -> Vec<CornerCue> {
     let n = samples.len();
     let mut raw: Vec<(usize, usize)> = Vec::new();
     let mut in_zone = false;
@@ -263,24 +302,36 @@ pub fn extract_brake_zones(
                 .iter()
                 .map(|s| s.brake * 100.0)
                 .fold(0.0f32, f32::max);
-            let target_gear = window
-                .iter()
-                .filter(|s| s.gear > 0)
-                .map(|s| s.gear)
-                .min()
-                .unwrap_or(2);
-            let min_kmh = window.iter().map(|s| s.kmh()).fold(f32::INFINITY, f32::min);
-            BrakeZone {
-                index: k + 1,
+            let (target_gear, min_kmh) = gear_and_min_speed(&window);
+            CornerCue {
+                turn: k + 1,
+                kind: if peak < LIGHT_ZONE_PEAK_PCT {
+                    CueKind::Brush
+                } else {
+                    CueKind::Brake
+                },
                 start_pct: samples[a].dist,
                 end_pct: samples[b].dist,
                 peak_brake_pct: round1(peak),
                 target_gear,
-                min_speed_kmh: round1(if min_kmh.is_finite() { min_kmh } else { 0.0 }),
-                is_light: peak < LIGHT_ZONE_PEAK_PCT,
+                min_speed_kmh: min_kmh,
             }
         })
         .collect()
+}
+
+fn gear_and_min_speed(window: &[&Sample]) -> (i32, f32) {
+    let gear = window
+        .iter()
+        .filter(|s| s.gear > 0)
+        .map(|s| s.gear)
+        .min()
+        .unwrap_or(2);
+    let min_kmh = window.iter().map(|s| s.kmh()).fold(f32::INFINITY, f32::min);
+    (
+        gear,
+        round1(if min_kmh.is_finite() { min_kmh } else { 0.0 }),
+    )
 }
 
 /// Samples from index `a` forward up to unwrapped lap position `end` (may exceed 1.0,
@@ -291,6 +342,307 @@ fn circular_window(samples: &[Sample], a: usize, end: f64) -> Vec<&Sample> {
         w.extend(samples.iter().take_while(|s| s.dist <= end - 1.0));
     }
     w
+}
+
+// ---------------------------------------------------------------------------------------
+// Corner (Turn N) detection
+// ---------------------------------------------------------------------------------------
+
+/// Standard gravity (m/s^2).
+pub const G: f32 = 9.81;
+/// Default sustained |lateral G| that makes a corner.
+pub const DEFAULT_CORNER_MIN_LAT_G: f32 = 0.55;
+/// Centered moving-average window applied to LatAccel before thresholding.
+const CORNER_SMOOTH_S: f64 = 0.25;
+/// A corner must stay above the threshold at least this long (filters kerb spikes).
+const CORNER_MIN_DUR_S: f64 = 0.30;
+/// Ignore shallow kinks and setup movements even if they briefly pull high lateral G.
+const FAST_KINK_MIN_HEADING_RAD: f64 = 0.175;
+const FAST_KINK_MIN_SPEED_MS: f32 = 50.0;
+/// Same-direction runs closer than this are one corner (double apex).
+const CORNER_MERGE_GAP_S: f64 = 0.60;
+/// A cue belongs to the first corner whose apex lies at most this far ahead of it.
+const CUE_TO_APEX_MAX_PCT: f64 = 0.15;
+/// A lift must have a corner apex at most this far ahead (otherwise it is a gear shift).
+const LIFT_TO_APEX_MAX_PCT: f64 = 0.08;
+
+/// One corner of the reference lap, numbered in lap order.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Corner {
+    pub turn: usize,
+    pub start_pct: f64,
+    pub apex_pct: f64,
+    pub end_pct: f64,
+    /// Sign of LatAccel through the corner (+1 / -1).
+    pub direction: i8,
+    pub peak_lat_g: f32,
+    pub peak_steer_deg: f32,
+}
+
+/// Elapsed time from sample `a` forward to sample `b` (wrapping across S/F).
+fn span_s(samples: &[Sample], a: usize, b: usize) -> f64 {
+    let n = samples.len();
+    if b >= a {
+        samples[b].elapsed_s - samples[a].elapsed_s
+    } else {
+        let lap = samples[n - 1].elapsed_s - samples[0].elapsed_s + mean_dt(samples);
+        (lap - (samples[a].elapsed_s - samples[0].elapsed_s))
+            + (samples[b].elapsed_s - samples[0].elapsed_s)
+    }
+}
+
+fn mean_dt(samples: &[Sample]) -> f64 {
+    let n = samples.len();
+    if n < 2 {
+        return 1.0 / DEFAULT_HZ;
+    }
+    ((samples[n - 1].elapsed_s - samples[0].elapsed_s) / (n - 1) as f64).max(1e-4)
+}
+
+/// Auto-detect every corner from the reference lap's `LatAccel`: `|lat G| >= min_lat_g`
+/// sustained >= 0.3 s (after a 0.25 s moving average), same-direction runs closer than
+/// 0.6 s merged (double apexes), handled circularly across Start/Finish. Corners are
+/// numbered Turn 1, 2, 3... by apex position from the line.
+///
+/// Returns an empty list when the lap has no usable LatAccel channel.
+pub fn detect_corners(samples: &[Sample], min_lat_g: f32) -> Vec<Corner> {
+    let n = samples.len();
+    if n < 10 {
+        return Vec::new();
+    }
+    let lat: Vec<f32> = samples
+        .iter()
+        .map(|s| {
+            if s.lat_accel.is_finite() {
+                s.lat_accel / G
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let half = ((CORNER_SMOOTH_S / mean_dt(samples) / 2.0).round() as usize).clamp(0, n / 4);
+    let w = 2 * half + 1;
+    // Circular centered moving average via a running sum.
+    let mut smooth = vec![0f32; n];
+    let mut acc: f32 = (0..w).map(|k| lat[(k + n - half) % n]).sum();
+    for (i, out) in smooth.iter_mut().enumerate() {
+        *out = acc / w as f32;
+        acc += lat[(i + half + 1) % n] - lat[(i + n - half) % n];
+    }
+    let sign = |v: f32| -> i8 {
+        if v >= min_lat_g {
+            1
+        } else if v <= -min_lat_g {
+            -1
+        } else {
+            0
+        }
+    };
+    // Start scanning at a straight so no run straddles the scan origin.
+    let Some(origin) = (0..n).find(|&i| sign(smooth[i]) == 0) else {
+        return Vec::new(); // never below threshold (oval / bad data)
+    };
+    // Runs as (start, end, direction) sample indices in scan order.
+    let mut runs: Vec<(usize, usize, i8)> = Vec::new();
+    let mut cur: Option<(usize, usize, i8)> = None;
+    for k in 0..n {
+        let i = (origin + k) % n;
+        let d = sign(smooth[i]);
+        cur = match (cur, d) {
+            (Some((a, _, cd)), d) if d == cd => Some((a, i, cd)),
+            (Some(run), d) => {
+                runs.push(run);
+                (d != 0).then_some((i, i, d))
+            }
+            (None, 0) => None,
+            (None, d) => Some((i, i, d)),
+        };
+    }
+    if let Some(run) = cur {
+        runs.push(run);
+    }
+    // Merge same-direction runs separated by a short dip (double apex), circularly.
+    let mut merged: Vec<(usize, usize, i8)> = Vec::new();
+    for r in runs {
+        match merged.last_mut() {
+            Some(last) if last.2 == r.2 && span_s(samples, last.1, r.0) < CORNER_MERGE_GAP_S => {
+                last.1 = r.1
+            }
+            _ => merged.push(r),
+        }
+    }
+    if merged.len() >= 2 {
+        let (ta, tb, td) = merged[merged.len() - 1];
+        let (_, hb, hd) = merged[0];
+        if td == hd && span_s(samples, tb, merged[0].0) < CORNER_MERGE_GAP_S {
+            merged.pop();
+            merged[0] = (ta, hb, td);
+        }
+    }
+    let mut corners: Vec<Corner> = merged
+        .into_iter()
+        .filter(|&(a, b, _)| span_s(samples, a, b) >= CORNER_MIN_DUR_S)
+        .filter_map(|(a, b, d)| {
+            let idx: Vec<usize> = if b >= a {
+                (a..=b).collect()
+            } else {
+                (a..n).chain(0..=b).collect()
+            };
+            // Lateral acceleration / speed estimates yaw rate. Integrate over the run
+            // so a brief high-speed kink cannot outrank the first sustained corner.
+            let heading = idx
+                .windows(2)
+                .map(|w| {
+                    let yaw_rate =
+                        |i: usize| f64::from(smooth[i] * G / samples[i].speed_ms.max(1.0));
+                    0.5 * (yaw_rate(w[0]) + yaw_rate(w[1])) * span_s(samples, w[0], w[1])
+                })
+                .sum::<f64>();
+            if heading.abs() < FAST_KINK_MIN_HEADING_RAD
+                && idx
+                    .iter()
+                    .all(|&i| samples[i].speed_ms > FAST_KINK_MIN_SPEED_MS)
+            {
+                return None;
+            }
+            let apex = idx
+                .iter()
+                .copied()
+                .max_by(|&x, &y| smooth[x].abs().total_cmp(&smooth[y].abs()))
+                .unwrap_or(a);
+            let peak_steer = idx
+                .iter()
+                .map(|&i| samples[i].steer_rad.to_degrees().abs())
+                .fold(0.0f32, f32::max);
+            Some(Corner {
+                turn: 0,
+                start_pct: samples[a].dist,
+                apex_pct: samples[apex].dist,
+                end_pct: samples[b].dist,
+                direction: d,
+                peak_lat_g: round1(smooth[apex].abs() * 10.0) / 10.0,
+                peak_steer_deg: round1(peak_steer),
+            })
+        })
+        .collect();
+    corners.sort_by(|a, b| a.apex_pct.total_cmp(&b.apex_pct));
+    for (k, c) in corners.iter_mut().enumerate() {
+        c.turn = k + 1;
+    }
+    corners
+}
+
+/// The corner served by a cue starting at `pct`: the first apex ahead within
+/// `max_ahead` lap, else (when `fallback`) the circularly nearest corner.
+fn corner_for(corners: &[Corner], pct: f64, max_ahead: f64, fallback: bool) -> Option<&Corner> {
+    let ahead = corners
+        .iter()
+        .map(|c| (c, (c.apex_pct - pct).rem_euclid(1.0)))
+        .filter(|(_, d)| *d <= max_ahead)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(c, _)| c);
+    if ahead.is_some() || !fallback {
+        return ahead;
+    }
+    corners.iter().min_by(|a, b| {
+        circular_diff(a.apex_pct, pct)
+            .abs()
+            .total_cmp(&circular_diff(b.apex_pct, pct).abs())
+    })
+}
+
+/// Detect throttle lifts in the reference lap: throttle `>= 90%` dropping below 80% for
+/// at least 0.2 s (at most 4 s) with no brake `>= min_brake_pct` while lifted, and a
+/// corner apex just ahead (when corners are known; otherwise the lift must last 0.3 s).
+pub fn extract_lift_cues(
+    samples: &[Sample],
+    corners: &[Corner],
+    min_brake_pct: f32,
+) -> Vec<CornerCue> {
+    let n = samples.len();
+    let mut out = Vec::new();
+    let mut armed = false;
+    let mut i = 0;
+    while i < n {
+        let s = &samples[i];
+        if s.throttle >= 0.90 {
+            armed = true;
+            i += 1;
+            continue;
+        }
+        if !(armed && s.throttle < 0.80) {
+            i += 1;
+            continue;
+        }
+        // Lift starts at i; ends when throttle is back to >= 90% (or the lap ends).
+        let mut j = i;
+        while j + 1 < n && samples[j].throttle < 0.90 {
+            j += 1;
+        }
+        armed = false;
+        let dur = samples[j].elapsed_s - s.elapsed_s;
+        let braked = samples[i..=j]
+            .iter()
+            .any(|x| x.brake * 100.0 >= min_brake_pct);
+        let min_dur = if corners.is_empty() { 0.30 } else { 0.20 };
+        let near_corner = corners.is_empty()
+            || corner_for(corners, s.dist, LIFT_TO_APEX_MAX_PCT, false).is_some();
+        if !braked && (min_dur..=4.0).contains(&dur) && near_corner {
+            let window: Vec<&Sample> = circular_window(samples, i, samples[j].dist + 0.02);
+            let (target_gear, min_kmh) = gear_and_min_speed(&window);
+            let peak = samples[i..=j]
+                .iter()
+                .map(|x| x.brake * 100.0)
+                .fold(0.0f32, f32::max);
+            out.push(CornerCue {
+                turn: 0,
+                kind: CueKind::Lift,
+                start_pct: s.dist,
+                end_pct: samples[j].dist,
+                peak_brake_pct: round1(peak),
+                target_gear,
+                min_speed_kmh: min_kmh,
+            });
+        }
+        i = j + 1;
+    }
+    out
+}
+
+/// Every cue of the reference lap (brakes, brushes and, if `include_lifts`, lifts),
+/// in lap order, each labelled with the Turn it serves. Without corners (no LatAccel
+/// channel) the cues themselves are numbered Turn 1..N.
+pub fn build_cues(
+    samples: &[Sample],
+    corners: &[Corner],
+    min_brake_pct: f32,
+    min_gap_pct: f64,
+    include_lifts: bool,
+) -> Vec<CornerCue> {
+    let mut cues = extract_brake_zones(samples, min_brake_pct, min_gap_pct);
+    if include_lifts {
+        cues.extend(extract_lift_cues(samples, corners, min_brake_pct));
+    }
+    cues.sort_by(|a, b| a.start_pct.total_cmp(&b.start_pct));
+    if corners.is_empty() {
+        for (k, c) in cues.iter_mut().enumerate() {
+            c.turn = k + 1;
+        }
+        return cues;
+    }
+    for c in &mut cues {
+        if let Some(corner) = corner_for(corners, c.start_pct, CUE_TO_APEX_MAX_PCT, true) {
+            c.turn = corner.turn;
+        }
+    }
+    // A lift for a turn that already has a braking cue is redundant.
+    let braked_turns: Vec<usize> = cues
+        .iter()
+        .filter(|c| !c.is_lift())
+        .map(|c| c.turn)
+        .collect();
+    cues.retain(|c| !c.is_lift() || !braked_turns.contains(&c.turn));
+    cues
 }
 
 /// Minimum sane reference lap length in samples (~3.3 s at 60 Hz).
@@ -366,6 +718,8 @@ pub struct RefPoint {
     pub brake: f32,
     pub throttle: f32,
     pub speed_kmh: f32,
+    /// Steering wheel angle in degrees (sign as reported by iRacing).
+    pub steer_deg: f32,
     pub elapsed_s: f64,
 }
 
@@ -376,10 +730,12 @@ pub struct RefLookup {
     brake: Vec<f32>,
     throttle: Vec<f32>,
     speed_kmh: Vec<f32>,
+    steer_deg: Vec<f32>,
     elapsed_s: Vec<f64>,
     buckets: usize,
     pub lap_time_s: f64,
     pub max_speed_kmh: f32,
+    pub max_abs_steer_deg: f32,
 }
 
 impl RefLookup {
@@ -404,25 +760,34 @@ impl RefLookup {
             brake: Vec::with_capacity(buckets + 1),
             throttle: Vec::with_capacity(buckets + 1),
             speed_kmh: Vec::with_capacity(buckets + 1),
+            steer_deg: Vec::with_capacity(buckets + 1),
             elapsed_s: Vec::with_capacity(buckets + 1),
             buckets,
             lap_time_s: 0.0,
             max_speed_kmh: 0.0,
+            max_abs_steer_deg: 0.0,
         };
+        let deg = |s: &Sample| s.steer_rad.to_degrees();
         let mut j = 0usize;
         for b in 0..=buckets {
             let x = b as f64 / buckets as f64;
             while j + 1 < n && d[j + 1] <= x {
                 j += 1;
             }
-            let (br, th, sp, el) = if x <= d[0] {
+            let (br, th, sp, st, el) = if x <= d[0] {
                 let s = &samples[0];
                 let back = (d[0] - x) * len / (s.speed_ms.max(1.0) as f64);
-                (s.brake, s.throttle, s.kmh(), (s.elapsed_s - back).max(0.0))
+                (
+                    s.brake,
+                    s.throttle,
+                    s.kmh(),
+                    deg(s),
+                    (s.elapsed_s - back).max(0.0),
+                )
             } else if j + 1 >= n {
                 let s = &samples[n - 1];
                 let fwd = (x - d[n - 1]) * len / (s.speed_ms.max(1.0) as f64);
-                (s.brake, s.throttle, s.kmh(), s.elapsed_s + fwd)
+                (s.brake, s.throttle, s.kmh(), deg(s), s.elapsed_s + fwd)
             } else {
                 let (a, c) = (&samples[j], &samples[j + 1]);
                 let span = d[j + 1] - d[j];
@@ -436,14 +801,19 @@ impl RefLookup {
                     a.brake + (c.brake - a.brake) * ff,
                     a.throttle + (c.throttle - a.throttle) * ff,
                     a.kmh() + (c.kmh() - a.kmh()) * ff,
+                    deg(a) + (deg(c) - deg(a)) * ff,
                     a.elapsed_s + (c.elapsed_s - a.elapsed_s) * f,
                 )
             };
             t.brake.push(br);
             t.throttle.push(th);
             t.speed_kmh.push(sp);
+            t.steer_deg.push(if st.is_finite() { st } else { 0.0 });
             t.elapsed_s.push(el);
             t.max_speed_kmh = t.max_speed_kmh.max(sp);
+            if st.is_finite() {
+                t.max_abs_steer_deg = t.max_abs_steer_deg.max(st.abs());
+            }
         }
         t.lap_time_s = t.elapsed_s[buckets];
         Some(t)
@@ -459,6 +829,7 @@ impl RefLookup {
             brake: lerp(&self.brake),
             throttle: lerp(&self.throttle),
             speed_kmh: lerp(&self.speed_kmh),
+            steer_deg: lerp(&self.steer_deg),
             elapsed_s: self.elapsed_s[i] + (self.elapsed_s[i + 1] - self.elapsed_s[i]) * f,
         }
     }
@@ -484,6 +855,27 @@ impl RefLookup {
         };
         self.interp(x).elapsed_s
     }
+
+    /// Reference time to drive forward from `from_pct` to `to_pct`, wrapping across
+    /// Start/Finish (`ref_elapsed(to) - ref_elapsed(from)`, plus a lap when `to < from`).
+    /// This is what times the countdown beeps: it is independent of the live speed, so
+    /// the 0.5 s beats stay evenly spaced even while accelerating down a straight.
+    pub fn forward_time(&self, from_pct: f64, to_pct: f64) -> f64 {
+        let wrap = |v: f64| {
+            if v.is_finite() {
+                v.rem_euclid(1.0)
+            } else {
+                0.0
+            }
+        };
+        let (a, b) = (wrap(from_pct), wrap(to_pct));
+        let t = if b >= a {
+            self.elapsed_at(b) - self.elapsed_at(a)
+        } else {
+            (self.lap_time_s - self.elapsed_at(a)) + self.elapsed_at(b)
+        };
+        t.max(0.0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -491,23 +883,44 @@ pub struct WindowSummary {
     /// LapDistPct * 100 where brake first exceeds 10%, or -1.
     pub first_brake_pct: f64,
     pub peak_brake_pct: f64,
+    /// Internal only (never sent to the LLM: no speedo numbers on the radio).
+    #[serde(skip)]
     pub min_kmh: f64,
+    #[serde(skip)]
     pub exit_kmh: f64,
     pub coast_s: f64,
     pub abs_s: f64,
     pub min_gear: i32,
+    /// Peak |steering wheel angle| in the window (degrees).
+    pub peak_steer_deg: f64,
+    /// Throttle lifts after the initial pickup on corner exit.
+    pub throttle_pumps: u32,
     pub time_s: f64,
 }
 
+/// Actionable feet-and-hands differences for one Turn (driver minus reference).
 #[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct ZoneDelta {
-    pub zone: usize,
+pub struct TurnDelta {
+    pub turn: usize,
+    pub kind: CueKind,
     pub dist_pct: f64,
     pub target_gear: i32,
-    /// Positive = driver slower than reference through this zone.
+    /// Positive = driver slower than reference through this turn.
     pub time_loss_s: f64,
     /// Negative = driver braked earlier than reference, positive = later.
     pub brake_diff_m: Option<f64>,
+    /// Peak brake % difference (positive = too hard, negative = too soft).
+    pub peak_brake_diff: f64,
+    /// Extra seconds with ABS active.
+    pub abs_diff_s: f64,
+    /// Driver braked where the reference only lifted or stayed flat.
+    pub unnecessary_brake: bool,
+    /// Extra coasting (no brake, no throttle): trail brake dropped too early.
+    pub coast_diff_s: f64,
+    /// Throttle lifts after the initial pickup beyond what the reference did.
+    pub throttle_double_pumps: u32,
+    /// Peak |steer| minus reference peak |steer| (positive = over-turning).
+    pub excess_steer_deg: f64,
     pub driver: WindowSummary,
     #[serde(rename = "ref")]
     pub reference: WindowSummary,
@@ -518,8 +931,8 @@ pub struct LapComparison {
     pub driver_lap_s: f64,
     pub ref_lap_s: f64,
     pub total_delta_s: f64,
-    /// Up to 3 zones, worst first.
-    pub worst_zones: Vec<ZoneDelta>,
+    /// Up to 3 turns, worst first.
+    pub worst_turns: Vec<TurnDelta>,
 }
 
 impl LapComparison {
@@ -559,6 +972,44 @@ fn circular_segment(samples: &[Sample], d0: f64, d1: f64) -> Vec<&Sample> {
     }
 }
 
+/// Count throttle lifts (>= 20 points below the running peak) after the initial pickup
+/// (first >= 25% throttle after the last brake application in the window).
+pub fn count_throttle_pumps(seg: &[&Sample]) -> u32 {
+    let start = seg
+        .iter()
+        .rposition(|s| s.brake >= 0.05)
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let (mut picked, mut lifted) = (false, false);
+    let (mut peak, mut trough) = (0f32, 0f32);
+    let mut pumps = 0;
+    for s in &seg[start.min(seg.len())..] {
+        let t = s.throttle;
+        if !picked {
+            if t >= 0.25 {
+                picked = true;
+                peak = t;
+            }
+            continue;
+        }
+        if lifted {
+            trough = trough.min(t);
+            if t >= trough + 0.15 {
+                lifted = false;
+                peak = t;
+            }
+        } else {
+            peak = peak.max(t);
+            if peak >= 0.35 && t <= peak - 0.20 {
+                pumps += 1;
+                lifted = true;
+                trough = t;
+            }
+        }
+    }
+    pumps
+}
+
 fn summarize_window(
     samples: &[Sample],
     lookup: &RefLookup,
@@ -587,6 +1038,11 @@ fn summarize_window(
         .map(|s| s.gear)
         .min()
         .unwrap_or(0);
+    let peak_steer = seg
+        .iter()
+        .map(|s| s.steer_rad.to_degrees().abs())
+        .filter(|v| v.is_finite())
+        .fold(0.0f32, f32::max) as f64;
     Some(WindowSummary {
         first_brake_pct: first_brake.map(|d| round_to(d * 100.0, 2)).unwrap_or(-1.0),
         peak_brake_pct: round_to(peak, 1),
@@ -595,6 +1051,8 @@ fn summarize_window(
         coast_s: round_to(coast, 2),
         abs_s: round_to(abs, 2),
         min_gear,
+        peak_steer_deg: round_to(peak_steer, 1),
+        throttle_pumps: count_throttle_pumps(&seg),
         time_s: round_to(circular_time(lookup, d0, d1), 3),
     })
 }
@@ -604,38 +1062,55 @@ fn circular_diff(a: f64, b: f64) -> f64 {
     (a - b + 0.5).rem_euclid(1.0) - 0.5
 }
 
-/// Compare a driver lap with the reference lap zone by zone.
+/// Compare a driver lap with the reference lap turn by turn (one window per cue,
+/// ending before the next cue so a window never mixes two corners).
 pub fn compare_laps(
     driver: &[Sample],
     reference: &[Sample],
-    zones: &[BrakeZone],
+    cues: &[CornerCue],
     track_length_m: f64,
     hz: f64,
 ) -> Option<LapComparison> {
     let drv_lu = RefLookup::build(driver, track_length_m)?;
     let ref_lu = RefLookup::build(reference, track_length_m)?;
-    let mut diffs: Vec<ZoneDelta> = zones
+    let n = cues.len();
+    let mut diffs: Vec<TurnDelta> = cues
         .iter()
-        .filter_map(|z| {
-            // Windows are evaluated circularly, so a zone near S/F keeps its full window.
+        .enumerate()
+        .filter_map(|(i, z)| {
+            // Windows are evaluated circularly, so a cue near S/F keeps its full window.
+            let to_next = if n > 1 {
+                (cues[(i + 1) % n].start_pct - z.start_pct).rem_euclid(1.0)
+            } else {
+                1.0
+            };
             let d0 = z.start_pct - 0.025;
-            let d1 = z.start_pct + 0.10;
+            let d1 = z.start_pct + (to_next - 0.003).clamp(0.02, 0.10);
             let drv = summarize_window(driver, &drv_lu, d0, d1, hz)?;
             let rf = summarize_window(reference, &ref_lu, d0, d1, hz)?;
-            let brake_diff_m =
-                (drv.first_brake_pct >= 0.0 && rf.first_brake_pct >= 0.0).then(|| {
+            let brake_diff_m = (z.kind != CueKind::Lift
+                && drv.first_brake_pct >= 0.0
+                && rf.first_brake_pct >= 0.0)
+                .then(|| {
                     round_to(
                         circular_diff(drv.first_brake_pct / 100.0, rf.first_brake_pct / 100.0)
                             * track_length_m,
                         1,
                     )
                 });
-            Some(ZoneDelta {
-                zone: z.index,
+            Some(TurnDelta {
+                turn: z.turn,
+                kind: z.kind,
                 dist_pct: round_to(z.start_pct * 100.0, 1),
                 target_gear: z.target_gear,
                 time_loss_s: round_to(drv.time_s - rf.time_s, 3),
                 brake_diff_m,
+                peak_brake_diff: round_to(drv.peak_brake_pct - rf.peak_brake_pct, 1),
+                abs_diff_s: round_to(drv.abs_s - rf.abs_s, 2),
+                unnecessary_brake: rf.peak_brake_pct < 5.0 && drv.peak_brake_pct >= 10.0,
+                coast_diff_s: round_to(drv.coast_s - rf.coast_s, 2),
+                throttle_double_pumps: drv.throttle_pumps.saturating_sub(rf.throttle_pumps),
+                excess_steer_deg: round_to(drv.peak_steer_deg - rf.peak_steer_deg, 1),
                 driver: drv,
                 reference: rf,
             })
@@ -647,20 +1122,33 @@ pub fn compare_laps(
         driver_lap_s: round_to(drv_lu.lap_time_s, 3),
         ref_lap_s: round_to(ref_lu.lap_time_s, 3),
         total_delta_s: round_to(drv_lu.lap_time_s - ref_lu.lap_time_s, 3),
-        worst_zones: diffs,
+        worst_turns: diffs,
     })
 }
 
 /// Synthetic lap generator shared by unit tests across modules.
 #[cfg(test)]
 pub(crate) mod testutil {
-    use super::Sample;
+    use super::{Sample, G};
 
     /// A `length_m` lap at 60 Hz: 50 m/s straights, with each `(start_pct, peak, len_pct)`
-    /// zone braking at `peak` (0..1) while decelerating to 20 m/s in gear 2.
+    /// zone braking at `peak` (0..1) while decelerating to 20 m/s in gear 2, followed by
+    /// a 1.3 G corner (steering 1.2 rad) through the second half of the braking and
+    /// the first half of the exit.
     pub fn synthetic_lap(
         length_m: f64,
         zones: &[(f64, f32, f64)],
+        slow_factor: f64,
+    ) -> Vec<Sample> {
+        synthetic_lap_with_lifts(length_m, zones, &[], slow_factor)
+    }
+
+    /// Like `synthetic_lap`, plus `(start_pct, len_pct)` throttle lifts (100% -> 50%,
+    /// no brake) into a 1.0 G corner.
+    pub fn synthetic_lap_with_lifts(
+        length_m: f64,
+        zones: &[(f64, f32, f64)],
+        lifts: &[(f64, f64)],
         slow_factor: f64,
     ) -> Vec<Sample> {
         let mut out = Vec::new();
@@ -672,6 +1160,21 @@ pub(crate) mod testutil {
             let mut brake = 0.0f32;
             let mut throttle = 1.0f32;
             let mut gear = 5;
+            let mut lat = 0.0f32;
+            let mut steer = 0.0f32;
+            for &(start, len) in lifts {
+                let rel = (dist - start).rem_euclid(1.0);
+                if rel < len {
+                    speed = 50.0 - 6.0 * (rel / len) as f32;
+                    throttle = 0.5;
+                } else if rel < len + 0.01 {
+                    speed = 44.0 + 6.0 * ((rel - len) / 0.01) as f32;
+                }
+                if rel >= len * 0.3 && rel < len + 0.006 {
+                    lat = 1.0 * G;
+                    steer = 0.9;
+                }
+            }
             for &(start, peak, len) in zones {
                 // Circular, so a zone may span S/F (e.g. start 0.98, len 0.04).
                 let rel = (dist - start).rem_euclid(1.0);
@@ -686,6 +1189,10 @@ pub(crate) mod testutil {
                     throttle = 0.6;
                     gear = 3;
                 }
+                if rel >= len * 0.5 && rel < len + 0.01 {
+                    lat = 1.3 * G;
+                    steer = 1.2;
+                }
             }
             let speed = (speed as f64 / slow_factor) as f32;
             out.push(Sample {
@@ -693,9 +1200,9 @@ pub(crate) mod testutil {
                 speed_ms: speed,
                 brake,
                 throttle,
-                steer_rad: 0.0,
+                steer_rad: steer,
                 gear,
-                lat_accel: 0.0,
+                lat_accel: lat,
                 abs_active: brake > 0.9,
                 elapsed_s: t,
             });
@@ -787,20 +1294,154 @@ mod tests {
         let zones = extract_brake_zones(&lap, 12.0, 0.035);
         assert_eq!(zones.len(), 3, "{zones:?}");
         assert!((zones[0].start_pct - 0.2).abs() < 0.002);
-        assert!(!zones[0].is_light);
+        assert_eq!(zones[0].kind, CueKind::Brake);
         assert!((zones[0].peak_brake_pct - 95.0).abs() < 0.1);
         assert_eq!(zones[0].target_gear, 2);
         assert!(zones[0].min_speed_kmh < 80.0);
         assert!((zones[1].start_pct - 0.5).abs() < 0.002);
         assert!(zones[1].end_pct > 0.51, "trail-brake taps merged");
-        assert!(zones[2].is_light);
-        assert_eq!(
-            zones.iter().map(|z| z.index).collect::<Vec<_>>(),
-            vec![1, 2, 3]
-        );
+        assert!(zones[2].is_light());
+        assert_eq!(zones[2].kind, CueKind::Brush);
 
         // Raising the threshold above the brush drops it.
         assert_eq!(extract_brake_zones(&lap, 25.0, 0.035).len(), 2);
+
+        // Corners: one per braking event (the trail taps share one double-apex corner).
+        let corners = detect_corners(&lap, DEFAULT_CORNER_MIN_LAT_G);
+        assert_eq!(corners.len(), 3, "{corners:?}");
+        let cues = build_cues(&lap, &corners, 12.0, 0.035, true);
+        assert_eq!(
+            cues.iter().map(|c| c.turn).collect::<Vec<_>>(),
+            vec![1, 2, 3]
+        );
+    }
+
+    #[test]
+    fn corners_are_numbered_turn_1_2_3_in_lap_order() {
+        // 4 corners: braking at 0.15 / 0.45 / 0.90 plus a flat-out lift corner at 0.70.
+        let lap = synthetic_lap_with_lifts(
+            3000.0,
+            &[(0.15, 0.9, 0.02), (0.45, 0.9, 0.02), (0.90, 0.25, 0.01)],
+            &[(0.70, 0.01)],
+            1.0,
+        );
+        let corners = detect_corners(&lap, DEFAULT_CORNER_MIN_LAT_G);
+        assert_eq!(
+            corners.iter().map(|c| c.turn).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4],
+            "{corners:?}"
+        );
+        assert!(corners.windows(2).all(|w| w[0].apex_pct < w[1].apex_pct));
+        assert!(corners[0].apex_pct > 0.15 && corners[0].apex_pct < 0.2);
+        assert!(corners[2].apex_pct > 0.70 && corners[2].apex_pct < 0.72);
+        assert!(corners
+            .iter()
+            .all(|c| c.direction == 1 && c.peak_lat_g >= 0.9));
+        assert!((corners[0].peak_steer_deg - 1.2f32.to_degrees()).abs() < 0.2);
+
+        let cues = build_cues(&lap, &corners, 12.0, 0.035, true);
+        let got: Vec<(usize, CueKind)> = cues.iter().map(|c| (c.turn, c.kind)).collect();
+        assert_eq!(
+            got,
+            vec![
+                (1, CueKind::Brake),
+                (2, CueKind::Brake),
+                (3, CueKind::Lift),
+                (4, CueKind::Brush)
+            ]
+        );
+        assert_eq!(cues[0].turn_label(), "Turn 1");
+        // Lifts can be switched off; the remaining cues keep their real turn numbers.
+        let no_lift = build_cues(&lap, &corners, 12.0, 0.035, false);
+        assert_eq!(
+            no_lift.iter().map(|c| c.turn).collect::<Vec<_>>(),
+            vec![1, 2, 4]
+        );
+    }
+
+    #[test]
+    fn short_spikes_and_fast_kinks_are_not_corners_and_double_apexes_merge() {
+        let mut lap = synthetic_lap(3000.0, &[], 1.0);
+        let n = lap.len();
+        // 0.1 s kerb spike at 1 G: ignored.
+        for s in &mut lap[600..606] {
+            s.lat_accel = G;
+        }
+        // A brief high-G kink at the end of a fast straight turns the car by under 10°.
+        for s in &mut lap[900..945] {
+            s.speed_ms = 55.0;
+            s.lat_accel = G;
+        }
+        // Double apex: 1.0 s left, 0.3 s at 0.3 G, 1.0 s left again -> one corner.
+        for s in &mut lap[2000..2060] {
+            s.lat_accel = 1.1 * G;
+        }
+        for s in &mut lap[2060..2078] {
+            s.lat_accel = 0.3 * G;
+        }
+        for s in &mut lap[2078..2138] {
+            s.lat_accel = 1.1 * G;
+        }
+        // Esses: right then immediately left -> two corners.
+        for s in &mut lap[3000..3060] {
+            s.lat_accel = -G;
+        }
+        for s in &mut lap[3060..3120] {
+            s.lat_accel = 1.0 * G;
+        }
+        // A corner spanning Start/Finish is ONE corner, numbered last (apex before the line).
+        for s in &mut lap[n - 60..] {
+            s.lat_accel = -1.2 * G;
+        }
+        for s in &mut lap[..20] {
+            s.lat_accel = -0.7 * G;
+        }
+        let corners = detect_corners(&lap, DEFAULT_CORNER_MIN_LAT_G);
+        assert_eq!(corners.len(), 4, "{corners:?}");
+        assert_eq!(corners[0].direction, 1);
+        assert!((corners[0].start_pct - lap[2000].dist).abs() < 0.003);
+        assert!((corners[0].end_pct - lap[2137].dist).abs() < 0.003);
+        assert_eq!((corners[1].direction, corners[2].direction), (-1, 1));
+        let last = corners[3];
+        assert_eq!(last.turn, 4);
+        assert!(last.start_pct > 0.95 && last.end_pct < 0.05, "{last:?}");
+        // No LatAccel channel at all -> no corners (cues fall back to sequential turns).
+        let flat = synthetic_lap(3000.0, &[], 1.0)
+            .into_iter()
+            .map(|s| Sample {
+                lat_accel: 0.0,
+                ..s
+            })
+            .collect::<Vec<_>>();
+        assert!(detect_corners(&flat, DEFAULT_CORNER_MIN_LAT_G).is_empty());
+    }
+
+    #[test]
+    fn lift_cues_detected_without_braking() {
+        let lap = synthetic_lap_with_lifts(3000.0, &[(0.3, 0.9, 0.02)], &[(0.6, 0.01)], 1.0);
+        let corners = detect_corners(&lap, DEFAULT_CORNER_MIN_LAT_G);
+        let lifts = extract_lift_cues(&lap, &corners, 12.0);
+        assert_eq!(lifts.len(), 1, "{lifts:?}");
+        let l = lifts[0];
+        assert_eq!(l.kind, CueKind::Lift);
+        assert!((l.start_pct - 0.6).abs() < 0.002, "{l:?}");
+        assert!(l.end_pct > 0.6 && l.peak_brake_pct < 1.0);
+        // The braking zone's throttle release is NOT a lift (it brakes).
+        assert!(lifts.iter().all(|c| (c.start_pct - 0.3).abs() > 0.01));
+
+        // A 0.1 s throttle blip on a straight (gear shift) is not a lift.
+        let mut shift = synthetic_lap(3000.0, &[], 1.0);
+        for s in &mut shift[1000..1006] {
+            s.throttle = 0.3;
+        }
+        assert!(extract_lift_cues(&shift, &[], 12.0).is_empty());
+        // A long lift on a straight without any corner ahead is ignored when corners are known.
+        let mut straight = lap.clone();
+        for s in &mut straight[200..260] {
+            s.throttle = 0.5;
+        }
+        let lifts = extract_lift_cues(&straight, &corners, 12.0);
+        assert_eq!(lifts.len(), 1);
     }
 
     #[test]
@@ -811,6 +1452,7 @@ mod tests {
                 speed_ms: 10.0,
                 brake: 0.0,
                 throttle: 1.0,
+                steer_rad: 0.0,
                 elapsed_s: 0.0,
                 ..Default::default()
             },
@@ -819,6 +1461,7 @@ mod tests {
                 speed_ms: 20.0,
                 brake: 1.0,
                 throttle: 0.0,
+                steer_rad: -1.0,
                 elapsed_s: 50.0,
                 ..Default::default()
             },
@@ -836,6 +1479,8 @@ mod tests {
         assert!((p.brake - 0.5).abs() < 1e-4);
         assert!((p.throttle - 0.5).abs() < 1e-4);
         assert!((p.speed_kmh - 54.0).abs() < 0.01);
+        assert!((p.steer_deg + 0.5f32.to_degrees()).abs() < 1e-3);
+        assert!((lu.max_abs_steer_deg - 1.0f32.to_degrees()).abs() < 1e-3);
         assert!((p.elapsed_s - 25.0).abs() < 1e-6);
         assert!((lu.at(1.25).elapsed_s - 25.0).abs() < 1e-6, "wraps");
         assert!(
@@ -847,6 +1492,10 @@ mod tests {
         assert!((lu.max_speed_kmh - 72.0).abs() < 0.01);
         // Fine-grained: between bucket boundaries.
         assert!((lu.at(0.1234).elapsed_s - 12.34).abs() < 1e-6);
+        // Forward reference time, wrapping across S/F.
+        assert!((lu.forward_time(0.25, 0.5) - 25.0).abs() < 1e-6);
+        assert!((lu.forward_time(0.9, 0.1) - 20.0).abs() < 1e-6);
+        assert!((lu.forward_time(0.4, 0.4)).abs() < 1e-9);
     }
 
     #[test]
@@ -871,25 +1520,92 @@ mod tests {
         assert!(RefLookup::build(&samples[..1], 1000.0).is_none());
     }
 
+    fn ref_cues(lap: &[Sample]) -> Vec<CornerCue> {
+        let corners = detect_corners(lap, DEFAULT_CORNER_MIN_LAT_G);
+        build_cues(lap, &corners, 12.0, 0.035, true)
+    }
+
     #[test]
-    fn compare_laps_finds_the_slow_zone() {
+    fn compare_laps_finds_the_slow_turn() {
         let ref_lap = synthetic_lap(3000.0, &[(0.2, 0.9, 0.02), (0.6, 0.9, 0.02)], 1.0);
-        // Driver: identical except brakes earlier and is slower through zone 2.
+        // Driver: identical except brakes earlier and is slower through turn 2.
         let drv = synthetic_lap(3000.0, &[(0.2, 0.9, 0.02), (0.59, 0.9, 0.03)], 1.0);
-        let zones = extract_brake_zones(&ref_lap, 12.0, 0.035);
-        let cmp = compare_laps(&drv, &ref_lap, &zones, 3000.0, 60.0).unwrap();
+        let cues = ref_cues(&ref_lap);
+        let cmp = compare_laps(&drv, &ref_lap, &cues, 3000.0, 60.0).unwrap();
         assert!(cmp.total_delta_s > 0.1, "{cmp:?}");
-        let worst = &cmp.worst_zones[0];
-        assert_eq!(worst.zone, 2);
+        let worst = &cmp.worst_turns[0];
+        assert_eq!(worst.turn, 2);
         assert!(worst.time_loss_s > 0.1);
         let bd = worst.brake_diff_m.unwrap();
         assert!(bd < -20.0 && bd > -40.0, "braked ~30 m early: {bd}");
+        assert!(!worst.unnecessary_brake);
         let json = cmp.to_compact_json();
         assert!(json.contains("\"ref\":"));
-        assert!(json.contains("\"worst_zones\""));
+        assert!(json.contains("\"worst_turns\""));
+        assert!(json.contains("\"excess_steer_deg\""));
+        // No speedo numbers reach the LLM.
+        assert!(!json.contains("kmh") && !json.contains("speed"), "{json}");
+        assert!(!json.to_lowercase().contains("zone"), "{json}");
         // Identical laps -> ~zero delta.
-        let same = compare_laps(&ref_lap, &ref_lap, &zones, 3000.0, 60.0).unwrap();
+        let same = compare_laps(&ref_lap, &ref_lap, &cues, 3000.0, 60.0).unwrap();
         assert!(same.total_delta_s.abs() < 1e-6);
+    }
+
+    #[test]
+    fn compare_laps_reports_feet_and_hands_diffs() {
+        let ref_lap = synthetic_lap_with_lifts(3000.0, &[(0.3, 0.9, 0.02)], &[(0.6, 0.01)], 1.0);
+        let cues = ref_cues(&ref_lap);
+        assert_eq!(cues.len(), 2);
+        let mut drv = ref_lap.clone();
+        for s in &mut drv {
+            // Turn 2 (lift corner): driver brakes 40% instead of just lifting.
+            if (0.6..0.605).contains(&s.dist) {
+                s.brake = 0.4;
+                s.throttle = 0.0;
+            }
+            // Turn 1: over-turns by ~0.5 rad and double-pumps the throttle on exit.
+            if (0.31..0.325).contains(&s.dist) {
+                s.steer_rad = 1.7;
+            }
+            if (0.33..0.335).contains(&s.dist) {
+                s.throttle = 0.1;
+            }
+            // Turn 1: drops the trail brake early and coasts.
+            if (0.315..0.32).contains(&s.dist) {
+                s.brake = 0.0;
+                s.throttle = 0.0;
+            }
+        }
+        let cmp = compare_laps(&drv, &ref_lap, &cues, 3000.0, 60.0).unwrap();
+        let t1 = cmp.worst_turns.iter().find(|t| t.turn == 1).unwrap();
+        assert!(t1.excess_steer_deg > 25.0, "{t1:?}");
+        assert_eq!(t1.throttle_double_pumps, 1, "{t1:?}");
+        assert!(t1.coast_diff_s > 0.2, "{t1:?}");
+        assert!(!t1.unnecessary_brake);
+        let t2 = cmp.worst_turns.iter().find(|t| t.turn == 2).unwrap();
+        assert_eq!(t2.kind, CueKind::Lift);
+        assert!(t2.unnecessary_brake, "{t2:?}");
+        assert!(t2.brake_diff_m.is_none());
+        assert_eq!(t2.throttle_double_pumps, 0);
+    }
+
+    #[test]
+    fn throttle_pump_counter() {
+        let mk = |thr: &[f32]| -> Vec<Sample> {
+            thr.iter()
+                .map(|&t| Sample {
+                    throttle: t,
+                    ..Default::default()
+                })
+                .collect()
+        };
+        let count = |v: &[Sample]| count_throttle_pumps(&v.iter().collect::<Vec<_>>());
+        assert_eq!(count(&mk(&[0.0, 0.3, 0.6, 0.9, 1.0])), 0, "smooth squeeze");
+        assert_eq!(count(&mk(&[0.0, 0.5, 0.8, 0.4, 0.7, 1.0])), 1);
+        assert_eq!(count(&mk(&[0.0, 0.6, 0.2, 0.7, 0.3, 1.0])), 2);
+        let mut braking = mk(&[0.8, 0.2, 0.0, 0.0, 0.5, 1.0]);
+        braking[2].brake = 0.8;
+        assert_eq!(count(&braking), 0, "lift before braking is not a pump");
     }
 
     #[test]
@@ -902,29 +1618,32 @@ mod tests {
         let z = &zones[1];
         assert!((z.start_pct - 0.98).abs() < 0.002, "{z:?}");
         assert!(z.end_pct < 0.03 && z.end_pct > 0.015, "wrapped end: {z:?}");
-        assert!(!z.is_light);
+        assert!(!z.is_light());
         assert_eq!(z.target_gear, 2, "apex search continues past the line");
         assert!(z.min_speed_kmh < 80.0, "{z:?}");
-        assert_eq!(zones[0].index, 1);
-        assert_eq!(z.index, 2);
+        // Its corner's apex lies just after the line, so it is Turn 1 and 0.4 is Turn 2.
+        let cues = ref_cues(&lap);
+        let s_f = cues.iter().find(|c| c.start_pct > 0.9).unwrap();
+        assert_eq!(s_f.turn, 1, "{cues:?}");
+        assert_eq!(cues.iter().find(|c| c.start_pct < 0.5).unwrap().turn, 2);
     }
 
     #[test]
     fn comparison_window_wraps_across_start_finish() {
         let ref_lap = synthetic_lap(3000.0, &[(0.4, 0.9, 0.02), (0.98, 0.9, 0.04)], 1.0);
         let drv = synthetic_lap(3000.0, &[(0.4, 0.9, 0.02), (0.975, 0.9, 0.05)], 1.0);
-        let zones = extract_brake_zones(&ref_lap, 12.0, 0.035);
-        let cmp = compare_laps(&drv, &ref_lap, &zones, 3000.0, 60.0).unwrap();
-        let w = &cmp.worst_zones[0];
-        assert_eq!(w.zone, 2, "{cmp:?}");
+        let cues = ref_cues(&ref_lap);
+        let cmp = compare_laps(&drv, &ref_lap, &cues, 3000.0, 60.0).unwrap();
+        let w = &cmp.worst_turns[0];
+        assert_eq!(w.turn, 1, "{cmp:?}");
         assert!(w.time_loss_s > 0.05, "{w:?}");
         let bd = w.brake_diff_m.unwrap();
         assert!(
             bd < -10.0 && bd > -20.0,
             "braked ~15 m early, not a lap: {bd}"
         );
-        let same = compare_laps(&ref_lap, &ref_lap, &zones, 3000.0, 60.0).unwrap();
-        assert!(same.worst_zones.iter().all(|z| z.time_loss_s.abs() < 1e-6));
+        let same = compare_laps(&ref_lap, &ref_lap, &cues, 3000.0, 60.0).unwrap();
+        assert!(same.worst_turns.iter().all(|z| z.time_loss_s.abs() < 1e-6));
     }
 
     #[test]

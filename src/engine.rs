@@ -2,15 +2,15 @@
 //! beeps first (zero lag), then lap recording, live delta, radio delivery and a short
 //! `LiveState` update for the overlay.
 
-use crate::beeps::{BeepEvent, BeepPlayer, BeepScheduler};
+use crate::beeps::{BeepEvent, BeepPlayer, BeepScheduler, CueFilter};
 use crate::config::Config;
 use crate::garage61::{Garage61Client, RateLimited};
 use crate::irsdk::{IrsdkEvent, IrsdkReader, LiveSample, SessionInfo};
-use crate::nim::{can_deliver, speak_async, NimCoach, RadioCall};
-use crate::overlay::{lock, NextZoneHud, SharedState, TracePoint};
+use crate::nim::{can_deliver, speak_async, DeliveryContext, NimCoach, RadioCall};
+use crate::overlay::{lock, NextCueHud, SharedState, TracePoint};
 use crate::telemetry::{
-    compare_laps, estimate_track_length_m, extract_brake_zones, load_g61_csv,
-    validate_reference_coverage, BrakeZone, LapComparison, RefLookup, Sample,
+    build_cues, compare_laps, detect_corners, estimate_track_length_m, load_g61_csv,
+    validate_reference_coverage, Corner, CornerCue, LapComparison, RefLookup, Sample,
 };
 use anyhow::{anyhow, bail, Result};
 use std::path::{Path, PathBuf};
@@ -45,7 +45,10 @@ pub fn sleep_interruptible(d: Duration, flag: &Shutdown) {
 #[derive(Debug, Clone)]
 pub struct Reference {
     pub samples: Arc<Vec<Sample>>,
-    pub zones: Vec<BrakeZone>,
+    /// Every corner (Turn 1..N) detected from LatAccel (empty without that channel).
+    pub corners: Vec<Corner>,
+    /// Brake / brush / lift cues in lap order, each tied to its Turn.
+    pub cues: Vec<CornerCue>,
     pub lookup: Arc<RefLookup>,
     pub track_length_m: f64,
     pub source: String,
@@ -62,12 +65,16 @@ impl Reference {
         let len = track_length_m
             .filter(|l| l.is_finite() && *l > 100.0)
             .unwrap_or_else(|| estimate_track_length_m(&samples));
-        let zones = extract_brake_zones(&samples, cfg.min_brake_pct, cfg.min_gap_pct);
+        let corners = detect_corners(&samples, cfg.corner_min_lat_g);
+        // Lifts are always detected (they also feed the radio quiet zone and the
+        // comparison); `include_lift_zones` only decides whether they beep.
+        let cues = build_cues(&samples, &corners, cfg.min_brake_pct, cfg.min_gap_pct, true);
         let lookup = RefLookup::build(&samples, len)
             .ok_or_else(|| anyhow!("reference lap has too few samples"))?;
         Ok(Reference {
             samples: Arc::new(samples),
-            zones,
+            corners,
+            cues,
             lookup: Arc::new(lookup),
             track_length_m: len,
             source: source.to_string(),
@@ -81,26 +88,25 @@ impl Reference {
 
     pub fn describe(&self) -> String {
         let mut s = format!(
-            "Reference {} | lap {:.3}s | track ~{:.0} m | {} braking zones\n",
+            "Reference {} | lap {:.3}s | track ~{:.0} m | {} turns | {} cues\n",
             self.source,
             self.lookup.lap_time_s,
             self.track_length_m,
-            self.zones.len()
+            self.corners.len(),
+            self.cues.len()
         );
-        for z in &self.zones {
+        if self.corners.is_empty() {
+            s.push_str("  (no LatAccel channel: turns numbered from the braking points)\n");
+        }
+        for c in &self.cues {
             s.push_str(&format!(
-                "  Zone #{:<2} {:5.1}% (~{:5.0} m) | {} | peak {:3.0}% | G{} | apex {:5.1} km/h\n",
-                z.index,
-                z.start_pct * 100.0,
-                z.start_pct * self.track_length_m,
-                if z.is_light {
-                    "LIGHT BRUSH"
-                } else {
-                    "HEAVY BRAKE"
-                },
-                z.peak_brake_pct,
-                z.target_gear,
-                z.min_speed_kmh
+                "  Turn {:<2} {:5.1}% (~{:5.0} m) | {:<5} | peak brake {:3.0}% | G{}\n",
+                c.turn,
+                c.start_pct * 100.0,
+                c.start_pct * self.track_length_m,
+                c.kind.label(),
+                c.peak_brake_pct,
+                c.target_gear,
             ));
         }
         s
@@ -334,19 +340,23 @@ impl CoachEngine {
         self.new_session_gen();
         self.scheduler = r.as_ref().map(|r| {
             BeepScheduler::new(
-                &r.zones,
+                &r.cues,
+                r.lookup.clone(),
                 r.track_length_m,
                 f64::from(self.cfg.brake_offset_m),
-                self.cfg.include_light_zones,
+                CueFilter {
+                    include_light: self.cfg.include_light_zones,
+                    include_lift: self.cfg.include_lift_zones,
+                },
             )
         });
         {
             let mut st = lock(&self.state);
             st.reference = r.as_ref().map(|r| r.lookup.clone());
-            st.zones = Arc::new(r.as_ref().map(|r| r.zones.clone()).unwrap_or_default());
+            st.cues = Arc::new(r.as_ref().map(|r| r.cues.clone()).unwrap_or_default());
             st.track_length_m = r.as_ref().map(|r| r.track_length_m).unwrap_or(0.0);
             if r.is_none() {
-                st.next_zone = None;
+                st.next_cue = None;
                 st.delta_s = None;
             }
         }
@@ -373,7 +383,7 @@ impl CoachEngine {
         st.status = msg.to_string();
         st.connected = false;
         st.delta_s = None;
-        st.next_zone = None;
+        st.next_cue = None;
         st.trace.clear();
     }
 
@@ -421,7 +431,7 @@ impl CoachEngine {
         // 1) Beeps first: nothing below can delay a cue.
         let mut cue = None;
         if let Some(sch) = &mut self.scheduler {
-            if let Some(ev) = sch.update(pct, s.speed) {
+            if let Some(ev) = sch.update(pct, s.speed, s.session_time) {
                 if !s.on_pit_road {
                     self.player.play(ev.tone);
                     cue = Some(ev);
@@ -432,18 +442,18 @@ impl CoachEngine {
             self.cues_fired += 1;
             if self.opts.log {
                 println!(
-                    "  [BEEP] Zone #{} ({:4.1}% | G{} | {:.0} km/h) -> {} (t={:+.2}s, {:.0} m)",
-                    ev.zone.index,
-                    ev.zone.start_pct * 100.0,
-                    ev.zone.target_gear,
-                    ev.zone.min_speed_kmh,
+                    "  [BEEP] Turn {} {} ({:4.1}% | G{}) -> {} (t={:+.2}s, {:.0} m)",
+                    ev.cue.turn,
+                    ev.cue.kind.label(),
+                    ev.cue.start_pct * 100.0,
+                    ev.cue.target_gear,
                     if ev.step_s > 0.0 {
-                        format!("{:.1}s", ev.step_s)
+                        format!("{:.2}s", ev.step_s)
                     } else {
                         ev.tone.label().to_string()
                     },
-                    ev.time_to_brake_s,
-                    ev.dist_to_brake_m
+                    ev.time_to_cue_s,
+                    ev.dist_to_cue_m
                 );
             }
         }
@@ -510,17 +520,30 @@ impl CoachEngine {
             _ => None,
         };
 
-        // 4) Radio: accept calls for THIS session + lap only; deliver on track, on a
-        // straight, with traffic known to be clear.
+        // 4) Radio: accept calls for THIS session + lap only; deliver on track, off pit
+        // road, on a straight, traffic clear, off the brakes and >= 4.5 s (reference time)
+        // before the next cue. Otherwise the call stays queued for a later straight of
+        // this same lap (e.g. S/F is too close to Turn 1 -> wait for the back straight).
         while let Ok(call) = self.radio_rx.try_recv() {
             if call.session_gen == self.session_gen && call.lap == self.lap_seq {
                 self.pending_radio = Some(call.text);
             }
         }
         let mut delivered = None;
+        let time_to_next_cue_s = self
+            .scheduler
+            .as_ref()
+            .map(|sch| sch.time_to_next_cue_s(pct))
+            .unwrap_or(f64::INFINITY);
         if self.pending_radio.is_some()
-            && !s.on_pit_road
-            && can_deliver(s.lat_accel, s.car_left_right, s.is_on_track)
+            && can_deliver(&DeliveryContext {
+                lat_accel_ms2: s.lat_accel,
+                car_left_right: s.car_left_right,
+                on_track: s.is_on_track,
+                on_pit_road: s.on_pit_road,
+                brake: s.brake,
+                time_to_next_cue_s,
+            })
         {
             delivered = self.pending_radio.take();
             if let Some(msg) = &delivered {
@@ -531,16 +554,16 @@ impl CoachEngine {
             }
         }
 
-        let next_zone = self
+        let next_cue = self
             .scheduler
             .as_ref()
-            .and_then(|sch| sch.next_zone(pct, s.speed))
-            .map(|nz| NextZoneHud {
-                index: nz.zone.index,
-                gear: nz.zone.target_gear,
-                min_speed_kmh: nz.zone.min_speed_kmh,
-                dist_m: nz.dist_m,
-                is_light: nz.zone.is_light,
+            .and_then(|sch| sch.next_cue(pct))
+            .map(|nc| NextCueHud {
+                turn: nc.cue.turn,
+                kind: nc.cue.kind,
+                gear: nc.cue.target_gear,
+                dist_m: nc.dist_m,
+                time_s: nc.time_s,
             });
 
         // 5) Publish to the overlay (short critical section).
@@ -549,7 +572,7 @@ impl CoachEngine {
             st.connected = true;
             st.speed_kmh = s.speed * 3.6;
             st.delta_s = delta;
-            st.next_zone = next_zone;
+            st.next_cue = next_cue;
             if let Some(msg) = delivered {
                 st.radio = Some(msg);
             }
@@ -561,6 +584,7 @@ impl CoachEngine {
                 t: s.session_time,
                 brake: s.brake,
                 throttle: s.throttle,
+                steer_deg: s.steering_wheel_angle.to_degrees(),
                 speed_kmh: s.speed * 3.6,
             });
         }
@@ -595,7 +619,7 @@ impl CoachEngine {
         let cmp = compare_laps(
             &self.lap_buf,
             &r.samples,
-            &r.zones,
+            &r.cues,
             r.track_length_m,
             self.cfg.sample_hz,
         )?;
@@ -821,6 +845,8 @@ mod tests {
             speed: s.speed_ms,
             brake: s.brake,
             throttle: s.throttle,
+            steering_wheel_angle: s.steer_rad,
+            lat_accel: s.lat_accel,
             gear: s.gear,
             car_left_right: Some(1),
             is_on_track: true,
@@ -852,7 +878,7 @@ mod tests {
         let lap = synthetic_lap(3000.0, &[(0.2, 0.9, 0.02), (0.6, 0.2, 0.01)], 1.0);
         let (mut e, state) = engine_with(&lap, true);
         run_replay(&mut e, &lap, false, 1.0, false, &no_stop());
-        // Heavy zone: 4 cues, light zone: 2 cues.
+        // Turn 1 brake: 3 beats, Turn 2 brush: 3 beats.
         assert_eq!(e.cues_fired, 6);
         let cmp = e.last_comparison.clone().expect("lap evaluated");
         assert!(cmp.total_delta_s.abs() < 0.05, "{cmp:?}");
@@ -860,22 +886,34 @@ mod tests {
         assert!(st.delta_s.unwrap().abs() < 0.05);
         assert!(st.radio.is_some());
         assert!(!st.trace.is_empty());
-        assert_eq!(st.zones.len(), 2);
+        assert_eq!(st.cues.len(), 2);
+        assert_eq!(
+            st.cues.iter().map(|c| c.turn).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        drop(st);
+        // Steering (radians from iRacing) lands in the live trace in degrees.
+        let last = *lap.last().unwrap();
+        let mut steer = live(&last, last.elapsed_s + 1.0 / 60.0);
+        steer.steering_wheel_angle = 1.0;
+        e.tick(&steer);
+        let p = *lock(&state).trace.back().unwrap();
+        assert!((p.steer_deg - 1.0f32.to_degrees()).abs() < 1e-3);
     }
 
     #[test]
-    fn slower_replay_shows_positive_delta_and_radio_names_zone() {
+    fn slower_replay_shows_positive_delta_and_radio_names_turn() {
         let reference = synthetic_lap(3000.0, &[(0.2, 0.9, 0.02), (0.6, 0.9, 0.02)], 1.0);
         let slow = synthetic_lap(3000.0, &[(0.2, 0.9, 0.02), (0.58, 0.9, 0.04)], 1.0);
         let (mut e, state) = engine_with(&reference, true);
         run_replay(&mut e, &slow, false, 1.0, false, &no_stop());
         let cmp = e.last_comparison.clone().unwrap();
         assert!(cmp.total_delta_s > 0.3, "{cmp:?}");
-        assert_eq!(cmp.worst_zones[0].zone, 2);
+        assert_eq!(cmp.worst_turns[0].turn, 2);
         let st = lock(&state);
         assert!(st.delta_s.unwrap() > 0.3);
         assert!(
-            st.radio.as_deref().unwrap().starts_with("Zone 2"),
+            st.radio.as_deref().unwrap().starts_with("Turn 2:"),
             "{:?}",
             st.radio
         );
@@ -915,15 +953,18 @@ mod tests {
             e.last_comparison.is_some(),
             "first lap evaluated at the S/F wrap"
         );
-        assert_eq!(e.cues_fired, 8, "countdown repeats on the second lap");
+        assert_eq!(
+            e.cues_fired, 6,
+            "3-beat countdown repeats on the second lap"
+        );
     }
 
     #[test]
-    fn braking_zone_across_start_finish_gives_one_final_cue_per_lap() {
+    fn braking_across_start_finish_gives_one_final_cue_per_lap() {
         use crate::beeps::Tone;
         let lap = synthetic_lap(3000.0, &[(0.5, 0.9, 0.02), (0.98, 0.9, 0.04)], 1.0);
         let (mut e, _state) = engine_with(&lap, false);
-        assert_eq!(e.reference().unwrap().zones.len(), 2);
+        assert_eq!(e.reference().unwrap().cues.len(), 2);
         let lap_time = lap.last().unwrap().elapsed_s + 1.0 / 60.0;
         let mut finals = Vec::new();
         for pass in 0..3 {
@@ -937,7 +978,7 @@ mod tests {
             }
             finals.push(n);
         }
-        // Zone at 0.5 and the S/F-spanning zone at 0.98 each fire exactly once per lap.
+        // Brake at 0.5 and the S/F-spanning brake at 0.98 each fire exactly once per lap.
         assert_eq!(finals, vec![2, 2, 2]);
         assert!(e.last_comparison.is_some());
     }
@@ -1019,6 +1060,40 @@ mod tests {
         towed.lap_dist_pct = 0.9;
         e.tick(&towed);
         assert!(e.pending_radio.is_none());
+    }
+
+    /// Lime Rock style: Turn 1 brakes ~2 s after S/F. A call queued at the line must NOT
+    /// be spoken into Turn 1; it waits for the next straight >= 4.5 s before a cue.
+    #[test]
+    fn radio_waits_for_a_long_straight_after_start_finish() {
+        let lap = synthetic_lap(3000.0, &[(0.035, 0.9, 0.02), (0.5, 0.9, 0.02)], 1.0);
+        let (mut e, state) = engine_with(&lap, false);
+        let mut spoken_at = None;
+        for (i, s) in lap.iter().enumerate() {
+            e.tick(&live(s, s.elapsed_s));
+            if i == 2 {
+                // Lap just started: the radio call for the previous lap arrives now.
+                e.radio_tx
+                    .send(RadioCall {
+                        session_gen: e.session_gen,
+                        lap: e.lap_seq,
+                        text: "Turn 2: brake 5 meters later.".into(),
+                    })
+                    .unwrap();
+            }
+            if spoken_at.is_none() && lock(&state).radio.is_some() {
+                spoken_at = Some(s.dist);
+                let ttc = e
+                    .scheduler
+                    .as_ref()
+                    .unwrap()
+                    .time_to_next_cue_s(s.dist as f32);
+                assert!(ttc >= 4.5, "spoke {ttc:.2}s before a cue");
+            }
+        }
+        let at = spoken_at.expect("delivered on the straight after Turn 1");
+        // Not before Turn 1 (brake point 0.035) and not in Turn 1 itself.
+        assert!(at > 0.06 && at < 0.5, "spoken at {at}");
     }
 
     #[test]

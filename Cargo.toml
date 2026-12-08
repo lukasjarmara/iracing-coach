@@ -1,9 +1,9 @@
 [package]
 name = "iracing-coach"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 rust-version = "1.88"
-description = "Ultra-lightweight iRacing career pace coach: braking countdown beeps, live dual-trace overlay and an optional NVIDIA NIM race engineer."
+description = "Ultra-lightweight iRacing career pace coach: Turn-numbered brake/lift metronome beeps, live pedal + steering overlay and an optional NVIDIA NIM feet-and-hands race engineer."
 license = "MIT"
 publish = false
 
@@ -34,6 +34,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
     "Win32_Media",
     "Win32_Media_Audio",
+    # Overlay HWND: FindWindowW, Get/SetWindowLongPtrW, SetLayeredWindowAttributes,
+    # SetWindowPos(HWND_TOPMOST), GetWindowThreadProcessId.
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.release]

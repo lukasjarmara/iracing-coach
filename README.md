@@ -2,18 +2,31 @@
 
 An ultra-lightweight Windows **iRacing career pace coach** in a single native `.exe` (Rust):
 
-- **Braking countdown beeps.** Speed-compensated pips at 1.5 s, 1.0 s, 0.5 s and a final "BRAKE!" tone, all timed against a fast reference lap. Light brake brushes get a short two-tone cue instead.
-- **Live dual-trace overlay.** A transparent, click-through, always-on-top window shows the last ~7 s of your brake and throttle traces (solid lines) laid over the reference lap's brake, throttle and speed traces (dashed lines). Both are aligned by lap distance. The top strip shows your live delta (`-0.24s` / `+0.31s`), a badge for the next braking zone (`Next: G3 · 108 km/h · 140m`) and the last radio call.
-- **Optional NVIDIA NIM race engineer.** After each lap you get one short radio call (22 words or fewer) about your worst corner. It is only delivered while you are on track, on a straight, with iRacing reporting clear traffic (`CarLeftRight`), and only during the lap after the one it describes; stale calls are dropped. If no API key is configured, a deterministic local call is used instead.
+- **Telemetry-derived turn numbers.** The coach detects sustained cornering from `LatAccel`, filters shallow high-speed kinks, and numbers the resulting turns from the line. Continuous double-apex bends such as Lime Rock’s Big Bend count as one turn. Every brake and lift cue, overlay marker, log line and radio call names its Turn.
+- **Metronome countdown beeps.** A strict, even 3-beat countdown `1.00 s -> 0.50 s -> 0.00 s` with warm tones (440 Hz soft pip, 440 Hz, then a mellow 587 Hz **BRAKE**). The reference lap’s elapsed-time table starts the countdown, then the driver’s telemetry clock spaces the beats by 0.50 s. Light brake brushes use the same rhythm with a softer 523 Hz final tone. Corners the reference takes **without braking** (throttle `>= 90%` -> `< 80%`) get a gentle 2-beat **LIFT** cue (`0.50 s -> 0.00 s`, 330 Hz -> 392 Hz), toggled by `include_lift_zones`.
+- **Live pedal + steering overlay.** An always-on-top, click-through window shows the last ~7 s of your brake/throttle (solid) over the reference brake/throttle/speed (dashed), and right below it a **dual steering trace** (reference dashed purple, you solid cyan, centered at 0°, ±90° or auto-widened to fit the lap). Right after any corner you can compare braking, throttle *and* turn-in timing / over-turning. The top strip shows your live delta (`-0.24s` / `+0.31s`), the next cue (`T5 LIFT · G4 · 140m`) and the last radio call.
+- **Feet-and-hands race engineer (optional NVIDIA NIM).** After each lap you get ONE short instruction (20 words or fewer) for your worst Turn, e.g. *"Turn 1: brake 5 meters later, hold light brake deeper, and squeeze throttle once as you unwind."*, *"Turn 5: no brake needed—just a brief lift before turn-in."* or *"Turn 3: too much steering—open your hands earlier and let it roll."* It is built from per-turn input diffs (brake point in meters, brake pressure / ABS, unnecessary braking, coasting, throttle double-pumps, excess steering). Apex speeds and speedo numbers are never quoted: the LLM is forbidden to, the JSON it gets contains none, and any reply that mentions km/h, kph, mph or "zone" is replaced by the deterministic local call (also used when no API key is configured).
+- **Smart radio timing.** A queued call is only spoken when you are on track and off pit road, on a straight (`|lat G| < 0.25`), off the brakes, traffic is clear (`CarLeftRight <= 1`) **and the next brake/lift cue is at least 4.5 s away**. It never talks into an early Turn 1 after start/finish (Lime Rock's Turn 1 is ~2.5 s after the line): the call waits for the next long straight of that lap. Calls for an older lap are dropped.
 - **Garage 61 reference laps.** Use a local CSV, or have the app download the N-th fastest clean lap with telemetry for your exact car and track layout once and cache it. The combo is identified by iRacing's numeric `CarID` and `TrackID`, matched against Garage 61's `platform` / `platform_id` catalog fields; ambiguous matches are refused rather than guessed.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
+
+## What's new in 0.2.0
+
+Fixes from live, track-tested driving on Windows:
+
+1. **Overlay always visible over iRacing**: solid OpenGL surface + Win32 layered alpha / click-through / periodic `HWND_TOPMOST` instead of eframe transparency (which did not composite over DX11). Taskbar entry kept.
+2. **Turn 1, Turn 2...** instead of numbered braking events; nothing says "Zone" any more.
+3. **Even metronome beeps** (reference-time based, 3 beats, warm tones) and new **LIFT** cues.
+4. **Steering trace** (reference vs. you) under the pedal trace.
+5. **Feet-and-hands radio calls** for the worst Turn; apex speed numbers are banned.
+6. **Radio never talks into a cue**: needs >= 4.5 s to the next brake/lift point (no more speaking into Lime Rock's Turn 1 right after start/finish).
 
 ## Quick start
 
 1. Download `iracing-coach-windows-x64` from the GitHub Actions artifacts, or build it yourself (see below).
 2. Copy `config.example.json` to `config.json` next to the exe. Fill in `garage61_token` and, optionally, `nvidia_nim_api_key`. You can also set the environment variables `GARAGE61_TOKEN` and `NVIDIA_NIM_API_KEY`.
-3. Run iRacing in **borderless windowed** mode. Exclusive fullscreen hides every overlay.
+3. Run iRacing in **Borderless Windowed** mode: *Options → Graphics*, **uncheck "Fullscreen"** and **uncheck "Border"**. Exclusive fullscreen hides every overlay. The overlay is a solid dark window (`#0D1117`) made translucent and click-through by Windows itself (layered window, `background_alpha`), re-asserted top-most every second so it survives alt-tabbing. On Windows, unlock mode shows a taskbar entry for positioning. Locked mode stays out of the taskbar and passes clicks to the sim.
 4. Start the coach from a terminal:
 
 ```powershell
@@ -45,7 +58,7 @@ iracing-coach.exe --replay my_lap.csv --ref fast_lap.csv --headless
 | `--replay-speed <x>` | Overlay replay speed |
 | `--beeps-only` | Countdown only: no overlay, no radio |
 | `--no-overlay` | No window |
-| `--offset <m>` | Brake-cue offset in meters (default 4.0 while learning a track) |
+| `--offset <m>` | Cue offset in meters (default 4.0 while learning a track); converted to lap % and applied to the reference-time countdown |
 | `--config <path>` | Config file (default `config.json`) |
 | `--unlock-overlay` | Makes the overlay movable and resizable instead of click-through, and adds a "Save position" button |
 
@@ -57,15 +70,17 @@ iracing-coach.exe --replay my_lap.csv --ref fast_lap.csv --headless
 | `nvidia_nim_api_key` | `""` | Empty = local fallback radio calls |
 | `nvidia_nim_model` | `meta/llama-3.3-70b-instruct` | |
 | `brake_offset_m` | `4.0` | Cue this many meters before the reference brake point |
-| `min_brake_pct` | `12.0` | Brake % that starts a zone |
+| `min_brake_pct` | `12.0` | Brake % that counts as braking |
 | `min_gap_pct` | `0.035` | Merge brake events closer than this fraction of a lap (trail-brake taps) |
-| `include_light_zones` | `true` | Play the short cue for zones whose peak brake is under 30% |
+| `include_light_zones` | `true` | Beep for light brake brushes (peak brake under 30%) |
+| `include_lift_zones` | `true` | Beep the 2-beat LIFT cue for corners the reference takes with only a throttle lift |
+| `corner_min_lat_g` | `0.55` | Sustained lateral G that makes a corner (Turn numbering) |
 | `enable_beeps` | `true` | |
 | `enable_voice_coach` | `true` | Speak radio calls with Windows TTS |
 | `g61_target_rank` | `5` | Use the N-th fastest visible clean lap with telemetry, which skips tow and alien laps (falls back to the next laps if one can't be downloaded) |
 | `reference_csv` | `null` | Always use this local CSV |
 | `cache_dir` | `cache` | Where downloaded laps are stored (`iracing_car_<CarID>__track_<TrackID>.csv`) |
-| `overlay.*` | | `x`, `y`, `width`, `height`, `fps` (repaint rate while on track; ~4 Hz while disconnected), `trace_seconds`, `background_alpha` |
+| `overlay.*` | | `x`, `y`, `width`, `height` (default 560×280), `fps` (repaint rate while on track; ~4 Hz while disconnected), `trace_seconds`, `background_alpha` (whole-window opacity on Windows, default `215`, clamped to `120..255` so it can never become invisible) |
 
 ## How it works
 
@@ -73,10 +88,10 @@ iracing-coach.exe --replay my_lap.csv --ref fast_lap.csv --headless
 | --- | --- |
 | `src/irsdk.rs` | Opens `Local\IRSDKMemMapFileName` (`OpenFileMappingW` and `MapViewOfFile`) and waits on `Local\IRSDKDataValidEvent`. Parses and validates `irsdk_header` (112 bytes, `ver >= 2`, every offset/length checked against the committed, readable mapping) and `irsdk_varHeader` (144 bytes each). Copies the latest `varBuf` (highest `tickCount`) with volatile reads and re-checks its tick; on a torn read it re-reads the header and picks the newest buffer again. Session YAML is only accepted if `sessionInfoUpdate` did not change during the copy, and is parsed structurally for `WeekendInfo` (`TrackID`, `TrackDisplayName`, `TrackLength`) and the player's `DriverInfo.Drivers` entry (`CarIdx == DriverCarIdx`: `CarID`, `CarScreenName`). On other operating systems this is a stub. |
 | `src/garage61.rs` | `/cars` and `/tracks` (exact `platform: "iracing"` + `platform_id` match), `/laps` (`unclean=false`, laps with downloadable telemetry only) and `/laps/{id}/csv`. Downloads are capped at 64 MiB (oversize is an error, not a truncation), parsed and checked for full-lap coverage *before* an atomic rename into `cache/`. HTTP 429 honors `Retry-After`; failed lookups are retried with bounded backoff and forgotten when iRacing disconnects. |
-| `src/telemetry.rs` | CSV parsing, reference coverage validation (`<= 5%` to `>= 95%` of the lap, monotonic, no big gaps), circular braking-zone detection (a zone spanning start/finish is one zone), a 1000-bucket distance lookup (O(1) interpolated brake, throttle, speed and elapsed time) and `compare_laps` with windows that wrap across the line. |
-| `src/beeps.rs` | Four 16-bit mono WAVs synthesized in RAM with 8 ms fades. Plays them with `PlaySoundW(SND_MEMORY \| SND_ASYNC)` and calls `timeBeginPeriod(1)`. The speed-compensated scheduler handles start/finish wrap-around, skips stale steps and fires a late "BRAKE!" if a tick is missed. |
-| `src/overlay.rs` | The eframe/egui (glow) transparent overlay. |
-| `src/nim.rs` | NVIDIA NIM chat completions on a background thread, the local fallback call, the delivery gate and Windows TTS. |
+| `src/telemetry.rs` | CSV parsing, reference coverage validation (`<= 5%` to `>= 95%` of the lap, monotonic, no big gaps), corner detection from `LatAccel` (Turn 1..N), circular brake detection (braking across start/finish is one cue), lift detection, cue → Turn assignment, a 1000-bucket distance lookup (O(1) interpolated brake, throttle, speed, steering and elapsed time, plus `forward_time` across the line) and `compare_laps` with per-turn windows that wrap across the line and report feet-and-hands diffs. |
+| `src/beeps.rs` | Five warm 16-bit mono WAVs synthesized in RAM (soft attack, raised-cosine release). Plays them with `PlaySoundW(SND_MEMORY \| SND_ASYNC)` and calls `timeBeginPeriod(1)`. The metronome scheduler starts the countdown from the reference elapsed-time table and spaces beats using the telemetry clock, handles start/finish wrap-around, skips stale steps and fires a late final cue if a tick is missed. |
+| `src/overlay.rs` | The eframe/egui (glow) overlay: solid surface, Win32 `WS_EX_LAYERED`/`WS_EX_TRANSPARENT`/`HWND_TOPMOST` styling, pedal and steering traces. |
+| `src/nim.rs` | NVIDIA NIM chat completions on a background thread, the feet-and-hands local fallback, the radio-rule filter, the delivery gate (incl. the 4.5 s cue quiet zone) and Windows TTS. |
 | `src/engine.rs` | The 60 Hz loop shared by live and replay modes. On each tick it plays any due cue first, then updates lap recording, delta and radio, then publishes `LiveState`. Closing the overlay sets a shared shutdown flag; the worker stops within ~50 ms and is joined before exit. |
 
 ## Build

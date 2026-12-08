@@ -15,7 +15,7 @@ pub struct OverlayConfig {
     pub fps: u32,
     /// Seconds of driving history shown in the rolling trace.
     pub trace_seconds: f32,
-    /// Background opacity 0..255.
+    /// Whole-window opacity on Windows (`SetLayeredWindowAttributes`), clamped 120..=255.
     pub background_alpha: u8,
 }
 
@@ -25,10 +25,10 @@ impl Default for OverlayConfig {
             x: 40.0,
             y: 40.0,
             width: 560.0,
-            height: 220.0,
+            height: 280.0,
             fps: 30,
             trace_seconds: 7.0,
-            background_alpha: 150,
+            background_alpha: 215,
         }
     }
 }
@@ -45,7 +45,12 @@ pub struct Config {
     pub min_brake_pct: f32,
     /// Brake events closer than this (LapDistPct) are merged (trail-brake taps).
     pub min_gap_pct: f64,
+    /// Beep for light brake brushes (peak brake < 30%).
     pub include_light_zones: bool,
+    /// Beep a gentle 2-beat LIFT cue for corners the reference takes with only a lift.
+    pub include_lift_zones: bool,
+    /// Sustained |lateral G| that makes a corner (Turn N detection).
+    pub corner_min_lat_g: f32,
     pub enable_beeps: bool,
     /// Speak radio calls with Windows text-to-speech.
     pub enable_voice_coach: bool,
@@ -71,6 +76,8 @@ impl Default for Config {
             min_brake_pct: 12.0,
             min_gap_pct: 0.035,
             include_light_zones: true,
+            include_lift_zones: true,
+            corner_min_lat_g: crate::telemetry::DEFAULT_CORNER_MIN_LAT_G,
             enable_beeps: true,
             enable_voice_coach: true,
             g61_target_rank: 5,
@@ -124,6 +131,11 @@ impl Config {
         self.min_brake_pct = self.min_brake_pct.clamp(1.0, 100.0);
         self.min_gap_pct = self.min_gap_pct.clamp(0.0, 0.5);
         self.g61_target_rank = self.g61_target_rank.max(1);
+        if !self.corner_min_lat_g.is_finite() {
+            self.corner_min_lat_g = crate::telemetry::DEFAULT_CORNER_MIN_LAT_G;
+        }
+        self.corner_min_lat_g = self.corner_min_lat_g.clamp(0.2, 3.0);
+        self.overlay.background_alpha = self.overlay.background_alpha.max(120);
         self.overlay.fps = self.overlay.fps.clamp(5, 144);
         self.overlay.width = self.overlay.width.max(200.0);
         self.overlay.height = self.overlay.height.max(100.0);
@@ -169,6 +181,9 @@ mod tests {
         assert_eq!(cfg.brake_offset_m, 4.0);
         assert_eq!(cfg.g61_target_rank, 5);
         assert_eq!(cfg.overlay.trace_seconds, 7.0);
+        assert_eq!(cfg.overlay.background_alpha, 215);
+        assert!(cfg.include_lift_zones);
+        assert_eq!(cfg.corner_min_lat_g, 0.55);
     }
 
     #[test]
@@ -182,6 +197,10 @@ mod tests {
         assert_eq!(cfg.overlay.fps, 144);
         assert_eq!(cfg.overlay.width, 560.0);
         assert!(cfg.enable_beeps);
+        assert!(cfg.include_lift_zones);
+        assert_eq!(cfg.overlay.background_alpha, 215);
+        let faint = Config::from_json(r#"{"overlay": {"background_alpha": 10}}"#).unwrap();
+        assert_eq!(faint.overlay.background_alpha, 120, "never invisible");
         assert!(Config::from_json("not json").is_err());
     }
 

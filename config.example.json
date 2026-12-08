@@ -6,6 +6,8 @@
   "min_brake_pct": 12.0,
   "min_gap_pct": 0.035,
   "include_light_zones": true,
+  "include_lift_zones": true,
+  "corner_min_lat_g": 0.55,
   "enable_beeps": true,
   "enable_voice_coach": true,
   "g61_target_rank": 5,
@@ -17,9 +19,9 @@
     "x": 40.0,
     "y": 40.0,
     "width": 560.0,
-    "height": 220.0,
+    "height": 280.0,
     "fps": 30,
     "trace_seconds": 7.0,
-    "background_alpha": 150
+    "background_alpha": 215
   }
 }
