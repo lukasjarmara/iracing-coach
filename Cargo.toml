@@ -1,6 +1,6 @@
 [package]
 name = "iracing-coach"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.88"
 description = "Ultra-lightweight iRacing career pace coach: Turn-numbered brake/lift metronome beeps, live pedal + steering overlay and an optional NVIDIA NIM feet-and-hands race engineer."
@@ -17,6 +17,7 @@ clap = { version = "4.5", features = ["derive"] }
 csv = "1.3"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+tempfile = "3"
 # Blocking HTTP client (rustls TLS by default) - tiny compared to reqwest+tokio.
 ureq = { version = "2.10", features = ["json"] }
 # Native overlay. Only the OpenGL (glow) backend and default fonts: no wgpu, no accesskit.

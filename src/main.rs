@@ -1,5 +1,7 @@
 //! `iracing-coach.exe` command-line entry point.
 
+mod setup;
+
 use anyhow::{bail, Context, Result};
 use clap::Parser;
 use iracing_coach::config::Config;
@@ -9,7 +11,7 @@ use iracing_coach::engine::{
 use iracing_coach::overlay::{run_overlay, LiveState, OverlayOptions, SharedState};
 use iracing_coach::telemetry::load_g61_csv;
 use std::path::PathBuf;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -57,6 +59,10 @@ struct Cli {
     #[arg(long, value_name = "PATH", default_value = "config.json")]
     config: PathBuf,
 
+    /// Open the setup window to save or update your credentials and reference CSV.
+    #[arg(long, conflicts_with_all = ["live", "replay", "reference", "no_overlay", "beeps_only", "offset", "unlock_overlay", "replay_speed"])]
+    setup: bool,
+
     /// Make the overlay draggable/resizable (not click-through) to position and save it.
     #[arg(long)]
     unlock_overlay: bool,
@@ -73,6 +79,33 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    if cli.setup {
+        return setup::run(cli.config);
+    }
+
+    let show_overlay = !(cli.no_overlay || cli.beeps_only || cli.headless);
+    if show_overlay
+        && cli.replay.is_none()
+        && cli.reference.is_none()
+        && !cli.unlock_overlay
+        && !cli.config.try_exists()?
+    {
+        // Setup and the overlay each need their own main-thread window event loop.
+        let status = Command::new(std::env::current_exe()?)
+            .arg("--setup")
+            .arg("--config")
+            .arg(&cli.config)
+            .status()
+            .context("opening setup window")?;
+        if !status.success() {
+            bail!("setup window exited with {status}");
+        }
+        if !cli.config.try_exists()? {
+            // Closing setup without saving cancels this launch.
+            return Ok(());
+        }
+    }
+
     let mut cfg = Config::load(&cli.config)?;
     if let Some(off) = cli.offset {
         if !off.is_finite() {
@@ -82,12 +115,11 @@ fn run(cli: Cli) -> Result<()> {
     }
     if !cli.config.exists() {
         eprintln!(
-            "[config] {} not found, using defaults (copy config.example.json to configure)",
+            "[config] {} not found, using defaults (run with --setup to configure)",
             cli.config.display()
         );
     }
 
-    let show_overlay = !(cli.no_overlay || cli.beeps_only || cli.headless);
     let opts = EngineOptions {
         audio: !cli.headless,
         radio: !cli.beeps_only,

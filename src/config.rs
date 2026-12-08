@@ -2,6 +2,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
+use std::io::{ErrorKind, Write};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -94,15 +95,19 @@ impl Config {
     /// Load `path` if it exists (defaults otherwise), then apply environment overrides
     /// `GARAGE61_TOKEN` and `NVIDIA_NIM_API_KEY` / `NIM_API_KEY`.
     pub fn load(path: &Path) -> Result<Self> {
-        let mut cfg = if path.exists() {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("reading {}", path.display()))?;
-            Self::from_json(&text).with_context(|| format!("parsing {}", path.display()))?
-        } else {
-            Config::default()
-        };
+        let mut cfg = Self::load_file(path)?.unwrap_or_default();
         cfg.apply_env();
         Ok(cfg)
+    }
+
+    pub fn load_file(path: &Path) -> Result<Option<Self>> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => Self::from_json(&text)
+                .map(Some)
+                .with_context(|| format!("parsing {}", path.display())),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
+        }
     }
 
     pub fn from_json(text: &str) -> Result<Self> {
@@ -142,10 +147,32 @@ impl Config {
         self.overlay.trace_seconds = self.overlay.trace_seconds.clamp(2.0, 30.0);
     }
 
-    /// Save (used by `--unlock-overlay` to persist the window position).
     pub fn save(&self, path: &Path) -> Result<()> {
-        let text = serde_json::to_string_pretty(self)?;
-        std::fs::write(path, text + "\n").with_context(|| format!("writing {}", path.display()))
+        self.write_file(path, true)
+    }
+
+    pub fn save_new(&self, path: &Path) -> Result<()> {
+        self.write_file(path, false)
+    }
+
+    fn write_file(&self, path: &Path, replace: bool) -> Result<()> {
+        let directory = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut temporary = tempfile::NamedTempFile::new_in(directory)
+            .with_context(|| format!("creating temporary config in {}", directory.display()))?;
+        serde_json::to_writer_pretty(&mut temporary, self)?;
+        temporary.write_all(b"\n")?;
+        let result = if replace {
+            temporary.persist(path)
+        } else {
+            temporary.persist_noclobber(path)
+        };
+        result
+            .map(|_| ())
+            .map_err(|error| error.error)
+            .with_context(|| format!("saving {}", path.display()))
     }
 
     /// Persist only the overlay geometry, re-reading the file first so secrets coming
@@ -157,11 +184,7 @@ impl Config {
         width: f32,
         height: f32,
     ) -> Result<()> {
-        let mut on_disk = if path.exists() {
-            Self::from_json(&std::fs::read_to_string(path)?)?
-        } else {
-            Config::default()
-        };
+        let mut on_disk = Self::load_file(path)?.unwrap_or_default();
         on_disk.overlay.x = x;
         on_disk.overlay.y = y;
         on_disk.overlay.width = width.max(200.0);
@@ -206,12 +229,16 @@ mod tests {
 
     #[test]
     fn save_roundtrip() {
-        let p = std::env::temp_dir().join(format!("iracing-coach-cfg-{}.json", std::process::id()));
+        let directory = tempfile::tempdir().unwrap();
+        let p = directory.path().join("config.json");
         let mut cfg = Config::default();
         cfg.overlay.x = 123.0;
+        assert!(Config::load_file(&p).unwrap().is_none());
+        cfg.save_new(&p).unwrap();
+        assert!(Config::default().save_new(&p).is_err());
+        assert_eq!(Config::load_file(&p).unwrap(), Some(cfg.clone()));
+        cfg.overlay.x = 321.0;
         cfg.save(&p).unwrap();
-        let back = Config::from_json(&std::fs::read_to_string(&p).unwrap()).unwrap();
-        assert_eq!(back, cfg);
-        let _ = std::fs::remove_file(&p);
+        assert_eq!(Config::load_file(&p).unwrap(), Some(cfg));
     }
 }

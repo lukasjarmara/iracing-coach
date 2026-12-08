@@ -25,12 +25,14 @@ Fixes from live, track-tested driving on Windows:
 ## Quick start
 
 1. Download `iracing-coach-windows-x64` from the GitHub Actions artifacts, or build it yourself (see below).
-2. Copy `config.example.json` to `config.json` next to the exe. Fill in `garage61_token` and, optionally, `nvidia_nim_api_key`. You can also set the environment variables `GARAGE61_TOKEN` and `NVIDIA_NIM_API_KEY`.
-3. Run iRacing in **Borderless Windowed** mode: *Options → Graphics*, **uncheck "Fullscreen"** and **uncheck "Border"**. Exclusive fullscreen hides every overlay. The overlay is a solid dark window (`#0D1117`) made translucent and click-through by Windows itself (layered window, `background_alpha`), re-asserted top-most every second so it survives alt-tabbing. On Windows, unlock mode shows a taskbar entry for positioning. Locked mode stays out of the taskbar and passes clicks to the sim.
-4. Start the coach from a terminal:
+2. Run iRacing in **Borderless Windowed** mode: *Options → Graphics*, **uncheck "Fullscreen"** and **uncheck "Border"**. The locked overlay passes clicks through to the sim.
+3. Double-click `iracing-coach.exe`. The first launch opens a setup window if there is no `config.json`. Enter a Garage 61 token for automatic lap downloads or paste the path to a local reference CSV. The NVIDIA key is optional. **Save setup** creates `config.json` and starts the coach. You can save with the fields blank and run `iracing-coach.exe --setup` to update them later. Upgrades can use an existing `config.json`.
+
+Other launch options from the folder containing the exe:
 
 ```powershell
 iracing-coach.exe                                  # live: overlay + beeps + radio
+iracing-coach.exe --setup                          # open settings and save without starting live coaching
 iracing-coach.exe --unlock-overlay                 # drag/resize the overlay, click "Save position"
 iracing-coach.exe --beeps-only --ref fast.csv      # just the countdown, local reference lap
 iracing-coach.exe --no-overlay                     # beeps + radio, console output only
@@ -60,9 +62,12 @@ iracing-coach.exe --replay my_lap.csv --ref fast_lap.csv --headless
 | `--no-overlay` | No window |
 | `--offset <m>` | Cue offset in meters (default 4.0 while learning a track); converted to lap % and applied to the reference-time countdown |
 | `--config <path>` | Config file (default `config.json`) |
+| `--setup` | Open setup to change the Garage 61 token, reference CSV or NVIDIA key |
 | `--unlock-overlay` | Makes the overlay movable and resizable instead of click-through, and adds a "Save position" button |
 
 ## Configuration (`config.json`)
+
+Setup saves entered keys locally in this file. `GARAGE61_TOKEN` and `NVIDIA_NIM_API_KEY` environment variables take precedence at runtime.
 
 | Key | Default | |
 | --- | --- | --- |
