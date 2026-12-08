@@ -152,7 +152,12 @@ impl eframe::App for Setup {
                         }
                     });
                     if let Some(error) = &self.error {
-                        ui.colored_label(egui::Color32::from_rgb(255, 155, 146), error);
+                        let error_color = if ui.visuals().dark_mode {
+                            egui::Color32::from_rgb(255, 155, 146)
+                        } else {
+                            egui::Color32::from_rgb(151, 32, 27)
+                        };
+                        ui.colored_label(error_color, error);
                     }
                 });
             });
