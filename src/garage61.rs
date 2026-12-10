@@ -15,7 +15,8 @@ use serde_json::Value;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub const API_BASE: &str = "https://garage61.net/api/v1";
 /// Garage 61 `platform` value for iRacing catalog entries.
@@ -26,10 +27,12 @@ const MIN_CACHE_BYTES: u64 = 1000;
 pub const MAX_CSV_BYTES: u64 = 64 * 1024 * 1024;
 /// Download at most this many candidate laps per lookup.
 const MAX_DOWNLOAD_ATTEMPTS: usize = 3;
+/// Maximum page size documented for `GET /laps`.
+const MAX_LAP_QUERY_RESULTS: usize = 1000;
+/// Give rolling age filters a chance to pick up new laps without querying every session.
+const FILTERED_CACHE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Default wait after HTTP 429 without a usable `Retry-After`.
 const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(60);
-/// Upper bound on any server-requested wait.
-const MAX_RETRY_AFTER: Duration = Duration::from_secs(30 * 60);
 
 /// Garage 61 asked us to slow down (HTTP 429). Carries the requested wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,18 +50,48 @@ impl std::fmt::Display for RateLimited {
 
 impl std::error::Error for RateLimited {}
 
-/// `Retry-After` seconds -> bounded wait (HTTP-date form falls back to the default).
 pub fn parse_retry_after(header: Option<&str>) -> Duration {
-    header
-        .and_then(|h| h.trim().parse::<u64>().ok())
-        .map(Duration::from_secs)
-        .unwrap_or(DEFAULT_RETRY_AFTER)
-        .clamp(Duration::from_secs(1), MAX_RETRY_AFTER)
+    retry_after_at(header, SystemTime::now())
 }
 
-/// `./cache/iracing_car_<car_id>__track_<track_id>.csv`
+fn retry_after_at(header: Option<&str>, now: SystemTime) -> Duration {
+    header
+        .map(str::trim)
+        .and_then(|value| {
+            if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Some(Duration::from_secs(value.parse().unwrap_or(u64::MAX)));
+            }
+            let date = httpdate::parse_http_date(value).ok()?;
+            Some(date.duration_since(now).unwrap_or_default())
+        })
+        .unwrap_or(DEFAULT_RETRY_AFTER)
+        .max(Duration::from_secs(1))
+}
+
+/// Path used by older versions, kept as an offline fallback.
 pub fn cache_path(cache_dir: &Path, car_id: i32, track_id: i32) -> PathBuf {
     cache_dir.join(format!("iracing_car_{car_id}__track_{track_id}.csv"))
+}
+
+fn selection_cache_path(
+    cache_dir: &Path,
+    car_id: i32,
+    track_id: i32,
+    rank: usize,
+    age: Option<i64>,
+) -> PathBuf {
+    let age = age.map_or_else(|| "all".to_owned(), |days| days.to_string());
+    cache_dir.join(format!(
+        "iracing_car_{car_id}__track_{track_id}__rank_{rank}__age_{age}.csv"
+    ))
+}
+
+fn cache_is_recent(path: &Path) -> bool {
+    std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age < FILTERED_CACHE_MAX_AGE)
 }
 
 fn items(v: &Value) -> Vec<&Value> {
@@ -130,7 +163,7 @@ fn flag(v: &Value, keys: &[&str]) -> Option<bool> {
 /// explicitly say otherwise are dropped; missing flags are tolerated (a failed download
 /// then simply moves on to the next candidate).
 pub fn usable_laps(laps: &Value) -> Vec<&Value> {
-    items(laps)
+    let mut ranked: Vec<_> = items(laps)
         .into_iter()
         .filter(|l| id_string(l).is_some())
         .filter(|l| flag(l, &["unclean"]) != Some(true) && flag(l, &["clean"]) != Some(false))
@@ -145,7 +178,15 @@ pub fn usable_laps(laps: &Value) -> Vec<&Value> {
                 ],
             ) != Some(false)
         })
-        .collect()
+        .collect();
+    let lap_time = |lap: &Value| {
+        lap.get("lapTime")
+            .and_then(Value::as_f64)
+            .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+            .unwrap_or(f64::INFINITY)
+    };
+    ranked.sort_by(|left, right| lap_time(left).total_cmp(&lap_time(right)));
+    ranked
 }
 
 /// Build a widening sequence of Garage 61 `age` query values so a rare combo or day-1 season
@@ -219,10 +260,14 @@ pub fn write_atomic(dest: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub struct Garage61Client {
     token: String,
     cache_dir: PathBuf,
     agent: ureq::Agent,
+    api_base: String,
+    // Shared across lookups, including when a session changes car or track.
+    rate_limit: Arc<Mutex<Option<(Instant, Duration)>>>,
 }
 
 impl Garage61Client {
@@ -230,6 +275,8 @@ impl Garage61Client {
         Garage61Client {
             token: token.trim().to_string(),
             cache_dir: cache_dir.into(),
+            api_base: API_BASE.to_owned(),
+            rate_limit: Arc::default(),
             agent: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(8))
                 .timeout(Duration::from_secs(30))
@@ -242,25 +289,36 @@ impl Garage61Client {
         !self.token.is_empty()
     }
 
-    /// Cached, valid reference CSV for this combo. An invalid cached file (e.g. from an
-    /// older version) is removed so it can be re-downloaded.
+    /// Valid legacy reference CSV for an offline combo.
     pub fn cached_reference(&self, car_id: i32, track_id: i32, hz: f64) -> Option<PathBuf> {
         let p = cache_path(&self.cache_dir, car_id, track_id);
-        let bytes = std::fs::read(&p).ok()?;
-        match validate_csv(&bytes, hz) {
-            Ok(()) => Some(p),
+        Self::read_cached(&p, hz).then_some(p)
+    }
+
+    fn read_cached(path: &Path, hz: f64) -> bool {
+        let Ok(file) = std::fs::File::open(path) else {
+            return false;
+        };
+        let bytes = read_capped(file, MAX_CSV_BYTES);
+        match bytes.and_then(|bytes| validate_csv(&bytes, hz)) {
+            Ok(()) => true,
             Err(e) => {
-                eprintln!("[G61] discarding invalid cached {}: {e:#}", p.display());
-                let _ = std::fs::remove_file(&p);
-                None
+                eprintln!("[G61] discarding invalid cached {}: {e:#}", path.display());
+                let _ = std::fs::remove_file(path);
+                false
             }
         }
     }
 
     fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<ureq::Response> {
+        let remaining = self.with_rate_limit(|window| remaining_wait(*window, Instant::now()));
+        if !remaining.is_zero() {
+            return Err(anyhow!(RateLimited(remaining)));
+        }
+        let url = format!("{}{path}", self.api_base);
         let mut req = self
             .agent
-            .get(&format!("{API_BASE}{path}"))
+            .get(&url)
             .set("Authorization", &format!("Bearer {}", self.token))
             .set("Accept", "application/json, text/csv");
         for (k, v) in query {
@@ -268,11 +326,26 @@ impl Garage61Client {
         }
         match req.call() {
             Ok(r) => Ok(r),
-            Err(ureq::Error::Status(429, resp)) => Err(anyhow!(RateLimited(parse_retry_after(
-                resp.header("Retry-After")
-            )))),
-            Err(e) => Err(anyhow!(e)).with_context(|| format!("GET {API_BASE}{path}")),
+            Err(ureq::Error::Status(429, resp)) => {
+                let retry_after = parse_retry_after(resp.header("Retry-After"));
+                let wait = self.with_rate_limit(|window| {
+                    let now = Instant::now();
+                    let wait = retry_after.max(remaining_wait(*window, now));
+                    *window = Some((now, wait));
+                    wait
+                });
+                Err(anyhow!(RateLimited(wait)))
+            }
+            Err(e) => Err(anyhow!(e)).with_context(|| format!("GET {url}")),
         }
+    }
+
+    fn with_rate_limit<T>(
+        &self,
+        use_window: impl FnOnce(&mut Option<(Instant, Duration)>) -> T,
+    ) -> T {
+        let mut window = self.rate_limit.lock().unwrap_or_else(|e| e.into_inner());
+        use_window(&mut window)
     }
 
     fn get_json(&self, path: &str, query: &[(&str, &str)]) -> Result<Value> {
@@ -282,7 +355,7 @@ impl Garage61Client {
     }
 
     /// Return a local path to a validated reference lap CSV for the exact iRacing
-    /// `(car_id, track_id)`, downloading the `target_rank`-th fastest usable lap once.
+    /// `(car_id, track_id)`, downloading the `target_rank`-th fastest usable lap when needed.
     /// `max_age` maps directly to Garage 61's `age` param (`-1` = current season,
     /// `-2` = last 2 seasons, positive `N` = last `N` days, `None` = all time).
     /// When `max_age` is set and returns no usable laps, widens automatically (`-1 -> -2 -> all`).
@@ -294,20 +367,53 @@ impl Garage61Client {
         max_age: Option<i64>,
         hz: f64,
     ) -> Result<PathBuf> {
-        if let Some(p) = self.cached_reference(car_id, track_id, hz) {
-            return Ok(p);
+        let rank = target_rank.max(1);
+        let age = max_age.filter(|age| *age != 0);
+        let destination = selection_cache_path(&self.cache_dir, car_id, track_id, rank, age);
+        let has_cached_lap = Self::read_cached(&destination, hz);
+        if has_cached_lap && (!self.has_token() || age.is_none() || cache_is_recent(&destination)) {
+            return Ok(destination);
         }
+
         let combo = format!("iRacing car {car_id} @ track {track_id}");
         if !self.has_token() {
-            bail!("no Garage 61 token configured and no cached reference for {combo}");
+            return self
+                .cached_reference(car_id, track_id, hz)
+                .with_context(|| {
+                    format!("no Garage 61 token configured and no cached reference for {combo}")
+                });
         }
+
+        match self.fetch_reference(&combo, (car_id, track_id), rank, age, &destination, hz) {
+            Err(error) if has_cached_lap => {
+                eprintln!(
+                    "[G61] could not refresh reference for {combo}: {error:#}; using cached lap"
+                );
+                Ok(destination)
+            }
+            result => result.map(|()| destination),
+        }
+    }
+
+    fn fetch_reference(
+        &self,
+        combo: &str,
+        ids: (i32, i32),
+        rank: usize,
+        max_age: Option<i64>,
+        destination: &Path,
+        hz: f64,
+    ) -> Result<()> {
+        let (car_id, track_id) = ids;
         let g61_car = match_platform_id(&self.get_json("/cars", &[])?, car_id, "car")?;
         let g61_track = match_platform_id(&self.get_json("/tracks", &[])?, track_id, "track")?;
+        let limit = rank
+            .saturating_add(5)
+            .clamp(10, MAX_LAP_QUERY_RESULTS)
+            .to_string();
 
-        let rank = target_rank.max(1);
-        let limit = (rank + 5).max(10).to_string();
-
-        let mut laps_json = Value::Null;
+        let mut downloaded_ids = Vec::with_capacity(MAX_DOWNLOAD_ATTEMPTS);
+        let mut last_error = None;
         for age_opt in age_fallback_sequence(max_age) {
             let age_str = age_opt.map(|a| a.to_string());
             let mut query: Vec<(&str, &str)> = vec![
@@ -319,51 +425,58 @@ impl Garage61Client {
             if let Some(ref a) = age_str {
                 query.push(("age", a));
             }
-            laps_json = self.get_json("/laps", &query)?;
-            if !usable_laps(&laps_json).is_empty() {
-                break;
-            }
-            if age_opt.is_some() {
-                eprintln!("[G61] no usable laps for {combo} with age={age_opt:?}, widening search");
-            }
-        }
-        let list = usable_laps(&laps_json);
-        if list.is_empty() {
-            bail!("no clean laps with telemetry visible to this Garage 61 token for {combo}");
-        }
-
-        let mut last_err = None;
-        for i in candidate_order(list.len(), rank)
-            .into_iter()
-            .take(MAX_DOWNLOAD_ATTEMPTS)
-        {
-            let Some(lap_id) = id_string(list[i]) else {
-                continue;
-            };
-            eprintln!("[G61] downloading reference lap {lap_id} for {combo}");
-            match self.download_lap(&lap_id, car_id, track_id, hz) {
-                Ok(p) => return Ok(p),
-                Err(e) if e.downcast_ref::<RateLimited>().is_some() => return Err(e),
-                Err(e) => {
-                    eprintln!("[G61] lap {lap_id} unusable: {e:#}");
-                    last_err = Some(e);
+            let laps = self.get_json("/laps", &query)?;
+            let list = usable_laps(&laps);
+            for index in candidate_order(list.len(), rank) {
+                let Some(lap_id) = id_string(list[index]) else {
+                    continue;
+                };
+                if downloaded_ids.contains(&lap_id) {
+                    continue;
+                }
+                eprintln!("[G61] downloading reference lap {lap_id} for {combo}");
+                let result = self.download_lap(&lap_id, destination, hz);
+                downloaded_ids.push(lap_id);
+                match result {
+                    Ok(()) => return Ok(()),
+                    Err(error) if error.downcast_ref::<RateLimited>().is_some() => {
+                        return Err(error)
+                    }
+                    Err(error) => {
+                        eprintln!("[G61] reference lap unusable: {error:#}");
+                        if downloaded_ids.len() == MAX_DOWNLOAD_ATTEMPTS {
+                            return Err(error);
+                        }
+                        last_error = Some(error);
+                    }
                 }
             }
+            if age_opt.is_some() {
+                eprintln!(
+                    "[G61] no usable telemetry for {combo} with age={age_opt:?}, widening search"
+                );
+            }
         }
-        Err(last_err.unwrap_or_else(|| anyhow!("no downloadable lap for {combo}")))
+        Err(last_error.unwrap_or_else(|| {
+            anyhow!("no clean laps with telemetry visible to this Garage 61 token for {combo}")
+        }))
     }
 
-    fn download_lap(&self, lap_id: &str, car_id: i32, track_id: i32, hz: f64) -> Result<PathBuf> {
+    fn download_lap(&self, lap_id: &str, destination: &Path, hz: f64) -> Result<()> {
         let bytes = read_capped(
             self.get(&format!("/laps/{lap_id}/csv"), &[])?.into_reader(),
             MAX_CSV_BYTES,
         )?;
         // Validate BEFORE it can land in the cache.
         validate_csv(&bytes, hz).context("Garage 61 lap CSV is not a usable full lap")?;
-        let dest = cache_path(&self.cache_dir, car_id, track_id);
-        write_atomic(&dest, &bytes)?;
-        Ok(dest)
+        write_atomic(destination, &bytes)
     }
+}
+
+fn remaining_wait(window: Option<(Instant, Duration)>, now: Instant) -> Duration {
+    window.map_or(Duration::ZERO, |(started_at, wait)| {
+        wait.saturating_sub(now.saturating_duration_since(started_at))
+    })
 }
 
 #[cfg(test)]
@@ -371,6 +484,8 @@ mod tests {
     use super::*;
     use crate::telemetry::testutil::{synthetic_lap, to_csv};
     use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::{TcpListener, TcpStream};
 
     fn tmp_dir(tag: &str) -> PathBuf {
         let d =
@@ -378,6 +493,41 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    fn check_request(stream: &mut TcpStream, path: &str, query_fragments: &[&str]) {
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        assert!(line.starts_with(&format!("GET {path}")), "{line}");
+        for fragment in query_fragments {
+            assert!(line.contains(fragment), "{line}");
+        }
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+    }
+
+    fn serve_response(
+        mut stream: TcpStream,
+        path: &str,
+        query_fragments: &[&str],
+        content_type: &str,
+        body: &str,
+    ) {
+        check_request(&mut stream, path, query_fragments);
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
     }
 
     #[test]
@@ -415,15 +565,16 @@ mod tests {
             {"id": "a", "canViewTelemetry": false},
             {"id": "b", "unclean": true},
             {"id": "c", "clean": false},
-            {"id": "d", "canViewTelemetry": true},
-            {"id": "e"},
+            {"id": "d", "canViewTelemetry": true, "lapTime": 60.25},
+            {"id": "e", "lapTime": 59.8},
+            {"id": "f"},
             {"name": "no id"}
         ]});
         let ids: Vec<String> = usable_laps(&laps)
             .into_iter()
             .filter_map(id_string)
             .collect();
-        assert_eq!(ids, vec!["d", "e"]);
+        assert_eq!(ids, vec!["e", "d", "f"]);
         assert_eq!(candidate_order(5, 3), vec![2, 3, 4, 1, 0]);
         assert_eq!(candidate_order(2, 5), vec![1, 0]);
         assert!(candidate_order(0, 1).is_empty());
@@ -436,15 +587,50 @@ mod tests {
     }
 
     #[test]
-    fn retry_after_is_bounded() {
+    fn retry_after_honors_long_delays() {
         assert_eq!(parse_retry_after(Some("120")), Duration::from_secs(120));
         assert_eq!(parse_retry_after(None), DEFAULT_RETRY_AFTER);
+        let one_hour_before = UNIX_EPOCH + Duration::from_secs(1_445_412_480 - 3600);
         assert_eq!(
-            parse_retry_after(Some("Wed, 21 Oct 2015 07:28:00 GMT")),
-            DEFAULT_RETRY_AFTER
+            retry_after_at(Some("Wed, 21 Oct 2015 07:28:00 GMT"), one_hour_before),
+            Duration::from_secs(3600)
         );
-        assert_eq!(parse_retry_after(Some("999999")), MAX_RETRY_AFTER);
+        assert_eq!(
+            parse_retry_after(Some("999999")),
+            Duration::from_secs(999999)
+        );
         assert_eq!(parse_retry_after(Some("0")), Duration::from_secs(1));
+        assert_eq!(
+            parse_retry_after(Some("99999999999999999999999999999999")),
+            Duration::from_secs(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn active_rate_limit_blocks_requests_for_another_combo() {
+        let directory = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = Garage61Client::new("mock-token", directory.path());
+        client.api_base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            check_request(&mut stream, "/cars", &[]);
+            stream
+                .write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 120\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+        });
+
+        let error = client.get_reference_csv(1, 2, 5, None, 60.0).unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<RateLimited>().unwrap().0,
+            Duration::from_secs(120)
+        );
+        server.join().unwrap();
+        let error = client
+            .clone()
+            .get_reference_csv(3, 4, 5, None, 60.0)
+            .unwrap_err();
+        assert!(error.downcast_ref::<RateLimited>().is_some(), "{error:#}");
     }
 
     #[test]
@@ -471,6 +657,142 @@ mod tests {
             .count();
         assert_eq!(leftovers, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reference_prefers_cache_for_requested_rank_and_age() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy = cache_path(dir.path(), 1, 2);
+        let requested = dir
+            .path()
+            .join("iracing_car_1__track_2__rank_2__age_30.csv");
+        let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
+        let csv = to_csv(&lap);
+        write_atomic(&legacy, csv.as_bytes()).unwrap();
+        write_atomic(&requested, csv.as_bytes()).unwrap();
+
+        let client = Garage61Client::new("", dir.path());
+        assert_eq!(
+            client.get_reference_csv(1, 2, 2, Some(30), 60.0).unwrap(),
+            requested
+        );
+        assert_eq!(
+            client.get_reference_csv(1, 2, 5, Some(-1), 60.0).unwrap(),
+            legacy
+        );
+    }
+
+    #[test]
+    fn aged_reference_is_refreshed_through_the_requested_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = dir
+            .path()
+            .join("iracing_car_1__track_2__rank_2__age_30.csv");
+        let old_lap = to_csv(&synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0));
+        write_atomic(&reference, old_lap.as_bytes()).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&reference)
+            .unwrap()
+            .set_modified(SystemTime::now() - FILTERED_CACHE_MAX_AGE - Duration::from_secs(60))
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = Garage61Client::new("mock-token", dir.path());
+        client.api_base = format!("http://{}", listener.local_addr().unwrap());
+        let new_lap = to_csv(&synthetic_lap(3000.0, &[(0.4, 0.8, 0.03)], 1.0));
+        let response_lap = new_lap.clone();
+        let server = std::thread::spawn(move || {
+            let responses = [
+                (
+                    "/cars",
+                    &[][..],
+                    "application/json",
+                    r#"{"items":[{"id":"car","platform":"iracing","platform_id":1}]}"#,
+                ),
+                (
+                    "/tracks",
+                    &[][..],
+                    "application/json",
+                    r#"{"items":[{"id":"track","platform":"iracing","platform_id":2}]}"#,
+                ),
+                (
+                    "/laps?",
+                    &["cars=car", "tracks=track", "age=30"][..],
+                    "application/json",
+                    r#"{"items":[{"id":"first"},{"id":"second"}]}"#,
+                ),
+                (
+                    "/laps/second/csv",
+                    &[][..],
+                    "text/csv",
+                    response_lap.as_str(),
+                ),
+            ];
+            for (path, query, format, body) in responses {
+                let (stream, _) = listener.accept().unwrap();
+                serve_response(stream, path, query, format, body);
+            }
+        });
+
+        assert_eq!(
+            client.get_reference_csv(1, 2, 2, Some(30), 60.0).unwrap(),
+            reference
+        );
+        assert_eq!(std::fs::read_to_string(&reference).unwrap(), new_lap);
+        server.join().unwrap();
+        assert!(cache_is_recent(&reference));
+        assert_eq!(
+            client.get_reference_csv(1, 2, 2, Some(30), 60.0).unwrap(),
+            reference
+        );
+    }
+
+    #[test]
+    fn widens_age_when_the_returned_telemetry_cannot_be_used() {
+        let directory = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = Garage61Client::new("mock-token", directory.path());
+        client.api_base = format!("http://{}", listener.local_addr().unwrap());
+        let good_lap = to_csv(&synthetic_lap(3000.0, &[(0.4, 0.8, 0.03)], 1.0));
+        let server = std::thread::spawn(move || {
+            let responses = [
+                (
+                    "/cars",
+                    &[][..],
+                    "application/json",
+                    r#"{"items":[{"id":"car","platform":"iracing","platform_id":1}]}"#,
+                ),
+                (
+                    "/tracks",
+                    &[][..],
+                    "application/json",
+                    r#"{"items":[{"id":"track","platform":"iracing","platform_id":2}]}"#,
+                ),
+                (
+                    "/laps?",
+                    &["age=-1"][..],
+                    "application/json",
+                    r#"{"items":[{"id":"corrupt","lapTime":60}]}"#,
+                ),
+                ("/laps/corrupt/csv", &[][..], "text/csv", "not a lap"),
+                (
+                    "/laps?",
+                    &["age=-2"][..],
+                    "application/json",
+                    r#"{"items":[{"id":"corrupt","lapTime":60},{"id":"good","lapTime":61}]}"#,
+                ),
+                ("/laps/good/csv", &[][..], "text/csv", good_lap.as_str()),
+            ];
+            for (path, query, format, body) in responses {
+                let (stream, _) = listener.accept().unwrap();
+                serve_response(stream, path, query, format, body);
+            }
+        });
+
+        let reference = client.get_reference_csv(1, 2, 1, Some(-1), 60.0).unwrap();
+        assert!(reference.exists());
+        server.join().unwrap();
     }
 
     #[test]

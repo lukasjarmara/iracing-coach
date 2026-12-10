@@ -1,7 +1,8 @@
 //! JSON configuration (`config.json`), every field optional.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
 use std::io::{ErrorKind, Write};
 use std::path::Path;
 
@@ -101,17 +102,22 @@ impl Config {
     }
 
     pub fn load_file(path: &Path) -> Result<Option<Self>> {
+        Self::read_file(path)?
+            .map(|text| Self::from_json(&text))
+            .transpose()
+            .with_context(|| format!("parsing {}", path.display()))
+    }
+
+    fn read_file(path: &Path) -> Result<Option<String>> {
         match std::fs::read_to_string(path) {
-            Ok(text) => Self::from_json(&text)
-                .map(Some)
-                .with_context(|| format!("parsing {}", path.display())),
+            Ok(text) => Ok(Some(text)),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error).with_context(|| format!("reading {}", path.display())),
         }
     }
 
     pub fn from_json(text: &str) -> Result<Self> {
-        let mut cfg: Config = serde_json::from_str(text)?;
+        let mut cfg: Config = serde_json::from_str(without_bom(text))?;
         cfg.sanitize();
         Ok(cfg)
     }
@@ -148,21 +154,21 @@ impl Config {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
-        self.write_file(path, true)
+        Self::write_file(self, path, true)
     }
 
     pub fn save_new(&self, path: &Path) -> Result<()> {
-        self.write_file(path, false)
+        Self::write_file(self, path, false)
     }
 
-    fn write_file(&self, path: &Path, replace: bool) -> Result<()> {
+    fn write_file(value: &impl Serialize, path: &Path, replace: bool) -> Result<()> {
         let directory = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let mut temporary = tempfile::NamedTempFile::new_in(directory)
             .with_context(|| format!("creating temporary config in {}", directory.display()))?;
-        serde_json::to_writer_pretty(&mut temporary, self)?;
+        serde_json::to_writer_pretty(&mut temporary, value)?;
         temporary.write_all(b"\n")?;
         let result = if replace {
             temporary.persist(path)
@@ -175,6 +181,28 @@ impl Config {
             .with_context(|| format!("saving {}", path.display()))
     }
 
+    /// Edit just the selected JSON keys so older builds preserve newer settings.
+    pub fn edit_file(
+        path: &Path,
+        create_if_missing: bool,
+        edit: impl FnOnce(&mut Map<String, Value>) -> Result<()>,
+    ) -> Result<()> {
+        let existing = Self::read_file(path)?;
+        let mut value = match existing.as_deref() {
+            Some(text) => {
+                Self::from_json(text).with_context(|| format!("parsing {}", path.display()))?;
+                serde_json::from_str(without_bom(text))?
+            }
+            None if create_if_missing => serde_json::to_value(Self::default())?,
+            None => bail!("{} disappeared. Reopen setup to create it.", path.display()),
+        };
+        let fields = value
+            .as_object_mut()
+            .context("config must be a JSON object")?;
+        edit(fields)?;
+        Self::write_file(&value, path, existing.is_some())
+    }
+
     /// Persist only the overlay geometry, re-reading the file first so secrets coming
     /// from environment variables are never written to disk.
     pub fn save_overlay_geometry(
@@ -184,13 +212,23 @@ impl Config {
         width: f32,
         height: f32,
     ) -> Result<()> {
-        let mut on_disk = Self::load_file(path)?.unwrap_or_default();
-        on_disk.overlay.x = x;
-        on_disk.overlay.y = y;
-        on_disk.overlay.width = width.max(200.0);
-        on_disk.overlay.height = height.max(100.0);
-        on_disk.save(path)
+        Self::edit_file(path, true, |fields| {
+            let overlay = fields
+                .entry("overlay")
+                .or_insert_with(|| json!({}))
+                .as_object_mut()
+                .context("overlay config must be a JSON object")?;
+            overlay.insert("x".into(), json!(x));
+            overlay.insert("y".into(), json!(y));
+            overlay.insert("width".into(), json!(width.max(200.0)));
+            overlay.insert("height".into(), json!(height.max(100.0)));
+            Ok(())
+        })
     }
+}
+
+fn without_bom(text: &str) -> &str {
+    text.strip_prefix('\u{feff}').unwrap_or(text)
 }
 
 #[cfg(test)]
@@ -210,6 +248,17 @@ mod tests {
     }
 
     #[test]
+    fn config_saved_as_utf8_with_bom_loads() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        std::fs::write(&path, "\u{feff}{\"brake_offset_m\": 12}").unwrap();
+        assert_eq!(
+            Config::load_file(&path).unwrap().unwrap().brake_offset_m,
+            12.0
+        );
+    }
+
+    #[test]
     fn partial_config_uses_defaults_and_sanitizes() {
         let cfg = Config::from_json(
             r#"{"brake_offset_m": 10, "sample_hz": 0, "overlay": {"fps": 1000}}"#,
@@ -225,6 +274,24 @@ mod tests {
         let faint = Config::from_json(r#"{"overlay": {"background_alpha": 10}}"#).unwrap();
         assert_eq!(faint.overlay.background_alpha, 120, "never invisible");
         assert!(Config::from_json("not json").is_err());
+    }
+
+    #[test]
+    fn saving_overlay_position_preserves_unrecognized_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("config.json");
+        std::fs::write(
+            &path,
+            r#"{"future_setting":{"enabled":true},"overlay":{"future_option":10,"x":1}}"#,
+        )
+        .unwrap();
+        Config::save_overlay_geometry(&path, 120.0, 130.0, 555.0, 260.0).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+
+        assert_eq!(saved["future_setting"]["enabled"], true);
+        assert_eq!(saved["overlay"]["future_option"], 10);
+        assert_eq!(saved["overlay"]["x"], 120.0);
     }
 
     #[test]

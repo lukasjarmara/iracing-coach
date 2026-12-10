@@ -29,10 +29,34 @@ fn rd_i32(b: &[u8], off: usize) -> i32 {
     i32::from_le_bytes(a)
 }
 
-/// Decode a NUL-terminated Latin-1 / Windows-1252 byte string (iRacing's encoding).
+fn cstr_bytes(bytes: &[u8]) -> &[u8] {
+    let end = bytes
+        .iter()
+        .position(|&byte| byte == 0)
+        .unwrap_or(bytes.len());
+    &bytes[..end]
+}
+
+/// Decode a NUL-terminated string using the SDK's legacy Latin-1 encoding.
 pub fn decode_cstr(b: &[u8]) -> String {
-    let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
-    b[..end].iter().map(|&c| c as char).collect()
+    cstr_bytes(b).iter().copied().map(char::from).collect()
+}
+
+fn decode_session_yaml(bytes: &[u8]) -> String {
+    let yaml = cstr_bytes(bytes);
+    let utf8_declared = yaml.split(|&byte| byte == b'\n').any(|line| {
+        let line = std::str::from_utf8(line).unwrap_or_default().trim_start();
+        let Some(value) = line.strip_prefix("Encoding:") else {
+            return false;
+        };
+        let encoding = unquote(strip_comment(value.trim_start()));
+        encoding.eq_ignore_ascii_case("UTF8") || encoding.eq_ignore_ascii_case("UTF-8")
+    });
+    if utf8_declared {
+        String::from_utf8_lossy(yaml).into_owned()
+    } else {
+        decode_cstr(yaml)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -358,15 +382,21 @@ impl SessionInfo {
     }
 }
 
-/// Strip a YAML inline comment (`#` at line start or after whitespace, outside quotes).
+/// Strip a comment from a YAML scalar. Quotes in plain scalars are literal.
 fn strip_comment(s: &str) -> &str {
-    let mut quote: Option<char> = None;
+    let mut chars = s.char_indices().peekable();
+    let mut quote = chars
+        .next_if(|(_, c)| matches!(c, '"' | '\''))
+        .map(|(_, c)| c);
     let mut prev_ws = true;
-    for (i, c) in s.char_indices() {
+    while let Some((i, c)) = chars.next() {
         match quote {
+            Some('"') if c == '\\' => {
+                chars.next();
+            }
+            Some('\'') if c == '\'' && chars.next_if(|(_, next)| *next == '\'').is_some() => {}
             Some(q) if c == q => quote = None,
             Some(_) => {}
-            None if c == '"' || c == '\'' => quote = Some(c),
             None if c == '#' && prev_ws => return &s[..i],
             None => {}
         }
@@ -412,9 +442,9 @@ struct YamlLine<'a> {
 }
 
 fn yaml_line(raw: &str) -> Option<YamlLine<'_>> {
-    let line = strip_comment(raw).trim_end();
+    let line = raw.trim_end();
     let body = line.trim_start_matches(' ');
-    if body.is_empty() || body == "---" || body == "..." {
+    if body.is_empty() || body.starts_with('#') || body == "---" || body == "..." {
         return None;
     }
     let mut indent = line.len() - body.len();
@@ -439,7 +469,7 @@ fn yaml_line(raw: &str) -> Option<YamlLine<'_>> {
         indent,
         list_item,
         key,
-        value: unquote(&body[colon + 1..]),
+        value: unquote(strip_comment(body[colon + 1..].trim_start())),
     })
 }
 
@@ -682,7 +712,7 @@ impl FrameReader {
             // leave `last_session_update` alone so the next poll retries.
             let stable = mem.read_i32(SESSION_INFO_UPDATE_OFFSET) == Some(h.session_info_update);
             if let (Some(bytes), true) = (bytes, stable) {
-                session_info = Some(SessionInfo::parse(&decode_cstr(&bytes)));
+                session_info = Some(SessionInfo::parse(&decode_session_yaml(&bytes)));
                 self.last_session_update = Some(h.session_info_update);
             }
         }
@@ -996,6 +1026,14 @@ mod tests {
     }
 
     #[test]
+    fn quoted_session_values_keep_hashes_inside_escaped_quotes() {
+        let line = yaml_line(r#" CarScreenName: "Porsche \"Cup #1\"" # comment"#).unwrap();
+        assert_eq!(line.value, r#"Porsche "Cup #1""#);
+        let line = yaml_line(" DriverName: O'Brien # comment").unwrap();
+        assert_eq!(line.value, "O'Brien");
+    }
+
+    #[test]
     fn yaml_line_handles_quotes_and_comments() {
         let l = yaml_line("   - Name: \"a # b\" # c").unwrap();
         assert!(l.list_item);
@@ -1074,6 +1112,28 @@ mod tests {
             IrsdkEvent::Sample { sample, .. } => Some(sample.lap_dist_pct),
             _ => None,
         }
+    }
+
+    #[test]
+    fn utf8_session_metadata_preserves_localized_names() {
+        let mut bytes = fake_mapping();
+        let yaml = "WeekendInfo:\n Encoding: UTF8\n TrackID: 7\n TrackDisplayName: \"Autódromo 日本\"\nDriverInfo:\n DriverCarIdx: 0\n Drivers:\n - CarIdx: 0\n   CarID: 9\n";
+        put_i32(&mut bytes, 16, yaml.len() as i32);
+        bytes[400..400 + yaml.len()].copy_from_slice(yaml.as_bytes());
+        let mem = FakeMem {
+            bytes: bytes.into(),
+            calls: 0.into(),
+            mutate: Box::new(|_, _| {}),
+        };
+        let IrsdkEvent::Sample {
+            session_info: Some(info),
+            ..
+        } = FrameReader::default().read(&mem)
+        else {
+            panic!("expected a telemetry frame with session metadata");
+        };
+        assert_eq!(info.combo(), Some((9, 7)));
+        assert_eq!(info.track_display_name, "Autódromo 日本");
     }
 
     #[test]

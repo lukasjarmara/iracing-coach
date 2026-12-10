@@ -28,16 +28,13 @@ fn stopping(flag: &Shutdown) -> bool {
 
 /// Sleep up to `d`, waking early (within ~25 ms) when shutdown is requested.
 pub fn sleep_interruptible(d: Duration, flag: &Shutdown) {
-    let deadline = Instant::now() + d;
-    loop {
-        if stopping(flag) {
+    let start = Instant::now();
+    while !stopping(flag) {
+        let remaining = d.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
             return;
         }
-        let now = Instant::now();
-        if now >= deadline {
-            return;
-        }
-        std::thread::sleep((deadline - now).min(Duration::from_millis(25)));
+        std::thread::sleep(remaining.min(Duration::from_millis(25)));
     }
 }
 
@@ -121,6 +118,17 @@ pub fn resolve_reference(
     combo: Option<(i32, i32)>,
     track_len: Option<f64>,
 ) -> Result<Reference> {
+    let garage61 = Garage61Client::new(&cfg.garage61_token, &cfg.cache_dir);
+    resolve_reference_with_client(cfg, cli_ref, combo, track_len, &garage61)
+}
+
+fn resolve_reference_with_client(
+    cfg: &Config,
+    cli_ref: Option<&Path>,
+    combo: Option<(i32, i32)>,
+    track_len: Option<f64>,
+    garage61: &Garage61Client,
+) -> Result<Reference> {
     let path: PathBuf = if let Some(p) = cli_ref {
         p.to_path_buf()
     } else if let Some(p) = cfg
@@ -130,7 +138,7 @@ pub fn resolve_reference(
     {
         PathBuf::from(p)
     } else if let Some((car_id, track_id)) = combo {
-        Garage61Client::new(&cfg.garage61_token, &cfg.cache_dir).get_reference_csv(
+        garage61.get_reference_csv(
             car_id,
             track_id,
             cfg.g61_target_rank,
@@ -144,21 +152,23 @@ pub fn resolve_reference(
 }
 
 /// Same as `resolve_reference` but on a background thread (downloads never stall beeps).
-pub fn resolve_reference_async(
+fn resolve_reference_async(
     cfg: Config,
     cli_ref: Option<PathBuf>,
     combo: (i32, i32),
     track_len: Option<f64>,
+    garage61: Garage61Client,
 ) -> Receiver<Result<Reference>> {
     let (tx, rx) = mpsc::channel();
     let spawned = std::thread::Builder::new()
         .name("reference".into())
         .spawn(move || {
-            let _ = tx.send(resolve_reference(
+            let _ = tx.send(resolve_reference_with_client(
                 &cfg,
                 cli_ref.as_deref(),
                 Some(combo),
                 track_len,
+                &garage61,
             ));
         });
     if let Err(e) = spawned {
@@ -185,11 +195,15 @@ pub fn retry_backoff(failures: u32) -> Duration {
 pub enum RefState {
     /// Lookup not started yet (or due again).
     Idle,
-    Pending(Receiver<Result<Reference>>),
+    Pending {
+        result: Receiver<Result<Reference>>,
+        prior_failures: u32,
+    },
     Resolved,
     Failed {
         failures: u32,
-        retry_at: Instant,
+        failed_at: Instant,
+        wait: Duration,
     },
 }
 
@@ -237,15 +251,29 @@ impl ComboTracker {
         self.key.is_some()
             && match self.state {
                 RefState::Idle => true,
-                RefState::Failed { retry_at, .. } => now >= retry_at,
-                RefState::Pending(_) | RefState::Resolved => false,
+                RefState::Failed {
+                    failed_at, wait, ..
+                } => now.saturating_duration_since(failed_at) >= wait,
+                RefState::Pending { .. } | RefState::Resolved => false,
             }
+    }
+
+    fn start_lookup(&mut self, result: Receiver<Result<Reference>>) {
+        let prior_failures = match self.state {
+            RefState::Failed { failures, .. } => failures,
+            _ => 0,
+        };
+        self.state = RefState::Pending {
+            result,
+            prior_failures,
+        };
     }
 
     /// Record a failed lookup; returns the wait before the next attempt.
     pub fn failed(&mut self, err: &anyhow::Error, now: Instant) -> Duration {
         let failures = match self.state {
-            RefState::Failed { failures, .. } => failures + 1,
+            RefState::Pending { prior_failures, .. } => prior_failures.saturating_add(1),
+            RefState::Failed { failures, .. } => failures.saturating_add(1),
             _ => 1,
         };
         let mut wait = retry_backoff(failures);
@@ -254,7 +282,8 @@ impl ComboTracker {
         }
         self.state = RefState::Failed {
             failures,
-            retry_at: now + wait,
+            failed_at: now,
+            wait,
         };
         wait
     }
@@ -294,7 +323,7 @@ pub struct CoachEngine {
     lap_start: Option<f64>,
     lap_valid: bool,
     last_pct: Option<f32>,
-    last_time: f64,
+    last_time: Option<f64>,
     wraps: i64,
     pub last_comparison: Option<LapComparison>,
     pub cues_fired: usize,
@@ -325,7 +354,7 @@ impl CoachEngine {
             lap_start: None,
             lap_valid: false,
             last_pct: None,
-            last_time: 0.0,
+            last_time: None,
             wraps: 0,
             last_comparison: None,
             cues_fired: 0,
@@ -377,13 +406,24 @@ impl CoachEngine {
 
     /// Lost the sim: forget lap progress, countdown state and queued radio calls.
     pub fn disconnected(&mut self, msg: &str) {
-        self.new_session_gen();
-        self.reset_lap_tracking();
+        self.reset_session_progress();
         let mut st = lock(&self.state);
         st.status = msg.to_string();
         st.connected = false;
+    }
+
+    fn reset_session_progress(&mut self) {
+        self.new_session_gen();
+        self.reset_lap_tracking();
+        self.last_time = None;
+        self.wraps = 0;
+        self.last_comparison = None;
+        let mut st = lock(&self.state);
         st.delta_s = None;
+        st.last_lap_delta_s = None;
         st.next_cue = None;
+        st.last_cue = None;
+        st.radio = None;
         st.trace.clear();
     }
 
@@ -422,9 +462,19 @@ impl CoachEngine {
     /// Process one 60 Hz telemetry frame. Returns the cue that was played, if any.
     pub fn tick(&mut self, s: &LiveSample) -> Option<BeepEvent> {
         let pct = s.lap_dist_pct;
-        if !pct.is_finite() || pct < 0.0 {
-            // iRacing reports -1 when the car is not on track (garage, replay camera...).
+        if !s.session_time.is_finite() {
+            return None;
+        }
+        if self.last_time.is_some_and(|last| s.session_time < last) {
+            // The sim can restart its clock while the telemetry connection remains open.
+            self.reset_session_progress();
+        }
+        if !s.is_on_track || !pct.is_finite() || pct < 0.0 {
             self.reset_lap_tracking();
+            return None;
+        }
+        if self.last_time == Some(s.session_time) && self.last_pct == Some(pct) {
+            self.lap_valid &= !s.on_pit_road;
             return None;
         }
 
@@ -471,8 +521,9 @@ impl CoachEngine {
                 } else {
                     1.0
                 };
-                let dt = (s.session_time - self.last_time).max(0.0);
-                let crossing = self.last_time + frac * dt;
+                let previous_time = self.last_time.unwrap_or(s.session_time);
+                let dt = (s.session_time - previous_time).max(0.0);
+                let crossing = previous_time + frac * dt;
                 let cmp = self.finish_lap();
                 self.wraps += 1;
                 self.start_lap(crossing);
@@ -494,7 +545,7 @@ impl CoachEngine {
             _ => {}
         }
         self.last_pct = Some(pct);
-        self.last_time = s.session_time;
+        self.last_time = Some(s.session_time);
         if s.on_pit_road {
             self.lap_valid = false;
         }
@@ -662,6 +713,7 @@ pub fn run_live(
     shutdown: Shutdown,
 ) {
     let mut reader = IrsdkReader::new();
+    let garage61 = Garage61Client::new(&cfg.garage61_token, &cfg.cache_dir);
     let mut combo = ComboTracker::default();
     let mut last_msg = String::new();
     engine.set_status("waiting for iRacing...", false);
@@ -671,16 +723,17 @@ pub fn run_live(
         let now = Instant::now();
         if combo.due(now) {
             if let Some(key) = combo.key {
-                combo.state = RefState::Pending(resolve_reference_async(
+                combo.start_lookup(resolve_reference_async(
                     cfg.clone(),
                     cli_ref.clone(),
                     key,
                     combo.track_len,
+                    garage61.clone(),
                 ));
             }
         }
         let result = match &combo.state {
-            RefState::Pending(rx) => match rx.try_recv() {
+            RefState::Pending { result, .. } => match result.try_recv() {
                 Ok(r) => Some(r),
                 Err(TryRecvError::Empty) => None,
                 Err(TryRecvError::Disconnected) => Some(Err(anyhow!("reference thread died"))),
@@ -777,8 +830,10 @@ pub fn run_replay(
     speed: f64,
     loop_forever: bool,
     shutdown: &Shutdown,
-) {
-    let Some(last) = lap.last() else { return };
+) -> Result<()> {
+    let Some(last) = lap.last() else {
+        return Ok(());
+    };
     let hz = engine.cfg.sample_hz;
     let lap_time = last.elapsed_s + 1.0 / hz;
     let speed = if speed.is_finite() && speed > 0.0 {
@@ -792,11 +847,13 @@ pub fn run_replay(
     loop {
         for s in lap {
             if stopping(shutdown) {
-                return;
+                return Ok(());
             }
             let t = base + s.elapsed_s;
             if realtime {
-                let target = Duration::from_secs_f64(t / speed);
+                let target = Duration::try_from_secs_f64(t / speed).map_err(|_| {
+                    anyhow!("replay timing is out of range. Increase --replay-speed or check the CSV timestamps")
+                })?;
                 let now = start.elapsed();
                 if target > now {
                     sleep_interruptible(target - now, shutdown);
@@ -820,7 +877,7 @@ pub fn run_replay(
         }
         if !loop_forever {
             engine.finish();
-            return;
+            return Ok(());
         }
         base += lap_time;
         n += 1;
@@ -877,7 +934,7 @@ mod tests {
     fn replay_of_reference_fires_every_cue_and_has_zero_delta() {
         let lap = synthetic_lap(3000.0, &[(0.2, 0.9, 0.02), (0.6, 0.2, 0.01)], 1.0);
         let (mut e, state) = engine_with(&lap, true);
-        run_replay(&mut e, &lap, false, 1.0, false, &no_stop());
+        run_replay(&mut e, &lap, false, 1.0, false, &no_stop()).unwrap();
         // Turn 1 brake: 3 beats, Turn 2 brush: 3 beats.
         assert_eq!(e.cues_fired, 6);
         let cmp = e.last_comparison.clone().expect("lap evaluated");
@@ -906,7 +963,7 @@ mod tests {
         let reference = synthetic_lap(3000.0, &[(0.2, 0.9, 0.02), (0.6, 0.9, 0.02)], 1.0);
         let slow = synthetic_lap(3000.0, &[(0.2, 0.9, 0.02), (0.58, 0.9, 0.04)], 1.0);
         let (mut e, state) = engine_with(&reference, true);
-        run_replay(&mut e, &slow, false, 1.0, false, &no_stop());
+        run_replay(&mut e, &slow, false, 1.0, false, &no_stop()).unwrap();
         let cmp = e.last_comparison.clone().unwrap();
         assert!(cmp.total_delta_s > 0.3, "{cmp:?}");
         assert_eq!(cmp.worst_turns[0].turn, 2);
@@ -997,6 +1054,70 @@ mod tests {
         e.tick(&at_line);
         let d = lock(&state).delta_s.unwrap();
         assert!(d.abs() < 0.1, "delta at the line: {d}");
+    }
+
+    #[test]
+    fn telemetry_without_the_player_in_the_car_does_not_coach() {
+        let lap = synthetic_lap(3000.0, &[(0.5, 0.9, 0.02)], 1.0);
+        let (mut engine, state) = engine_with(&lap, true);
+        for sample in &lap {
+            let mut spectator_frame = live(sample, sample.elapsed_s);
+            spectator_frame.is_on_track = false;
+            engine.tick(&spectator_frame);
+        }
+        engine.finish();
+
+        assert_eq!(engine.cues_fired, 0);
+        assert!(lock(&state).trace.is_empty());
+        assert!(engine.last_comparison.is_none());
+    }
+
+    #[test]
+    fn frozen_clock_does_not_grow_the_live_trace() {
+        let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
+        let (mut engine, state) = engine_with(&lap, false);
+        let paused = live(&lap[0], 10.0);
+        for _ in 0..1000 {
+            engine.tick(&paused);
+        }
+        assert_eq!(lock(&state).trace.len(), 1);
+        engine.tick(&live(&lap[1], 10.1));
+        assert_eq!(lock(&state).trace.len(), 2);
+    }
+
+    #[test]
+    fn invalid_session_timestamp_does_not_poison_lap_timing() {
+        let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
+        let (mut engine, state) = engine_with(&lap, false);
+        engine.tick(&live(&lap[0], f64::NAN));
+        engine.tick(&live(&lap[1], lap[1].elapsed_s));
+
+        let hud = lock(&state);
+        assert!(hud.delta_s.is_some_and(f64::is_finite), "{:?}", hud.delta_s);
+        assert_eq!(hud.trace.len(), 1);
+    }
+
+    #[test]
+    fn resetting_the_session_clock_clears_the_previous_lap() {
+        let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
+        let (mut engine, state) = engine_with(&lap, true);
+        for sample in &lap[..100] {
+            engine.tick(&live(sample, 120.0 + sample.elapsed_s));
+        }
+        engine
+            .radio_tx
+            .send(RadioCall {
+                session_gen: engine.session_gen,
+                lap: engine.lap_seq,
+                text: "previous session".into(),
+            })
+            .unwrap();
+
+        engine.tick(&live(&lap[100], 0.1));
+
+        let hud = lock(&state);
+        assert!(hud.delta_s.is_none(), "old lap delta: {:?}", hud.delta_s);
+        assert!(hud.radio.is_none(), "old radio call: {:?}", hud.radio);
     }
 
     #[test]
@@ -1108,12 +1229,20 @@ mod tests {
         assert!(c.observe((67, 476), Some(2410.0)));
         assert!(!c.observe((67, 476), None), "same combo");
         assert!(c.due(t0));
+        c.start_lookup(mpsc::channel().1);
         let w1 = c.failed(&anyhow!("network down"), t0);
         assert_eq!(w1, Duration::from_secs(15));
         assert!(!c.due(t0 + Duration::from_secs(14)));
         assert!(c.due(t0 + w1), "transient failures are retried");
-        let w2 = c.failed(&anyhow!(RateLimited(Duration::from_secs(300))), t0);
-        assert_eq!(w2, Duration::from_secs(300), "Retry-After honored");
+        c.start_lookup(mpsc::channel().1);
+        let w2 = c.failed(&anyhow!("still down"), t0 + w1);
+        assert_eq!(w2, Duration::from_secs(30));
+        c.start_lookup(mpsc::channel().1);
+        let w3 = c.failed(
+            &anyhow!(RateLimited(Duration::from_secs(300))),
+            t0 + w1 + w2,
+        );
+        assert_eq!(w3, Duration::from_secs(300), "Retry-After honored");
         c.state = RefState::Resolved;
         assert!(!c.due(t0 + Duration::from_secs(3600)));
         // Disconnect forgets everything; the same combo is resolved again afterwards.
@@ -1137,7 +1266,7 @@ mod tests {
         let (mut e, _state) = engine_with(&lap, false);
         let stop: Shutdown = Arc::new(AtomicBool::new(true));
         // loop_forever + realtime would never return without the flag.
-        run_replay(&mut e, &lap, true, 1.0, true, &stop);
+        run_replay(&mut e, &lap, true, 1.0, true, &stop).unwrap();
         assert_eq!(e.cues_fired, 0);
     }
 }

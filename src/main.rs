@@ -168,7 +168,7 @@ fn run(cli: Cli) -> Result<()> {
         engine.set_reference(Some(reference));
 
         if cli.headless {
-            run_replay(&mut engine, &lap, false, 1.0, false, &shutdown);
+            run_replay(&mut engine, &lap, false, 1.0, false, &shutdown)?;
             println!("Cues fired: {}", engine.cues_fired);
             if engine.last_comparison.is_none() {
                 println!("(lap incomplete or no reference: no comparison)");
@@ -179,7 +179,7 @@ fn run(cli: Cli) -> Result<()> {
         let stop = shutdown.clone();
         let worker = move || {
             let mut engine = engine;
-            run_replay(&mut engine, &lap, true, speed, true, &stop);
+            run_replay(&mut engine, &lap, true, speed, true, &stop)
         };
         return run_with_optional_overlay(worker, show_overlay, state, shutdown, &cli, &cfg);
     }
@@ -194,7 +194,10 @@ fn run(cli: Cli) -> Result<()> {
             .with_context(|| format!("loading --ref {}", p.display()))?;
     }
     let stop = shutdown.clone();
-    let worker = move || run_live(engine, worker_cfg, cli_ref, stop);
+    let worker = move || {
+        run_live(engine, worker_cfg, cli_ref, stop);
+        Ok(())
+    };
     run_with_optional_overlay(worker, show_overlay, state, shutdown, &cli, &cfg)
 }
 
@@ -225,18 +228,17 @@ fn run_with_optional_overlay<F>(
     cfg: &Config,
 ) -> Result<()>
 where
-    F: FnOnce() + Send + 'static,
+    F: FnOnce() -> Result<()> + Send + 'static,
 {
     if !show_overlay {
-        worker();
-        return Ok(());
+        return worker();
     }
     let guard = SignalOnDrop(shutdown.clone());
     let handle = std::thread::Builder::new()
         .name("telemetry-60hz".into())
         .spawn(move || {
             let _guard = guard;
-            worker();
+            worker()
         })
         .context("spawning telemetry thread")?;
     if cli.unlock_overlay {
@@ -253,8 +255,8 @@ where
     );
     // Overlay gone (closed or failed): stop the worker and wait for it.
     shutdown.store(true, Ordering::Relaxed);
-    if handle.join().is_err() {
-        eprintln!("telemetry thread panicked");
-    }
-    result
+    let worker_result = handle
+        .join()
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("telemetry thread panicked")));
+    result.and(worker_result)
 }

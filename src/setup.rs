@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use iracing_coach::config::Config;
 use iracing_coach::engine::Reference;
+use serde_json::json;
 use std::path::{Path, PathBuf};
 
 pub fn run(config_path: PathBuf) -> Result<()> {
@@ -73,7 +74,15 @@ impl Setup {
         config.garage61_token = self.garage61_token.trim().to_owned();
         config.nvidia_nim_api_key = self.nvidia_key.trim().to_owned();
         if self.editing_existing {
-            config.save(&self.config_path)
+            Config::edit_file(&self.config_path, false, |fields| {
+                fields.insert("reference_csv".into(), json!(config.reference_csv));
+                fields.insert("garage61_token".into(), json!(config.garage61_token));
+                fields.insert(
+                    "nvidia_nim_api_key".into(),
+                    json!(config.nvidia_nim_api_key),
+                );
+                Ok(())
+            })
         } else {
             config.save_new(&self.config_path)
         }
