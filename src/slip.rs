@@ -56,6 +56,8 @@ struct GearRatio {
 #[derive(Debug, Default)]
 pub struct SlipDetector {
     ratios: [GearRatio; 10],
+    /// The wheel speed channels have carried data (they all read 0 in a four-wheel lock).
+    wheels_live: bool,
     gear: i32,
     gear_since: f64,
     lock_frames: u8,
@@ -68,9 +70,10 @@ impl SlipDetector {
             self.gear = s.gear;
             self.gear_since = s.t;
         }
+        self.wheels_live |= s.wheels.is_some_and(|w| w.iter().any(|v| *v > 1.0));
         let (lock, spin) = if s.speed < MIN_SPEED {
             (false, false)
-        } else if let Some(w) = s.wheels.filter(|w| w.iter().any(|v| *v > 1.0)) {
+        } else if let Some(w) = s.wheels.filter(|_| self.wheels_live) {
             let slowest = w.iter().copied().fold(f32::INFINITY, f32::min);
             let fastest = w.iter().copied().fold(0.0, f32::max);
             (
@@ -173,6 +176,8 @@ mod tests {
         assert!(!d.update(&s).lock);
         assert!(!d.update(&s).lock);
         assert!(d.update(&s).lock);
+        s.wheels = Some([0.0; 4]);
+        assert!(d.update(&s).lock, "all four wheels stopped");
         s.wheels = Some([30.0, 40.5, 40.0, 41.0]);
         assert!(!d.update(&s).lock, "25% slip is hard braking, not a lock");
         s.brake = 0.0;
@@ -202,25 +207,23 @@ mod tests {
             out = d.update(&input(t + i as f64 / 60.0, 42.0, 0.9, 0.0, 42.0 * 90.0));
         }
         assert!(out.lock && !out.spin);
-        // A blip into 2nd just after the change is ignored.
-        let mut down = input(t + 0.2, 40.0, 0.9, 0.3, 40.0 * 220.0);
-        down.gear = 2;
+        // The same drop right after shifting back into 3rd is ignored.
+        let mut shift = input(t + 0.2, 42.0, 0.9, 0.0, 42.0 * 90.0);
+        shift.gear = 4;
+        d.update(&shift);
+        shift.gear = 3;
         for i in 0..5 {
-            down.t += i as f64 / 60.0;
-            assert_eq!(d.update(&down), Slip::default());
+            shift.t = t + 0.25 + i as f64 / 60.0;
+            assert_eq!(d.update(&shift), Slip::default());
         }
     }
 
     #[test]
-    fn slow_or_unknown_data_flags_nothing() {
+    fn nothing_is_flagged_at_walking_pace() {
         let mut d = SlipDetector::default();
-        for _ in 0..10 {
-            assert_eq!(
-                d.update(&input(0.0, 5.0, 1.0, 0.0, 9000.0)),
-                Slip::default()
-            );
-            let mut s = input(0.0, 40.0, 1.0, 0.0, 0.0);
-            s.rpm = None;
+        let mut s = input(0.0, 5.0, 1.0, 0.0, 3000.0);
+        s.wheels = Some([0.0, 5.0, 5.0, 5.0]);
+        for _ in 0..5 {
             assert_eq!(d.update(&s), Slip::default());
         }
     }

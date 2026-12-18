@@ -499,11 +499,15 @@ fn draw_hud(ui: &mut egui::Ui, s: &LiveState) {
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let mut right = s.status.clone();
-            if let Some(d) = s.last_lap_delta_s {
-                right = format!("last {d:+.2}s  {right}");
-            }
-            ui.label(RichText::new(right).small().color(grey()));
+            // The radio call needs the room more than "LIVE track · car".
+            let status = if s.radio.is_some() { "" } else { &s.status };
+            let right = match s.last_lap_delta_s {
+                Some(d) => format!("last {d:+.2}s  {status}"),
+                None => status.to_string(),
+            };
+            ui.add(
+                egui::Label::new(RichText::new(right.trim_end()).small().color(grey())).truncate(),
+            );
             if let Some(radio) = s.radio.as_deref() {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.add(
