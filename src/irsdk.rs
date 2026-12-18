@@ -341,6 +341,8 @@ pub struct LiveSample {
     pub on_pit_road: bool,
     pub abs_active: bool,
     pub rpm: Option<f32>,
+    /// 1 = clutch fully engaged.
+    pub clutch: Option<f32>,
     /// LF, RF, LR, RR wheel speeds (m/s), when iRacing publishes them live.
     pub wheel_speeds: Option<[f32; 4]>,
 }
@@ -365,6 +367,7 @@ impl LiveSample {
             on_pit_road: vars.bool(buf, "OnPitRoad").unwrap_or(false),
             abs_active: vars.bool(buf, "BrakeABSactive").unwrap_or(false),
             rpm: vars.f32(buf, "RPM"),
+            clutch: vars.f32(buf, "Clutch"),
             wheel_speeds: (|| {
                 let [a, b, c, d] = WHEEL_SPEED_VARS.map(|n| vars.f32(buf, n));
                 Some([a?, b?, c?, d?])

@@ -4,16 +4,22 @@
 
 /// Below this car speed (m/s) nothing is flagged.
 const MIN_SPEED: f32 = 8.0;
+// Thresholds from ~270 laps of real .ibt recordings in 15 cars: hard braking peaks at
+// 9-13% slip with ABS and up to 34% on the MX-5, while real lockups go past 40%; traction
+// control holds 8-12% on power. The RPM checks found 27 of 39 spins and 6 of 6 driven-wheel
+// locks that the wheel speeds confirmed.
 /// A wheel this much slower than the car while braking is locking.
-const LOCK_SLIP: f32 = 0.15;
+const LOCK_SLIP: f32 = 0.35;
 /// A wheel this much faster than the car on throttle is spinning.
-const SPIN_SLIP: f32 = 0.12;
+const SPIN_SLIP: f32 = 0.15;
 /// RPM per m/s this much above the gear's learned ratio on throttle is wheelspin.
-const RPM_SPIN: f32 = 0.10;
+const RPM_SPIN: f32 = 0.15;
 /// RPM per m/s this much below the learned ratio on the brakes is a driven-wheel lock.
-const RPM_LOCK: f32 = 0.15;
+const RPM_LOCK: f32 = 0.35;
 /// Seconds after a gear change before the RPM ratio is trusted again.
 const SHIFT_HOLD_S: f64 = 0.5;
+/// Step (fraction of the ratio) of the running median per sample.
+const MEDIAN_STEP: f32 = 0.002;
 /// Ratio samples needed before a gear's ratio is used.
 const MIN_LEARNED: u32 = 30;
 /// Consecutive frames a condition must hold (50 ms at 60 Hz).
@@ -28,6 +34,8 @@ pub struct SlipInput {
     pub throttle: f32,
     pub gear: i32,
     pub rpm: Option<f32>,
+    /// 1 = clutch fully engaged. `None` = channel missing.
+    pub clutch: Option<f32>,
     /// LF, RF, LR, RR wheel speeds (m/s).
     pub wheels: Option<[f32; 4]>,
 }
@@ -91,7 +99,8 @@ impl SlipDetector {
         let Some(rpm) = s.rpm.filter(|r| *r > 500.0) else {
             return (false, false);
         };
-        let settled = s.t - self.gear_since >= SHIFT_HOLD_S;
+        // A slipping clutch moves RPM without the wheels.
+        let settled = s.t - self.gear_since >= SHIFT_HOLD_S && s.clutch.is_none_or(|c| c > 0.99);
         let Some(g) = usize::try_from(s.gear).ok().filter(|g| (1..10).contains(g)) else {
             return (false, false);
         };
@@ -107,15 +116,14 @@ impl SlipDetector {
         let lock = learned.samples >= MIN_LEARNED
             && s.brake > 0.1
             && ratio < learned.rpm_per_ms * (1.0 - RPM_LOCK);
-        // Learn on power with the wheels hooked up: follow drops fast, rises slowly, so
-        // short spins barely move it while the true gear ratio wins over time.
+        // Learn the gear's typical ratio on power: a running median (fixed steps toward
+        // each sample), so neither spins nor normal drivetrain wobble drag it away.
         if s.throttle > 0.2 && s.brake < 0.02 {
             let r = &mut self.ratios[g];
             if r.samples == 0 {
                 r.rpm_per_ms = ratio;
             } else {
-                let k = if ratio < r.rpm_per_ms { 0.2 } else { 0.01 };
-                r.rpm_per_ms += (ratio - r.rpm_per_ms) * k;
+                r.rpm_per_ms += r.rpm_per_ms * MEDIAN_STEP * (ratio - r.rpm_per_ms).signum();
             }
             r.samples = r.samples.saturating_add(1);
         }
@@ -135,6 +143,7 @@ mod tests {
             throttle,
             gear: 3,
             rpm: Some(rpm),
+            clutch: Some(1.0),
             wheels: None,
         }
     }
@@ -157,14 +166,14 @@ mod tests {
         let mut s = SlipInput {
             speed: 40.0,
             brake: 0.9,
-            wheels: Some([30.0, 40.0, 40.0, 40.0]),
+            wheels: Some([20.0, 40.0, 40.0, 40.0]),
             ..Default::default()
         };
         assert!(!d.update(&s).lock);
         assert!(!d.update(&s).lock);
         assert!(d.update(&s).lock);
-        s.wheels = Some([39.0, 40.5, 40.0, 41.0]);
-        assert!(!d.update(&s).lock, "a cornering spread is not a lock");
+        s.wheels = Some([30.0, 40.5, 40.0, 41.0]);
+        assert!(!d.update(&s).lock, "25% slip is hard braking, not a lock");
         s.brake = 0.0;
         s.throttle = 1.0;
         s.wheels = Some([40.0, 40.0, 47.0, 46.0]);
@@ -179,7 +188,7 @@ mod tests {
         let (mut d, t) = learned();
         let mut out = Slip::default();
         for i in 0..4 {
-            out = d.update(&input(t + i as f64 / 60.0, 42.0, 0.0, 1.0, 42.0 * 170.0));
+            out = d.update(&input(t + i as f64 / 60.0, 42.0, 0.0, 1.0, 42.0 * 180.0));
         }
         assert!(out.spin && !out.lock);
     }
@@ -189,7 +198,7 @@ mod tests {
         let (mut d, t) = learned();
         let mut out = Slip::default();
         for i in 0..4 {
-            out = d.update(&input(t + i as f64 / 60.0, 42.0, 0.9, 0.0, 42.0 * 100.0));
+            out = d.update(&input(t + i as f64 / 60.0, 42.0, 0.9, 0.0, 42.0 * 90.0));
         }
         assert!(out.lock && !out.spin);
         // A blip into 2nd just after the change is ignored.

@@ -658,6 +658,7 @@ impl CoachEngine {
                 throttle: s.throttle,
                 gear: s.gear,
                 rpm: s.rpm,
+                clutch: s.clutch,
                 wheels: s.wheel_speeds,
             });
             st.push_trace(TracePoint {
@@ -909,6 +910,7 @@ pub fn run_replay(
                 on_pit_road: false,
                 abs_active: s.abs_active,
                 rpm: None,
+                clutch: None,
                 wheel_speeds: None,
             });
         }
