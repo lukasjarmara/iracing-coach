@@ -32,6 +32,9 @@ const OPTIONAL_CHANNELS: &[&str] = &[
     "Lon",
     "SessionNum",
     "PlayerCarTowTime",
+    "WindVel",
+    "WindDir",
+    "YawNorth",
 ];
 
 #[inline]
@@ -370,6 +373,10 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
     let vh_lon = get_vh("Lon");
     let vh_session_num = get_vh("SessionNum");
     let vh_tow = get_vh("PlayerCarTowTime");
+    let vh_wind = match (get_vh("WindVel"), get_vh("WindDir"), get_vh("YawNorth")) {
+        (Some(v), Some(d), Some(y)) => Some((v, d, y)),
+        _ => None,
+    };
 
     let mut session_time = Vec::with_capacity(record_count);
     let mut lap = Vec::with_capacity(record_count);
@@ -389,6 +396,7 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
     let mut steer_torque_nm = vh_steer_torque.map(|_| Vec::with_capacity(record_count));
     let mut lat_accel = vh_lat_accel.map(|_| Vec::with_capacity(record_count));
     let mut yaw_rate = vh_yaw_rate.map(|_| Vec::with_capacity(record_count));
+    let mut wind_along_ms = vh_wind.map(|_| Vec::with_capacity(record_count));
     let mut max_ffb_nm = 0.0f32;
 
     let has_gps = vh_lat.is_some() && vh_lon.is_some();
@@ -423,6 +431,10 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
         fuel_level.push(vh_fuel.map_or(0.0, |v| read_var_f64(row, v) as f32));
         session_num.push(vh_session_num.map_or(0, |v| read_var_f64(row, v) as i32));
         tow_time.push(vh_tow.map_or(0.0, |v| read_var_f64(row, v) as f32));
+        if let (Some(out), Some((v, d, y))) = (wind_along_ms.as_mut(), vh_wind) {
+            let along = read_var_f64(row, v) * (read_var_f64(row, d) - read_var_f64(row, y)).cos();
+            out.push(along as f32);
+        }
 
         if let (Some(st_v), Some(vh_st)) = (steer_torque_nm.as_mut(), vh_steer_torque) {
             st_v.push(read_var_f64(row, vh_st) as f32);
@@ -516,6 +528,7 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
         steer_torque_nm,
         lat_accel,
         yaw_rate,
+        wind_along_ms,
         lat,
         lon,
     };

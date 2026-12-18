@@ -269,6 +269,7 @@ fn resample_lap(parsed: &ParsedIbt, slice: RawLapSlice, lap_time_sec: f64) -> Re
     let mut gear = vec![0i8; bins];
     let mut resampled_la = ch.lat_accel.as_ref().map(|_| vec![0.0f32; bins]);
     let mut resampled_yr = ch.yaw_rate.as_ref().map(|_| vec![0.0f32; bins]);
+    let mut wind_along_ms = ch.wind_along_ms.as_ref().map(|_| vec![0.0f32; bins]);
 
     if dists.len() < 2 {
         return ResampledLap {
@@ -287,6 +288,7 @@ fn resample_lap(parsed: &ParsedIbt, slice: RawLapSlice, lap_time_sec: f64) -> Re
             rotation_deg_s2: vec![0.0; bins],
             rpm,
             gear,
+            wind_along_ms: None,
         };
     }
 
@@ -348,6 +350,9 @@ fn resample_lap(parsed: &ParsedIbt, slice: RawLapSlice, lap_time_sec: f64) -> Re
         if let (Some(out), Some(src)) = (resampled_yr.as_mut(), ch.yaw_rate.as_ref()) {
             out[b] = src[i0] * (1.0 - alpha) + src[i1] * alpha;
         }
+        if let (Some(out), Some(src)) = (wind_along_ms.as_mut(), ch.wind_along_ms.as_ref()) {
+            out[b] = src[i0] * (1.0 - alpha) + src[i1] * alpha;
+        }
     }
 
     let (yaw_rate_deg_s, lat_g, balance_index, rotation_deg_s2) = compute_dynamics_channels(
@@ -376,6 +381,7 @@ fn resample_lap(parsed: &ParsedIbt, slice: RawLapSlice, lap_time_sec: f64) -> Re
         rotation_deg_s2,
         rpm,
         gear,
+        wind_along_ms,
     }
 }
 
@@ -1103,11 +1109,38 @@ fn flat_out_accel(lap: &ResampledLap, b: usize) -> Option<(f64, f64)> {
 /// exit is faster at that point, so it pulls a little less (`da/dv ≈ -3·K·v` near top speed)
 /// and is never mistaken for a tow. This also works where the car tops out and barely
 /// accelerates: a tow still pulls on there while the other laps stall.
+///
+/// With wind in the recording, each lap is first corrected to still air (drag goes with
+/// air speed², not ground speed²), so a lap with a tailwind is not called a tow. Whether
+/// `WindDir` means "from" or "to" is undocumented: both signs are tried and the one that makes
+/// the laps agree better is used. A steady wind changes nothing either way.
 pub fn detect_slipstream(laps: &BTreeMap<i32, ResampledLap>, nums: &[i32]) -> Vec<(i32, f64)> {
     if nums.len() < 4 {
         return Vec::new();
     }
+    let has_wind = nums.iter().all(|n| laps[n].wind_along_ms.is_some());
+    if !has_wind {
+        return slipstream_scores(laps, nums, 0.0).0;
+    }
+    let (plus, spread_plus) = slipstream_scores(laps, nums, 1.0);
+    let (minus, spread_minus) = slipstream_scores(laps, nums, -1.0);
+    if spread_plus <= spread_minus {
+        plus
+    } else {
+        minus
+    }
+}
+
+/// Slipstream hits with headwind = `wind_sign · wind_along_ms`, plus how much the laps
+/// disagree overall (mean |excess drag share|) to pick the wind sign by.
+fn slipstream_scores(
+    laps: &BTreeMap<i32, ResampledLap>,
+    nums: &[i32],
+    wind_sign: f64,
+) -> (Vec<(i32, f64)>, f64) {
+    let k = TYPICAL_DRAG_PER_M;
     let mut worst: BTreeMap<i32, f64> = BTreeMap::new();
+    let (mut disagreement, mut points) = (0.0f64, 0usize);
     for range in full_throttle_straights(laps, nums) {
         // Per lap: drag-share excess at each usable point of this straight.
         let mut excess: BTreeMap<i32, Vec<f64>> = BTreeMap::new();
@@ -1115,7 +1148,13 @@ pub fn detect_slipstream(laps: &BTreeMap<i32, ResampledLap>, nums: &[i32]) -> Ve
         for b in range.clone() {
             let here: Vec<(i32, f64, f64)> = nums
                 .iter()
-                .filter_map(|&n| flat_out_accel(&laps[&n], b).map(|(a, v)| (n, a, v)))
+                .filter_map(|&n| {
+                    let lap = &laps[&n];
+                    let (a, v) = flat_out_accel(lap, b)?;
+                    let head = wind_sign * lap.wind_along_ms.as_ref().map_or(0.0, |w| w[b] as f64);
+                    // Still-air acceleration: give back the drag the headwind added.
+                    Some((n, a + k * ((v + head).powi(2) - v * v), v))
+                })
                 .collect();
             if here.len() < 4 {
                 continue;
@@ -1125,11 +1164,11 @@ pub fn detect_slipstream(laps: &BTreeMap<i32, ResampledLap>, nums: &[i32]) -> Ve
             if v_typ * 3.6 < MIN_TOW_SPEED_KPH as f64 {
                 continue;
             }
-            let drag = TYPICAL_DRAG_PER_M * v_typ * v_typ;
+            let drag = k * v_typ * v_typ;
             // Acceleration each lap would have at the typical speed here.
             let at_typ: Vec<(i32, f64)> = here
                 .iter()
-                .map(|&(n, a, v)| (n, a + 3.0 * TYPICAL_DRAG_PER_M * v_typ * (v - v_typ)))
+                .map(|&(n, a, v)| (n, a + 3.0 * k * v_typ * (v - v_typ)))
                 .collect();
             for &(n, a) in &at_typ {
                 let others: Vec<f64> = at_typ
@@ -1137,10 +1176,10 @@ pub fn detect_slipstream(laps: &BTreeMap<i32, ResampledLap>, nums: &[i32]) -> Ve
                     .filter(|(m, _)| *m != n)
                     .map(|x| x.1)
                     .collect();
-                excess
-                    .entry(n)
-                    .or_default()
-                    .push((a - median(&others)) / drag);
+                let ex = (a - median(&others)) / drag;
+                disagreement += ex.abs();
+                points += 1;
+                excess.entry(n).or_default().push(ex);
             }
             let all: Vec<f64> = at_typ.iter().map(|x| x.1).collect();
             noise.push(robust_spread(&all) / drag);
@@ -1160,5 +1199,10 @@ pub fn detect_slipstream(laps: &BTreeMap<i32, ResampledLap>, nums: &[i32]) -> Ve
             }
         }
     }
-    worst.into_iter().collect()
+    let spread = if points == 0 {
+        0.0
+    } else {
+        disagreement / points as f64
+    };
+    (worst.into_iter().collect(), spread)
 }

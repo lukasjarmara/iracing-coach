@@ -106,6 +106,10 @@ pub struct RawTelemetryChannels {
     pub steer_torque_nm: Option<Vec<f32>>,
     pub lat_accel: Option<Vec<f32>>,
     pub yaw_rate: Option<Vec<f32>>,
+    /// Wind along the car's heading (m/s): `WindVel · cos(WindDir − YawNorth)`. iRacing
+    /// measures the wind at start/finish and does not say whether `WindDir` is where it
+    /// blows from or to, so the sign is settled from the laps (see `detect_slipstream`).
+    pub wind_along_ms: Option<Vec<f32>>,
     pub lat: Option<Vec<f64>>,
     pub lon: Option<Vec<f64>>,
 }
@@ -179,6 +183,8 @@ pub struct ResampledLap {
     pub rotation_deg_s2: Vec<f32>,
     pub rpm: Vec<f32>,
     pub gear: Vec<i8>,
+    /// Wind along the car's heading (m/s), when the recording has wind and heading.
+    pub wind_along_ms: Option<Vec<f32>>,
 }
 
 #[derive(Debug, Clone)]
@@ -263,6 +269,7 @@ impl RawTelemetryChannels {
             steer_torque_nm: self.steer_torque_nm.as_ref().map(v),
             lat_accel: self.lat_accel.as_ref().map(v),
             yaw_rate: self.yaw_rate.as_ref().map(v),
+            wind_along_ms: self.wind_along_ms.as_ref().map(v),
             lat: self.lat.as_ref().map(|x| x[r.clone()].to_vec()),
             lon: self.lon.as_ref().map(|x| x[r.clone()].to_vec()),
         }

@@ -172,7 +172,13 @@ mod tests {
             .iter()
             .all(|c| matches!(
                 c.as_str(),
-                "LatAccel" | "YawRate" | "SessionNum" | "PlayerCarTowTime"
+                "LatAccel"
+                    | "YawRate"
+                    | "SessionNum"
+                    | "PlayerCarTowTime"
+                    | "WindVel"
+                    | "WindDir"
+                    | "YawNorth"
             )));
         assert!(parsed.channels.sample_count > 10_000);
     }
@@ -379,47 +385,49 @@ mod tests {
         // each): a = P/v - K·v² with GT-like power and drag, `power` and `drag` scaling them.
         // A better exit starts the straight faster with the same car; a tow has less drag.
         // Only the tow may be flagged.
-        let straight_lap = |n: i32, v_entry_kph: f64, power: f64, drag: f64, p_base: f64| {
-            let bins = crate::debrief::ibt::analyzer::RESAMPLE_BINS;
-            let dx = 2.0; // metres per bin
-            let k = 3.5e-4 * drag;
-            let p = p_base * power;
-            let mut speed = vec![0.0f32; bins];
-            let mut thr = vec![30.0f32; bins];
-            let mut t = vec![0.0f32; bins];
-            let mut v = v_entry_kph / 3.6;
-            for b in 0..bins {
-                if (200..600).contains(&b) {
-                    thr[b] = 100.0;
-                    // Two half steps of dv = a·dt, dt = dx / v.
-                    for _ in 0..2 {
-                        v += (p / v - k * v * v) / v * (dx / 2.0);
+        let straight_lap =
+            |n: i32, v_entry_kph: f64, power: f64, drag: f64, p_base: f64, head: f64| {
+                let bins = crate::debrief::ibt::analyzer::RESAMPLE_BINS;
+                let dx = 2.0; // metres per bin
+                let k = 3.5e-4 * drag;
+                let p = p_base * power;
+                let mut speed = vec![0.0f32; bins];
+                let mut thr = vec![30.0f32; bins];
+                let mut t = vec![0.0f32; bins];
+                let mut v = v_entry_kph / 3.6;
+                for b in 0..bins {
+                    if (200..600).contains(&b) {
+                        thr[b] = 100.0;
+                        // Two half steps of dv = a·dt, dt = dx / v.
+                        for _ in 0..2 {
+                            v += (p / v - k * (v + head).powi(2)) / v * (dx / 2.0);
+                        }
+                    }
+                    speed[b] = (v * 3.6) as f32;
+                    if b > 0 {
+                        t[b] = t[b - 1] + (dx / v) as f32;
                     }
                 }
-                speed[b] = (v * 3.6) as f32;
-                if b > 0 {
-                    t[b] = t[b - 1] + (dx / v) as f32;
+                let z = vec![0.0f32; bins];
+                crate::debrief::ibt::types::ResampledLap {
+                    lap_number: n,
+                    bins,
+                    elapsed_time: t,
+                    speed_kph: speed,
+                    throttle_pct: thr,
+                    brake_pct: z.clone(),
+                    steering_deg: z.clone(),
+                    steer_force_nm: z.clone(),
+                    steer_force_pct: z.clone(),
+                    yaw_rate_deg_s: z.clone(),
+                    lat_g: z.clone(),
+                    balance_index: z.clone(),
+                    rotation_deg_s2: z.clone(),
+                    rpm: z,
+                    gear: vec![4; bins],
+                    wind_along_ms: Some(vec![head as f32; bins]),
                 }
-            }
-            let z = vec![0.0f32; bins];
-            crate::debrief::ibt::types::ResampledLap {
-                lap_number: n,
-                bins,
-                elapsed_time: t,
-                speed_kph: speed,
-                throttle_pct: thr,
-                brake_pct: z.clone(),
-                steering_deg: z.clone(),
-                steer_force_nm: z.clone(),
-                steer_force_pct: z.clone(),
-                yaw_rate_deg_s: z.clone(),
-                lat_g: z.clone(),
-                balance_index: z.clone(),
-                rotation_deg_s2: z.clone(),
-                rpm: z,
-                gear: vec![4; bins],
-            }
-        };
+            };
         // Accelerating straight: ~250 W/kg-class power, ~280 km/h terminal speed.
         let gt_power = 3.5e-4 * (280.0f64 / 3.6).powi(3);
         let mut laps = std::collections::BTreeMap::new();
@@ -431,7 +439,7 @@ mod tests {
             (5, 152.0, 1.0, 1.0), // much better exit, same car
             (6, 140.0, 1.0, 0.8), // tow: 20 % less drag
         ] {
-            laps.insert(n, straight_lap(n, v_exit, power, drag, gt_power));
+            laps.insert(n, straight_lap(n, v_exit, power, drag, gt_power, 0.0));
         }
         let hits = crate::debrief::ibt::analyzer::detect_slipstream(&laps, &[1, 2, 3, 4, 5, 6]);
         assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), vec![6]);
@@ -442,32 +450,51 @@ mod tests {
         // (wind) must not. Timing the last km/h fails here: 1.5 % less drag already gets
         // through it 2-3x quicker, because the car barely accelerates.
         let top_power = 3.5e-4 * (200.0f64 / 3.6).powi(3);
-        let topped_lap =
-            |n: i32, v_entry: f64, drag: f64| straight_lap(n, v_entry, 1.0, drag, top_power);
+        let topped_lap = |n: i32, v_entry: f64, drag: f64, head: f64| {
+            straight_lap(n, v_entry, 1.0, drag, top_power, head)
+        };
         let mut laps = std::collections::BTreeMap::new();
-        for (n, v_entry, drag) in [
-            (1, 197.0, 1.0),
-            (2, 197.4, 1.015),
-            (3, 196.8, 0.99),
-            (4, 197.2, 1.0),
-            (5, 198.3, 1.0),   // better exit
-            (6, 197.0, 0.985), // a bit of tailwind
-            (7, 197.1, 0.85),  // tow
+        for (n, v_entry, drag, head) in [
+            (1, 197.0, 1.0, 0.0),
+            (2, 197.4, 1.015, 0.0),
+            (3, 196.8, 0.99, 0.0),
+            (4, 197.2, 1.0, 0.0),
+            (5, 198.3, 1.0, 0.0),   // better exit
+            (6, 197.0, 0.985, 0.0), // unrecorded gust: 1.5 % less drag
+            (7, 197.1, 0.85, 0.0),  // tow
+            (8, 197.0, 1.0, -5.0),  // wind turned: 5 m/s tailwind, in the data
         ] {
-            laps.insert(n, topped_lap(n, v_entry, drag));
+            laps.insert(n, topped_lap(n, v_entry, drag, head));
         }
         let top: Vec<f32> = laps
             .values()
-            .filter(|l| l.lap_number != 7)
+            .filter(|l| l.lap_number < 7)
             .map(|l| l.speed_kph[599])
             .collect();
         assert!(top.iter().all(|&v| v < 203.0), "near top speed: {top:?}");
-        let hits = crate::debrief::ibt::analyzer::detect_slipstream(&laps, &[1, 2, 3, 4, 5, 6, 7]);
-        assert_eq!(
-            hits.iter().map(|h| h.0).collect::<Vec<_>>(),
-            vec![7],
-            "{hits:?}"
-        );
+        let all = [1, 2, 3, 4, 5, 6, 7, 8];
+        let flagged =
+            |laps: &std::collections::BTreeMap<i32, crate::debrief::ibt::types::ResampledLap>| {
+                crate::debrief::ibt::analyzer::detect_slipstream(laps, &all)
+                    .iter()
+                    .map(|h| h.0)
+                    .collect::<Vec<_>>()
+            };
+        assert_eq!(flagged(&laps), vec![7]);
+        // Whether WindDir means "from" or "to" is settled from the laps.
+        let mut flipped = laps.clone();
+        for l in flipped.values_mut() {
+            for w in l.wind_along_ms.as_mut().unwrap() {
+                *w = -*w;
+            }
+        }
+        assert_eq!(flagged(&flipped), vec![7]);
+        // Without wind in the data, the 5 m/s tailwind lap would pass for a tow.
+        let mut no_wind = laps.clone();
+        for l in no_wind.values_mut() {
+            l.wind_along_ms = None;
+        }
+        assert_eq!(flagged(&no_wind), vec![7, 8]);
 
         // Garage 61 fast laps: fastest first, hidden telemetry dropped.
         let lap = |id: &str, t: f64, vis: bool| G61LapSummary {

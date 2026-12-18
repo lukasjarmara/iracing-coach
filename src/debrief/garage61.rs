@@ -918,6 +918,7 @@ pub fn analyze_g61_csv_laps(
             steer_torque_nm,
             lat_accel,
             yaw_rate,
+            wind_along_ms: None,
             lat,
             lon,
         },
@@ -1052,6 +1053,7 @@ pub fn overlay_g61_reference_lap(
             rotation_deg_s2,
             rpm,
             gear,
+            wind_along_ms: None,
         },
     );
 
