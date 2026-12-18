@@ -140,7 +140,7 @@ impl StintDebriefApp {
         apply_pitwall_theme(ctx);
 
         let watcher = IbtFolderWatcher::default_iracing_telemetry_dir()
-            .and_then(|dir| IbtFolderWatcher::start(dir).ok());
+            .and_then(|dir| IbtFolderWatcher::start(dir, ctx.clone()).ok());
 
         Self {
             session: None,
@@ -679,7 +679,7 @@ impl StintDebriefApp {
                             if self.watcher.is_some() {
                                 self.watcher = None;
                             } else if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                match IbtFolderWatcher::start(dir) {
+                                match IbtFolderWatcher::start(dir, ctx.clone()) {
                                     Ok(w) => self.watcher = Some(w),
                                     Err(e) => self.error = Some(e),
                                 }

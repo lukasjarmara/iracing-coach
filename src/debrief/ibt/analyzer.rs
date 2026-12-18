@@ -871,8 +871,8 @@ pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
         }
     }
 
-    // Slipstream: same stretch of straight, same speed range, clearly less time to accelerate
-    // through it than this driver's usual → less drag → a car ahead was giving a tow.
+    // Slipstream: clearly more pull than this driver's other laps on the same straight
+    // → less drag → a car ahead was giving a tow.
     let candidates: Vec<i32> = laps
         .iter()
         .filter(|l| l.is_clean && resampled_laps.contains_key(&l.lap_number))
@@ -1051,6 +1051,8 @@ const SLIPSTREAM_NOISE_FACTOR: f64 = 3.0;
 const MIN_STRAIGHT_BINS: usize = 25;
 /// Below this, drag (and so any tow) is too small to measure.
 const MIN_TOW_SPEED_KPH: f32 = 120.0;
+/// Laps are only compared with laps this close in speed at the same point (share of speed).
+const SIMILAR_SPEED: f64 = 0.05;
 /// Acceleration is taken over ±this many resample bins.
 const ACCEL_WINDOW_BINS: usize = 4;
 
@@ -1104,56 +1106,38 @@ fn flat_out_accel(lap: &ResampledLap, b: usize) -> Option<(f64, f64)> {
 }
 
 /// Returns `(lap, drag share)` for laps that pulled clearly harder than usual on some
-/// straight, as if that share of the drag were gone. Laps are compared at the same point of
-/// the same straight, which cancels hills, after correcting for their speed there: a better
-/// exit is faster at that point, so it pulls a little less (`da/dv ≈ -3·K·v` near top speed)
-/// and is never mistaken for a tow. This also works where the car tops out and barely
-/// accelerates: a tow still pulls on there while the other laps stall.
+/// straight, as if that share of the drag were gone.
 ///
-/// With wind in the recording, each lap is first corrected to still air (drag goes with
-/// air speed², not ground speed²), so a lap with a tailwind is not called a tow. Whether
-/// `WindDir` means "from" or "to" is undocumented: both signs are tried and the one that makes
-/// the laps agree better is used. A steady wind changes nothing either way.
+/// Flat out, `a = P/v − K·(v + headwind)² − hill`. At each point of a straight every lap
+/// gives its pulling power `P = v·(a + K·(v + headwind)²)`. An identical car has the same `P`
+/// whatever its exit speed, so a better or worse exit is never a tow. A tow (drag `K` down by
+/// a share `s`) raises it by `s·K·v·(v + headwind)²`; the score divides by the still-air `K·v³`. Laps are compared at the same point, so the hill
+/// cancels, and only with laps within ±5 % of their speed there, which keeps the small `hill·Δv`
+/// leftover well under the threshold. Near top speed this still works: the tow pulls on while
+/// the other laps stall.
+///
+/// Wind is iRacing's start/finish wind along the car's heading. `WindDir` is taken as the
+/// direction the wind comes from (the usual weather convention), so `WindDir == YawNorth` is
+/// a headwind. A steady wind cancels between laps; it matters when it changes in a session.
 pub fn detect_slipstream(laps: &BTreeMap<i32, ResampledLap>, nums: &[i32]) -> Vec<(i32, f64)> {
     if nums.len() < 4 {
         return Vec::new();
     }
-    let has_wind = nums.iter().all(|n| laps[n].wind_along_ms.is_some());
-    if !has_wind {
-        return slipstream_scores(laps, nums, 0.0).0;
-    }
-    let (plus, spread_plus) = slipstream_scores(laps, nums, 1.0);
-    let (minus, spread_minus) = slipstream_scores(laps, nums, -1.0);
-    if spread_plus <= spread_minus {
-        plus
-    } else {
-        minus
-    }
-}
-
-/// Slipstream hits with headwind = `wind_sign · wind_along_ms`, plus how much the laps
-/// disagree overall (mean |excess drag share|) to pick the wind sign by.
-fn slipstream_scores(
-    laps: &BTreeMap<i32, ResampledLap>,
-    nums: &[i32],
-    wind_sign: f64,
-) -> (Vec<(i32, f64)>, f64) {
     let k = TYPICAL_DRAG_PER_M;
     let mut worst: BTreeMap<i32, f64> = BTreeMap::new();
-    let (mut disagreement, mut points) = (0.0f64, 0usize);
     for range in full_throttle_straights(laps, nums) {
         // Per lap: drag-share excess at each usable point of this straight.
         let mut excess: BTreeMap<i32, Vec<f64>> = BTreeMap::new();
         let mut noise: Vec<f64> = Vec::new();
         for b in range.clone() {
+            // (lap, pulling power per kg, speed)
             let here: Vec<(i32, f64, f64)> = nums
                 .iter()
                 .filter_map(|&n| {
                     let lap = &laps[&n];
                     let (a, v) = flat_out_accel(lap, b)?;
-                    let head = wind_sign * lap.wind_along_ms.as_ref().map_or(0.0, |w| w[b] as f64);
-                    // Still-air acceleration: give back the drag the headwind added.
-                    Some((n, a + k * ((v + head).powi(2) - v * v), v))
+                    let head = lap.wind_along_ms.as_ref().map_or(0.0, |w| w[b] as f64);
+                    Some((n, v * (a + k * (v + head).powi(2)), v))
                 })
                 .collect();
             if here.len() < 4 {
@@ -1164,25 +1148,22 @@ fn slipstream_scores(
             if v_typ * 3.6 < MIN_TOW_SPEED_KPH as f64 {
                 continue;
             }
-            let drag = k * v_typ * v_typ;
-            // Acceleration each lap would have at the typical speed here.
-            let at_typ: Vec<(i32, f64)> = here
-                .iter()
-                .map(|&(n, a, v)| (n, a + 3.0 * k * v_typ * (v - v_typ)))
-                .collect();
-            for &(n, a) in &at_typ {
-                let others: Vec<f64> = at_typ
+            for &(n, p, v) in &here {
+                let others: Vec<f64> = here
                     .iter()
-                    .filter(|(m, _)| *m != n)
+                    .filter(|(m, _, vm)| *m != n && (vm - v).abs() <= SIMILAR_SPEED * v)
                     .map(|x| x.1)
                     .collect();
-                let ex = (a - median(&others)) / drag;
-                disagreement += ex.abs();
-                points += 1;
-                excess.entry(n).or_default().push(ex);
+                if others.len() < 3 {
+                    continue;
+                }
+                excess
+                    .entry(n)
+                    .or_default()
+                    .push((p - median(&others)) / (k * v.powi(3)));
             }
-            let all: Vec<f64> = at_typ.iter().map(|x| x.1).collect();
-            noise.push(robust_spread(&all) / drag);
+            let powers: Vec<f64> = here.iter().map(|x| x.1).collect();
+            noise.push(robust_spread(&powers) / (k * v_typ.powi(3)));
         }
         if noise.is_empty() {
             continue;
@@ -1199,10 +1180,5 @@ fn slipstream_scores(
             }
         }
     }
-    let spread = if points == 0 {
-        0.0
-    } else {
-        disagreement / points as f64
-    };
-    (worst.into_iter().collect(), spread)
+    worst.into_iter().collect()
 }

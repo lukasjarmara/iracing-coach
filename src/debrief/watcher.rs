@@ -3,6 +3,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use eframe::egui;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
 /// Passive OS-level directory watcher for iRacing `.ibt` files.
@@ -14,7 +15,8 @@ pub struct IbtFolderWatcher {
 }
 
 impl IbtFolderWatcher {
-    pub fn start(dir: PathBuf) -> Result<Self, String> {
+    /// `ctx` is woken when a finished recording is ready, so an idle window picks it up.
+    pub fn start(dir: PathBuf, ctx: egui::Context) -> Result<Self, String> {
         let (raw_tx, raw_rx) = mpsc::channel::<PathBuf>();
         let (ready_tx, ready_rx) = mpsc::channel::<PathBuf>();
 
@@ -49,7 +51,15 @@ impl IbtFolderWatcher {
             .spawn(move || {
                 let mut pending: Option<(PathBuf, u64, Instant)> = None;
                 loop {
-                    match raw_rx.recv_timeout(Duration::from_millis(400)) {
+                    // Nothing pending: sleep until the OS reports a change.
+                    let next = if pending.is_some() {
+                        raw_rx.recv_timeout(Duration::from_millis(400))
+                    } else {
+                        raw_rx
+                            .recv()
+                            .map_err(|_| mpsc::RecvTimeoutError::Disconnected)
+                    };
+                    match next {
                         Ok(path) => {
                             let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                             pending = Some((path, size, Instant::now()));
@@ -61,6 +71,7 @@ impl IbtFolderWatcher {
                                 if curr_size > 144 && curr_size == last_size {
                                     if last_change.elapsed() >= Duration::from_millis(1500) {
                                         let _ = ready_tx.send(path);
+                                        ctx.request_repaint();
                                     } else {
                                         pending = Some((path, curr_size, last_change));
                                     }

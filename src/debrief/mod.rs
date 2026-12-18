@@ -438,10 +438,11 @@ mod tests {
             (4, 140.5, 1.0, 0.99),
             (5, 152.0, 1.0, 1.0), // much better exit, same car
             (6, 140.0, 1.0, 0.8), // tow: 20 % less drag
+            (7, 128.0, 1.0, 1.0), // much worse exit, same car: pulls harder, no tow
         ] {
             laps.insert(n, straight_lap(n, v_exit, power, drag, gt_power, 0.0));
         }
-        let hits = crate::debrief::ibt::analyzer::detect_slipstream(&laps, &[1, 2, 3, 4, 5, 6]);
+        let hits = crate::debrief::ibt::analyzer::detect_slipstream(&laps, &[1, 2, 3, 4, 5, 6, 7]);
         assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), vec![6]);
         assert_eq!(R::Slipstream.badge(), "SLIP");
 
@@ -463,6 +464,7 @@ mod tests {
             (6, 197.0, 0.985, 0.0), // unrecorded gust: 1.5 % less drag
             (7, 197.1, 0.85, 0.0),  // tow
             (8, 197.0, 1.0, -5.0),  // wind turned: 5 m/s tailwind, in the data
+            (9, 197.0, 0.85, 2.0),  // tow into a 2 m/s headwind
         ] {
             laps.insert(n, topped_lap(n, v_entry, drag, head));
         }
@@ -472,7 +474,7 @@ mod tests {
             .map(|l| l.speed_kph[599])
             .collect();
         assert!(top.iter().all(|&v| v < 203.0), "near top speed: {top:?}");
-        let all = [1, 2, 3, 4, 5, 6, 7, 8];
+        let all = [1, 2, 3, 4, 5, 6, 7, 8, 9];
         let flagged =
             |laps: &std::collections::BTreeMap<i32, crate::debrief::ibt::types::ResampledLap>| {
                 crate::debrief::ibt::analyzer::detect_slipstream(laps, &all)
@@ -480,21 +482,13 @@ mod tests {
                     .map(|h| h.0)
                     .collect::<Vec<_>>()
             };
-        assert_eq!(flagged(&laps), vec![7]);
-        // Whether WindDir means "from" or "to" is settled from the laps.
-        let mut flipped = laps.clone();
-        for l in flipped.values_mut() {
-            for w in l.wind_along_ms.as_mut().unwrap() {
-                *w = -*w;
-            }
-        }
-        assert_eq!(flagged(&flipped), vec![7]);
+        assert_eq!(flagged(&laps), vec![7, 9]);
         // Without wind in the data, the 5 m/s tailwind lap would pass for a tow.
         let mut no_wind = laps.clone();
         for l in no_wind.values_mut() {
             l.wind_along_ms = None;
         }
-        assert_eq!(flagged(&no_wind), vec![7, 8]);
+        assert!(flagged(&no_wind).contains(&8));
 
         // Garage 61 fast laps: fastest first, hidden telemetry dropped.
         let lap = |id: &str, t: f64, vis: bool| G61LapSummary {

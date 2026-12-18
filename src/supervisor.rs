@@ -10,6 +10,8 @@ use std::time::{Duration, Instant};
 const POLL: Duration = Duration::from_secs(2);
 /// iRacing gone this long: stop the coach (and its overlay).
 const SIM_GONE_GRACE: Duration = Duration::from_secs(20);
+/// A coach that keeps failing is left stopped after this many tries per iRacing session.
+const MAX_FAILURES: u32 = 3;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoachState {
@@ -38,8 +40,10 @@ struct Inner {
     enabled: bool,
     child: Option<Child>,
     state: CoachState,
-    /// Set when the coach exits on its own; cleared when iRacing disconnects.
+    /// Set when the overlay is closed or the coach keeps failing; cleared when iRacing
+    /// disconnects.
     hold: bool,
+    failures: u32,
     sim_last_seen: Option<Instant>,
     shutdown: bool,
 }
@@ -60,6 +64,7 @@ impl Supervisor {
                 child: None,
                 state: CoachState::WaitingForSim,
                 hold: false,
+                failures: 0,
                 sim_last_seen: None,
                 shutdown: false,
             })),
@@ -107,6 +112,7 @@ impl Supervisor {
         let mut g = self.lock();
         kill(&mut g.child);
         g.hold = false;
+        g.failures = 0;
         g.state = CoachState::WaitingForSim;
     }
 
@@ -125,8 +131,9 @@ impl Supervisor {
         self.config.with_file_name("coach.log")
     }
 
-    /// Opens the coach settings window; restarts a running coach once it is saved.
+    /// Opens the coach settings window; restarts a running coach if the settings changed.
     pub fn open_setup(&self) {
+        let before = std::fs::read(&self.config).ok();
         let mut cmd = Command::new(&self.exe);
         cmd.arg("--setup").arg("--config").arg(&self.config);
         prepare(&mut cmd, &self.exe);
@@ -136,7 +143,8 @@ impl Supervisor {
             .name("coach-setup".into())
             .spawn(move || {
                 let _ = child.wait();
-                if sup.state() == CoachState::Running {
+                let changed = std::fs::read(&sup.config).ok() != before;
+                if changed && sup.state() == CoachState::Running {
                     sup.restart();
                 }
             });
@@ -159,12 +167,17 @@ impl Supervisor {
         if let Some(child) = g.child.as_mut() {
             if let Ok(Some(status)) = child.try_wait() {
                 g.child = None;
-                g.hold = true;
-                g.state = CoachState::Exited(if status.success() {
-                    "Overlay closed".into()
+                if status.success() {
+                    g.hold = true;
+                    g.state = CoachState::Exited("Overlay closed".into());
                 } else {
-                    format!("Exited with {status}; see {}", self.log_path().display())
-                });
+                    g.failures += 1;
+                    g.hold = g.failures >= MAX_FAILURES;
+                    g.state = CoachState::Exited(format!(
+                        "Exited with {status}; see {}",
+                        self.log_path().display()
+                    ));
+                }
             }
         }
         if !self.config.exists() {
@@ -185,22 +198,20 @@ impl Supervisor {
             .sim_last_seen
             .is_some_and(|t| now.duration_since(t) < SIM_GONE_GRACE);
 
-        if g.child.is_some() {
-            if !sim_recent {
-                kill(&mut g.child);
-                g.state = CoachState::WaitingForSim;
-            }
-        } else if !sim_recent {
+        if !sim_recent {
+            kill(&mut g.child);
             g.hold = false;
+            g.failures = 0;
             g.state = CoachState::WaitingForSim;
-        } else if sim && !g.hold && !g.shutdown && g.enabled {
+        } else if g.child.is_none() && sim && !g.hold && !g.shutdown && g.enabled {
             match self.spawn_coach() {
                 Ok(child) => {
                     g.child = Some(child);
                     g.state = CoachState::Running;
                 }
                 Err(e) => {
-                    g.hold = true;
+                    g.failures += 1;
+                    g.hold = g.failures >= MAX_FAILURES;
                     g.state = CoachState::Exited(format!("Could not start: {e}"));
                 }
             }

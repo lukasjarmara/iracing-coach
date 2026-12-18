@@ -106,9 +106,8 @@ pub struct RawTelemetryChannels {
     pub steer_torque_nm: Option<Vec<f32>>,
     pub lat_accel: Option<Vec<f32>>,
     pub yaw_rate: Option<Vec<f32>>,
-    /// Wind along the car's heading (m/s): `WindVel · cos(WindDir − YawNorth)`. iRacing
-    /// measures the wind at start/finish and does not say whether `WindDir` is where it
-    /// blows from or to, so the sign is settled from the laps (see `detect_slipstream`).
+    /// Headwind along the car's heading (m/s): `WindVel · cos(WindDir − YawNorth)`, with
+    /// `WindDir` the direction the wind comes from. iRacing measures it at start/finish.
     pub wind_along_ms: Option<Vec<f32>>,
     pub lat: Option<Vec<f64>>,
     pub lon: Option<Vec<f64>>,
