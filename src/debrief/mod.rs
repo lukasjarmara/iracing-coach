@@ -375,26 +375,30 @@ mod tests {
             analyze_ibt(&base).laps.len()
         );
 
-        // Slipstream vs better exit, on a physics-built straight (bins 200..600 flat out):
-        // v² = v0² + 2·a·x. A better exit starts the straight faster with the same pull; a tow
-        // pulls harder (less drag). Only the tow may be flagged.
-        let straight_lap = |n: i32, v_exit: f64, accel: f64| {
+        // Slipstream vs better exit, on physics-built straights (bins 200..600 flat out, 2 m
+        // each): a = P/v - K·v² with GT-like power and drag, `power` and `drag` scaling them.
+        // A better exit starts the straight faster with the same car; a tow has less drag.
+        // Only the tow may be flagged.
+        let straight_lap = |n: i32, v_entry_kph: f64, power: f64, drag: f64, p_base: f64| {
             let bins = crate::debrief::ibt::analyzer::RESAMPLE_BINS;
             let dx = 2.0; // metres per bin
+            let k = 3.5e-4 * drag;
+            let p = p_base * power;
             let mut speed = vec![0.0f32; bins];
             let mut thr = vec![30.0f32; bins];
             let mut t = vec![0.0f32; bins];
+            let mut v = v_entry_kph / 3.6;
             for b in 0..bins {
-                let v = if (200..600).contains(&b) {
+                if (200..600).contains(&b) {
                     thr[b] = 100.0;
-                    let x = (b - 200) as f64 * dx;
-                    ((v_exit / 3.6).powi(2) + 2.0 * accel * x).sqrt() * 3.6
-                } else {
-                    v_exit
-                };
-                speed[b] = v as f32;
+                    // Two half steps of dv = a·dt, dt = dx / v.
+                    for _ in 0..2 {
+                        v += (p / v - k * v * v) / v * (dx / 2.0);
+                    }
+                }
+                speed[b] = (v * 3.6) as f32;
                 if b > 0 {
-                    t[b] = t[b - 1] + (dx / (v / 3.6)) as f32;
+                    t[b] = t[b - 1] + (dx / v) as f32;
                 }
             }
             let z = vec![0.0f32; bins];
@@ -416,20 +420,54 @@ mod tests {
                 gear: vec![4; bins],
             }
         };
+        // Accelerating straight: ~250 W/kg-class power, ~280 km/h terminal speed.
+        let gt_power = 3.5e-4 * (280.0f64 / 3.6).powi(3);
         let mut laps = std::collections::BTreeMap::new();
-        for (n, v_exit, accel) in [
-            (1, 100.0, 4.0),
-            (2, 101.0, 4.05),
-            (3, 99.5, 3.95),
-            (4, 100.5, 4.0),
-            (5, 109.0, 4.0), // much better exit, same pull
-            (6, 100.0, 5.0), // tow: 25 % more pull
+        for (n, v_exit, power, drag) in [
+            (1, 140.0, 1.0, 1.0),
+            (2, 141.0, 1.005, 1.0),
+            (3, 139.5, 0.995, 1.01),
+            (4, 140.5, 1.0, 0.99),
+            (5, 152.0, 1.0, 1.0), // much better exit, same car
+            (6, 140.0, 1.0, 0.8), // tow: 20 % less drag
         ] {
-            laps.insert(n, straight_lap(n, v_exit, accel));
+            laps.insert(n, straight_lap(n, v_exit, power, drag, gt_power));
         }
         let hits = crate::debrief::ibt::analyzer::detect_slipstream(&laps, &[1, 2, 3, 4, 5, 6]);
         assert_eq!(hits.iter().map(|h| h.0).collect::<Vec<_>>(), vec![6]);
         assert_eq!(R::Slipstream.badge(), "SLIP");
+
+        // Topping out: terminal speed 200 km/h, straights entered at ~197, so the laps only
+        // gain 1-2 km/h. A tow (15 % less drag) must be flagged; a better exit or ±1.5 % drag
+        // (wind) must not. Timing the last km/h fails here: 1.5 % less drag already gets
+        // through it 2-3x quicker, because the car barely accelerates.
+        let top_power = 3.5e-4 * (200.0f64 / 3.6).powi(3);
+        let topped_lap =
+            |n: i32, v_entry: f64, drag: f64| straight_lap(n, v_entry, 1.0, drag, top_power);
+        let mut laps = std::collections::BTreeMap::new();
+        for (n, v_entry, drag) in [
+            (1, 197.0, 1.0),
+            (2, 197.4, 1.015),
+            (3, 196.8, 0.99),
+            (4, 197.2, 1.0),
+            (5, 198.3, 1.0),   // better exit
+            (6, 197.0, 0.985), // a bit of tailwind
+            (7, 197.1, 0.85),  // tow
+        ] {
+            laps.insert(n, topped_lap(n, v_entry, drag));
+        }
+        let top: Vec<f32> = laps
+            .values()
+            .filter(|l| l.lap_number != 7)
+            .map(|l| l.speed_kph[599])
+            .collect();
+        assert!(top.iter().all(|&v| v < 203.0), "near top speed: {top:?}");
+        let hits = crate::debrief::ibt::analyzer::detect_slipstream(&laps, &[1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(
+            hits.iter().map(|h| h.0).collect::<Vec<_>>(),
+            vec![7],
+            "{hits:?}"
+        );
 
         // Garage 61 fast laps: fastest first, hidden telemetry dropped.
         let lap = |id: &str, t: f64, vis: bool| G61LapSummary {

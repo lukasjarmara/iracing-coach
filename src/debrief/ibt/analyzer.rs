@@ -1035,11 +1035,18 @@ pub fn analyze_sessions(parsed: &ParsedIbt) -> Vec<DebriefAnalysis> {
     }
 }
 
-/// A lap counts as towed when, on some straight, it gets through the shared speed range in
-/// this fraction of the median time of the other laps (or less).
-const SLIPSTREAM_TIME_RATIO: f64 = 0.88;
+/// Drag deceleration of a typical race car is about `K·v²` (GT3: ½·ρ·CdA/m ≈ 3.5e-4 per metre).
+const TYPICAL_DRAG_PER_M: f64 = 3.5e-4;
+/// A lap counts as towed when, on some straight, it pulls as if at least this share of the
+/// drag were gone. A tow behind another car removes far more; wind changes much less.
+const SLIPSTREAM_DRAG_SHARE: f64 = 0.08;
+/// ...and that must be this many times the other laps' own lap-to-lap spread.
+const SLIPSTREAM_NOISE_FACTOR: f64 = 3.0;
 const MIN_STRAIGHT_BINS: usize = 25;
-const MIN_SPEED_SPAN_KPH: f32 = 8.0;
+/// Below this, drag (and so any tow) is too small to measure.
+const MIN_TOW_SPEED_KPH: f32 = 120.0;
+/// Acceleration is taken over ±this many resample bins.
+const ACCEL_WINDOW_BINS: usize = 4;
 
 /// One flat-out stretch of track, as a range of resample bins.
 fn full_throttle_straights(
@@ -1075,69 +1082,81 @@ fn full_throttle_straights(
     out
 }
 
-/// Time (s) for `lap` to accelerate from `v0` to `v1` km/h inside `range`, staying flat out.
-/// `None` if the lap lifts, brakes or never spans the whole speed range there.
-fn accel_time(lap: &ResampledLap, range: &std::ops::Range<usize>, v0: f32, v1: f32) -> Option<f64> {
-    let cross = |v: f32| -> Option<f64> {
-        for b in range.start + 1..range.end {
-            let (a, c) = (lap.speed_kph[b - 1], lap.speed_kph[b]);
-            if a < v && c >= v {
-                let f = ((v - a) / (c - a).max(1e-3)) as f64;
-                let (ta, tc) = (lap.elapsed_time[b - 1] as f64, lap.elapsed_time[b] as f64);
-                return Some(ta + (tc - ta) * f);
-            }
-        }
-        None
-    };
-    let (t0, t1) = (cross(v0)?, cross(v1)?);
-    let flat = range
-        .clone()
-        .filter(|&b| lap.speed_kph[b] >= v0 && lap.speed_kph[b] <= v1)
-        .all(|b| lap.throttle_pct[b] >= 95.0 && lap.brake_pct[b] < 2.0);
-    (flat && t1 > t0).then_some(t1 - t0)
+/// Flat-out acceleration (m/s²) and speed (m/s) of `lap` at bin `b`; `None` off throttle.
+fn flat_out_accel(lap: &ResampledLap, b: usize) -> Option<(f64, f64)> {
+    let w = ACCEL_WINDOW_BINS;
+    if b < w || b + w >= lap.bins {
+        return None;
+    }
+    let flat = (b - w..=b + w).all(|i| lap.throttle_pct[i] >= 95.0 && lap.brake_pct[i] < 2.0);
+    let dt = (lap.elapsed_time[b + w] - lap.elapsed_time[b - w]) as f64;
+    if !flat || dt <= 0.0 {
+        return None;
+    }
+    let dv = (lap.speed_kph[b + w] - lap.speed_kph[b - w]) as f64 / 3.6;
+    Some((dv / dt, lap.speed_kph[b] as f64 / 3.6))
 }
 
-/// Returns `(lap, ratio)` for laps that accelerated clearly faster than usual on some straight.
-/// Exit speed doesn't matter: every lap is timed over the same speed range on the same stretch,
-/// so a better exit just reaches that range earlier, while a tow gets through it quicker.
+/// Returns `(lap, drag share)` for laps that pulled clearly harder than usual on some
+/// straight, as if that share of the drag were gone. Laps are compared at the same point of
+/// the same straight, which cancels hills, after correcting for their speed there: a better
+/// exit is faster at that point, so it pulls a little less (`da/dv ≈ -3·K·v` near top speed)
+/// and is never mistaken for a tow. This also works where the car tops out and barely
+/// accelerates: a tow still pulls on there while the other laps stall.
 pub fn detect_slipstream(laps: &BTreeMap<i32, ResampledLap>, nums: &[i32]) -> Vec<(i32, f64)> {
     if nums.len() < 4 {
         return Vec::new();
     }
     let mut worst: BTreeMap<i32, f64> = BTreeMap::new();
     for range in full_throttle_straights(laps, nums) {
-        // Shared speed range: above every lap's speed at the start, below every lap's top speed.
-        let v0 = nums
-            .iter()
-            .map(|n| laps[n].speed_kph[range.start])
-            .fold(f32::MIN, f32::max)
-            + 2.0;
-        let v1 = nums
-            .iter()
-            .map(|n| {
-                laps[n].speed_kph[range.clone()]
+        // Per lap: drag-share excess at each usable point of this straight.
+        let mut excess: BTreeMap<i32, Vec<f64>> = BTreeMap::new();
+        let mut noise: Vec<f64> = Vec::new();
+        for b in range.clone() {
+            let here: Vec<(i32, f64, f64)> = nums
+                .iter()
+                .filter_map(|&n| flat_out_accel(&laps[&n], b).map(|(a, v)| (n, a, v)))
+                .collect();
+            if here.len() < 4 {
+                continue;
+            }
+            let speeds: Vec<f64> = here.iter().map(|x| x.2).collect();
+            let v_typ = median(&speeds);
+            if v_typ * 3.6 < MIN_TOW_SPEED_KPH as f64 {
+                continue;
+            }
+            let drag = TYPICAL_DRAG_PER_M * v_typ * v_typ;
+            // Acceleration each lap would have at the typical speed here.
+            let at_typ: Vec<(i32, f64)> = here
+                .iter()
+                .map(|&(n, a, v)| (n, a + 3.0 * TYPICAL_DRAG_PER_M * v_typ * (v - v_typ)))
+                .collect();
+            for &(n, a) in &at_typ {
+                let others: Vec<f64> = at_typ
                     .iter()
-                    .copied()
-                    .fold(0.0f32, f32::max)
-            })
-            .fold(f32::MAX, f32::min)
-            - 2.0;
-        if v1 - v0 < MIN_SPEED_SPAN_KPH {
+                    .filter(|(m, _)| *m != n)
+                    .map(|x| x.1)
+                    .collect();
+                excess
+                    .entry(n)
+                    .or_default()
+                    .push((a - median(&others)) / drag);
+            }
+            let all: Vec<f64> = at_typ.iter().map(|x| x.1).collect();
+            noise.push(robust_spread(&all) / drag);
+        }
+        if noise.is_empty() {
             continue;
         }
-        let times: Vec<(i32, f64)> = nums
-            .iter()
-            .filter_map(|&n| accel_time(&laps[&n], &range, v0, v1).map(|t| (n, t)))
-            .collect();
-        if times.len() < 4 {
-            continue;
-        }
-        for &(n, t) in &times {
-            let others: Vec<f64> = times.iter().filter(|(m, _)| *m != n).map(|x| x.1).collect();
-            let ratio = t / median(&others);
-            if ratio <= SLIPSTREAM_TIME_RATIO {
-                let e = worst.entry(n).or_insert(ratio);
-                *e = e.min(ratio);
+        let noise = median(&noise);
+        for (n, ex) in excess {
+            if ex.len() < MIN_STRAIGHT_BINS / 2 {
+                continue;
+            }
+            let share = median(&ex);
+            if share >= SLIPSTREAM_DRAG_SHARE && share >= SLIPSTREAM_NOISE_FACTOR * noise {
+                let e = worst.entry(n).or_insert(share);
+                *e = e.max(share);
             }
         }
     }
