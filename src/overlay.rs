@@ -438,7 +438,7 @@ impl eframe::App for OverlayApp {
         self.keep_on_top(ctx);
         // Copy out quickly; never hold the lock while painting.
         let snap = lock(&self.state).clone();
-        let frame = egui::Frame::none().fill(bg()).inner_margin(8.0);
+        let frame = egui::Frame::NONE.fill(bg()).inner_margin(8.0);
         let unlock = self.opts.unlock;
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             if unlock {
@@ -470,10 +470,10 @@ fn draw_hud(ui: &mut egui::Ui, s: &LiveState) {
         if let Some(nc) = &s.next_cue {
             let fill = with_alpha(cue_color(nc.kind), 80);
             let text = nc.text();
-            egui::Frame::none()
+            egui::Frame::NONE
                 .fill(fill)
-                .rounding(4.0)
-                .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::symmetric(6, 2))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(text)
@@ -512,7 +512,12 @@ fn draw_trace(ui: &mut egui::Ui, s: &LiveState) {
     let pedals = Rect::from_min_max(rect.min, pos2(rect.right(), split - 2.0));
     let steer = Rect::from_min_max(pos2(rect.left(), split + 2.0), rect.max);
     for r in [pedals, steer] {
-        painter.rect_stroke(r, 4.0, Stroke::new(1.0_f32, Color32::from_white_alpha(30)));
+        painter.rect_stroke(
+            r,
+            4.0,
+            Stroke::new(1.0_f32, Color32::from_white_alpha(30)),
+            egui::StrokeKind::Middle,
+        );
     }
     for f in [0.25f32, 0.5, 0.75] {
         let y = pedals.bottom() - f * pedals.height();

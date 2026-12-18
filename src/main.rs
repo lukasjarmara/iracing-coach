@@ -1,4 +1,8 @@
-//! `iracing-coach.exe` command-line entry point.
+//! `iracing-coach.exe` entry point. No arguments (or a telemetry file): the main window,
+//! which runs the live coach alongside iRacing. Flags: the coach or debrief from the CLI.
+
+// GUI exe on Windows: no console window on double-click. CLI runs attach to the terminal.
+#![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod setup;
 
@@ -20,10 +24,10 @@ use std::sync::{Arc, Mutex};
     name = "iracing-coach",
     version,
     about = "Ultra-lightweight iRacing career pace coach: braking countdown beeps, live dual-trace overlay, NVIDIA NIM radio.",
-    after_help = "Examples:\n  iracing-coach                                   live: overlay + beeps + radio\n  iracing-coach --beeps-only --ref lap.csv        live beeps only\n  iracing-coach --replay my.csv --ref fast.csv    replay into the overlay\n  iracing-coach --replay my.csv --ref fast.csv --headless\n  iracing-coach --unlock-overlay                  position the overlay, then 'Save position'"
+    after_help = "Examples:\n  iracing-coach                                   main window; starts the coach with iRacing\n  iracing-coach --live                            live: overlay + beeps + radio\n  iracing-coach debrief stint.ibt                 corner-by-corner debrief in the terminal\n  iracing-coach --beeps-only --ref lap.csv        live beeps only\n  iracing-coach --replay my.csv --ref fast.csv    replay into the overlay\n  iracing-coach --replay my.csv --ref fast.csv --headless\n  iracing-coach --unlock-overlay                  position the overlay, then 'Save position'"
 )]
 struct Cli {
-    /// Live mode: read iRacing telemetry (default when --replay is not given).
+    /// Live mode: read iRacing telemetry (overlay + beeps + radio) without the main window.
     #[arg(long, conflicts_with = "replay")]
     live: bool,
 
@@ -69,6 +73,34 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let gui_file = match args.as_slice() {
+        [] => Some(None),
+        [f] if !f.starts_with('-') && f != "debrief" && std::path::Path::new(f).is_file() => {
+            Some(Some(PathBuf::from(f)))
+        }
+        _ => None,
+    };
+    if let Some(initial_file) = gui_file {
+        return match iracing_coach::app::run(initial_file) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                attach_parent_console();
+                eprintln!("error: {e:#}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    attach_parent_console();
+    if args.first().map(String::as_str) == Some("debrief") {
+        return match iracing_coach::debrief::print_cli_debrief(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
@@ -199,6 +231,17 @@ fn run(cli: Cli) -> Result<()> {
         Ok(())
     };
     run_with_optional_overlay(worker, show_overlay, state, shutdown, &cli, &cfg)
+}
+
+/// Lets a GUI-subsystem exe print to the terminal it was started from. Output that is
+/// already redirected (e.g. to the coach log) is left alone.
+fn attach_parent_console() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+        // SAFETY: plain Win32 call; failing (no parent console) is harmless.
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    }
 }
 
 fn file_name(p: &std::path::Path) -> String {

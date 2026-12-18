@@ -724,6 +724,15 @@ impl FrameReader {
     }
 }
 
+/// True while the iRacing sim is running. Opens and closes the shared memory each call.
+pub fn sim_connected() -> bool {
+    platform::IrsdkConnection::open()
+        .ok()
+        .and_then(|c| c.copy_bytes(0, HEADER_SIZE))
+        .and_then(|b| Header::parse(&b).ok())
+        .is_some_and(|h| h.is_connected())
+}
+
 #[cfg(windows)]
 mod platform {
     use super::{SharedMemory, DATA_VALID_EVENT_NAME, HEADER_SIZE, MEM_MAP_NAME};

@@ -1,0 +1,1145 @@
+use std::collections::BTreeMap;
+
+use crate::debrief::ibt::types::{
+    CornerSegment, DebriefAnalysis, LapExcludeReason, LapSummary, ParsedIbt, ResampledLap,
+    StintEnvelope, TrackPoint2D,
+};
+
+pub const RESAMPLE_BINS: usize = 1000;
+const LOSS_RECURRENCE_THRESHOLD_SEC: f64 = 0.04;
+
+/// Physics-based self-aligning steering torque estimator (in N·m) used when a Garage 61 CSV
+/// or minimal `.ibt` does not contain `SteeringWheelTorque`.
+/// Combines front-axle load transfer (braking loads front, throttle unloads front, aero scales v²)
+/// with steering slip & lateral acceleration, including Pacejka-style peak-grip saturation
+/// so over-driving past the front tire limit plateaus/drops off just like real FFB.
+pub fn estimate_steer_force_nm(
+    speed_ms: f32,
+    brake_01: f32,
+    throttle_01: f32,
+    steer_rad: f32,
+    lat_accel: Option<f32>,
+) -> f32 {
+    let v = speed_ms.max(0.0);
+    // Front normal load factor: trail braking builds front grip, throttle shifts weight rear
+    let front_load = (1.0 + 0.45 * brake_01.clamp(0.0, 1.0) - 0.22 * throttle_01.clamp(0.0, 1.0)
+        + 0.00014 * v * v)
+        .clamp(0.45, 2.35);
+
+    // Slip proxy from steering input & speed (or blended with measured LatAccel when present)
+    let speed_factor = (v / 42.0).clamp(0.15, 1.65);
+    let steer_slip = steer_rad * speed_factor * 2.2;
+    let combined_slip = match lat_accel {
+        Some(la) if la.abs() > 0.05 => 0.55 * steer_slip + 0.45 * (la / 14.0),
+        _ => steer_slip,
+    };
+
+    // Brush/Pacejka-like self-aligning torque curve: rises linearly, peaks around |slip| ~ 1.0,
+    // then saturates/rolls off when over-steering the front axle.
+    let sat = combined_slip / (1.0 + 0.48 * combined_slip * combined_slip);
+    (sat * front_load * 16.5).clamp(-26.0, 26.0)
+}
+
+fn mean(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.iter().sum::<f64>() / values.len() as f64
+}
+
+fn median(values: &[f64]) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let mid = sorted.len() / 2;
+    if sorted.len() % 2 == 0 {
+        (sorted[mid - 1] + sorted[mid]) * 0.5
+    } else {
+        sorted[mid]
+    }
+}
+
+/// Outlier-robust spread (1.4826·MAD ≈ σ for normal data): one battle lap
+/// with an early lift doesn't blow up the consistency number.
+fn robust_spread(values: &[f64]) -> f64 {
+    if values.len() < 2 {
+        return 0.0;
+    }
+    let m = median(values);
+    let dev: Vec<f64> = values.iter().map(|v| (v - m).abs()).collect();
+    1.4826 * median(&dev)
+}
+
+fn std_dev(values: &[f64]) -> f64 {
+    if values.len() < 2 {
+        return 0.0;
+    }
+    let m = mean(values);
+    let var = values.iter().map(|v| (v - m).powi(2)).sum::<f64>() / values.len() as f64;
+    var.sqrt()
+}
+
+fn linear_slope(xs: &[f64], ys: &[f64]) -> Option<f64> {
+    if xs.len() < 3 || xs.len() != ys.len() {
+        return None;
+    }
+    let mx = mean(xs);
+    let my = mean(ys);
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for (&x, &y) in xs.iter().zip(ys.iter()) {
+        let dx = x - mx;
+        num += dx * (y - my);
+        den += dx * dx;
+    }
+    if den > 1e-9 {
+        Some(num / den)
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RawLapSlice {
+    lap_number: i32,
+    start_idx: usize,
+    end_idx: usize,
+}
+
+fn segment_laps(parsed: &ParsedIbt) -> Vec<RawLapSlice> {
+    let ch = &parsed.channels;
+    if ch.sample_count < 2 {
+        return Vec::new();
+    }
+
+    let mut slices = Vec::new();
+    let mut start = 0usize;
+    let mut current_lap = ch.lap[0];
+    // Only fall back to LapDistPct wrap-arounds when the Lap counter never moves; otherwise a
+    // tow/reset that jumps the car across the line would invent a lap number that later
+    // collides with the real one.
+    let lap_counter_static = ch.lap.iter().all(|&l| l == ch.lap[0]);
+
+    for i in 1..ch.sample_count {
+        let lap_changed = ch.lap[i] != current_lap;
+        let dist_wrapped =
+            lap_counter_static && ch.lap_dist_pct[i - 1] > 0.85 && ch.lap_dist_pct[i] < 0.15;
+
+        if lap_changed || dist_wrapped {
+            if i - start >= 10 {
+                slices.push(RawLapSlice {
+                    lap_number: current_lap,
+                    start_idx: start,
+                    end_idx: i - 1,
+                });
+            }
+            start = i;
+            current_lap = if lap_changed {
+                ch.lap[i]
+            } else {
+                current_lap + 1
+            };
+        }
+    }
+
+    if ch.sample_count - start >= 10 {
+        slices.push(RawLapSlice {
+            lap_number: current_lap,
+            start_idx: start,
+            end_idx: ch.sample_count - 1,
+        });
+    }
+
+    slices
+}
+
+/// Computes derived vehicle dynamics channels (`yaw_rate_deg_s`, `lat_g`, `balance_index`, `rotation_deg_s2`)
+/// cleanly for both `.ibt` and Garage 61 CSV laps, using measured channels when available and
+/// physics estimation when absent.
+/// - `balance_index > 0`: oversteer (car rotating more than steering angle predicts)
+/// - `balance_index < 0`: understeer (front axle pushing wide of steering input)
+pub fn compute_dynamics_channels(
+    elapsed_time: &[f32],
+    speed_kph: &[f32],
+    steering_deg: &[f32],
+    brake_pct: &[f32],
+    throttle_pct: &[f32],
+    raw_lat_accel_ms2: Option<&[f32]>,
+    raw_yaw_rate_rad_s: Option<&[f32]>,
+) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+    let n = elapsed_time.len();
+    let mut yaw_deg_s = vec![0.0f32; n];
+    let mut lat_g = vec![0.0f32; n];
+    let mut balance = vec![0.0f32; n];
+    let mut rotation = vec![0.0f32; n];
+
+    const WHEELBASE_M: f32 = 2.65;
+    const STEER_RATIO: f32 = 13.5;
+
+    for i in 0..n {
+        let v = (speed_kph[i] / 3.6).max(0.5);
+        let steer_rad = steering_deg[i].to_radians();
+        let wheel_angle = steer_rad / STEER_RATIO;
+        let expected_yaw_rad = (v * wheel_angle.tan() / WHEELBASE_M).clamp(-1.8, 1.8);
+
+        let actual_yaw_rad = if let Some(yr) = raw_yaw_rate_rad_s {
+            yr[i]
+        } else if let Some(la) = raw_lat_accel_ms2 {
+            (la[i] / v.max(6.0)).clamp(-1.8, 1.8)
+        } else {
+            // Estimate slight understeer when braking/over-steering, rotation on trail-brake release
+            let over_steer_pen = 1.0 - (steer_rad.abs() * 0.22).min(0.28);
+            let trail_rot = 1.0 + 0.08 * (brake_pct[i] / 100.0) - 0.05 * (throttle_pct[i] / 100.0);
+            expected_yaw_rad * over_steer_pen * trail_rot
+        };
+
+        let actual_lat_g = if let Some(la) = raw_lat_accel_ms2 {
+            la[i] / 9.81
+        } else {
+            (v * actual_yaw_rad / 9.81).clamp(-3.5, 3.5)
+        };
+
+        yaw_deg_s[i] = actual_yaw_rad.to_degrees();
+        lat_g[i] = actual_lat_g;
+
+        // Balance: signed excess yaw relative to steering direction (+ oversteer, - understeer)
+        let dir = if steer_rad.abs() > 0.015 {
+            steer_rad.signum()
+        } else {
+            0.0
+        };
+        let bal = dir * (actual_yaw_rad - expected_yaw_rad).to_degrees() * 1.8;
+        balance[i] = bal.clamp(-25.0, 25.0);
+    }
+
+    // Rotation = smoothed d(yaw_rate)/dt in deg/s²
+    for i in 1..n.saturating_sub(1) {
+        let dt = (elapsed_time[i + 1] - elapsed_time[i - 1]).max(0.02);
+        rotation[i] = ((yaw_deg_s[i + 1] - yaw_deg_s[i - 1]) / dt).clamp(-180.0, 180.0);
+    }
+
+    (yaw_deg_s, lat_g, balance, rotation)
+}
+
+pub fn sector_times_4(lap: &ResampledLap) -> [f64; 4] {
+    let b = lap.bins.saturating_sub(1);
+    let q1 = b / 4;
+    let q2 = b / 2;
+    let q3 = (b * 3) / 4;
+    let t0 = lap.elapsed_time[0] as f64;
+    let t1 = lap.elapsed_time[q1] as f64;
+    let t2 = lap.elapsed_time[q2] as f64;
+    let t3 = lap.elapsed_time[q3] as f64;
+    let t4 = lap.elapsed_time[b] as f64;
+    [
+        (t1 - t0).max(0.0),
+        (t2 - t1).max(0.0),
+        (t3 - t2).max(0.0),
+        (t4 - t3).max(0.0),
+    ]
+}
+
+fn resample_lap(parsed: &ParsedIbt, slice: RawLapSlice, lap_time_sec: f64) -> ResampledLap {
+    let ch = &parsed.channels;
+    let mut dists = Vec::with_capacity(slice.end_idx - slice.start_idx + 1);
+    let mut idxs = Vec::with_capacity(slice.end_idx - slice.start_idx + 1);
+    let mut max_dist = -1.0f32;
+    let t0 = ch.session_time[slice.start_idx];
+
+    for i in slice.start_idx..=slice.end_idx {
+        let d = ch.lap_dist_pct[i];
+        if (0.0..=1.0).contains(&d) && d > max_dist {
+            dists.push(d);
+            idxs.push(i);
+            max_dist = d;
+        }
+    }
+
+    let bins = RESAMPLE_BINS;
+    let mut elapsed_time = vec![0.0f32; bins];
+    let mut speed_kph = vec![0.0f32; bins];
+    let mut throttle_pct = vec![0.0f32; bins];
+    let mut brake_pct = vec![0.0f32; bins];
+    let mut steering_deg = vec![0.0f32; bins];
+    let mut steer_force_nm = vec![0.0f32; bins];
+    let mut steer_force_pct = vec![0.0f32; bins];
+    let mut rpm = vec![0.0f32; bins];
+    let mut gear = vec![0i8; bins];
+    let mut resampled_la = ch.lat_accel.as_ref().map(|_| vec![0.0f32; bins]);
+    let mut resampled_yr = ch.yaw_rate.as_ref().map(|_| vec![0.0f32; bins]);
+
+    if dists.len() < 2 {
+        return ResampledLap {
+            lap_number: slice.lap_number,
+            bins,
+            elapsed_time,
+            speed_kph,
+            throttle_pct,
+            brake_pct,
+            steering_deg,
+            steer_force_nm,
+            steer_force_pct,
+            yaw_rate_deg_s: vec![0.0; bins],
+            lat_g: vec![0.0; bins],
+            balance_index: vec![0.0; bins],
+            rotation_deg_s2: vec![0.0; bins],
+            rpm,
+            gear,
+        };
+    }
+
+    let max_ffb = parsed.meta.max_ffb_nm.max(1.0);
+    let mut cursor = 0usize;
+    for b in 0..bins {
+        let target = b as f32 / (bins - 1) as f32;
+        while cursor + 2 < dists.len() && dists[cursor + 1] < target {
+            cursor += 1;
+        }
+        let d0 = dists[cursor];
+        let d1 = dists[cursor + 1];
+        let i0 = idxs[cursor];
+        let i1 = idxs[cursor + 1];
+        let span = d1 - d0;
+        let alpha = if span > 1e-7 {
+            ((target - d0) / span).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let a64 = alpha as f64;
+        let t = (ch.session_time[i0] - t0) * (1.0 - a64) + (ch.session_time[i1] - t0) * a64;
+        elapsed_time[b] = if b == bins - 1 {
+            t.max(lap_time_sec) as f32
+        } else {
+            t as f32
+        };
+        let spd_ms = ch.speed[i0] * (1.0 - alpha) + ch.speed[i1] * alpha;
+        let thr_01 = (ch.throttle[i0] * (1.0 - alpha) + ch.throttle[i1] * alpha).clamp(0.0, 1.0);
+        let brk_01 = (ch.brake[i0] * (1.0 - alpha) + ch.brake[i1] * alpha).clamp(0.0, 1.0);
+        let str_rad = ch.steering[i0] * (1.0 - alpha) + ch.steering[i1] * alpha;
+
+        speed_kph[b] = spd_ms * 3.6;
+        throttle_pct[b] = thr_01 * 100.0;
+        brake_pct[b] = brk_01 * 100.0;
+        steering_deg[b] = str_rad.to_degrees();
+
+        let torque = if let Some(ref st) = ch.steer_torque_nm {
+            st[i0] * (1.0 - alpha) + st[i1] * alpha
+        } else {
+            let la = ch
+                .lat_accel
+                .as_ref()
+                .map(|v| v[i0] * (1.0 - alpha) + v[i1] * alpha);
+            estimate_steer_force_nm(spd_ms, brk_01, thr_01, str_rad, la)
+        };
+        steer_force_nm[b] = torque;
+        steer_force_pct[b] = (torque.abs() / max_ffb * 100.0).min(125.0);
+        rpm[b] = ch.rpm[i0] * (1.0 - alpha) + ch.rpm[i1] * alpha;
+        gear[b] = (if alpha < 0.5 {
+            ch.gear[i0]
+        } else {
+            ch.gear[i1]
+        })
+        .clamp(-1, 8) as i8;
+        if let (Some(out), Some(src)) = (resampled_la.as_mut(), ch.lat_accel.as_ref()) {
+            out[b] = src[i0] * (1.0 - alpha) + src[i1] * alpha;
+        }
+        if let (Some(out), Some(src)) = (resampled_yr.as_mut(), ch.yaw_rate.as_ref()) {
+            out[b] = src[i0] * (1.0 - alpha) + src[i1] * alpha;
+        }
+    }
+
+    let (yaw_rate_deg_s, lat_g, balance_index, rotation_deg_s2) = compute_dynamics_channels(
+        &elapsed_time,
+        &speed_kph,
+        &steering_deg,
+        &brake_pct,
+        &throttle_pct,
+        resampled_la.as_deref(),
+        resampled_yr.as_deref(),
+    );
+
+    ResampledLap {
+        lap_number: slice.lap_number,
+        bins,
+        elapsed_time,
+        speed_kph,
+        throttle_pct,
+        brake_pct,
+        steering_deg,
+        steer_force_nm,
+        steer_force_pct,
+        yaw_rate_deg_s,
+        lat_g,
+        balance_index,
+        rotation_deg_s2,
+        rpm,
+        gear,
+    }
+}
+
+fn build_track_outline(parsed: &ParsedIbt, slice: RawLapSlice) -> Option<Vec<TrackPoint2D>> {
+    let lat = parsed.channels.lat.as_ref()?;
+    let lon = parsed.channels.lon.as_ref()?;
+    let dist = &parsed.channels.lap_dist_pct;
+
+    let step = ((slice.end_idx - slice.start_idx) / 260).max(1);
+    let mut sum_lat = 0.0;
+    let mut valid_count = 0usize;
+
+    let mut i = slice.start_idx;
+    while i <= slice.end_idx {
+        if lat[i].abs() > 1e-5 || lon[i].abs() > 1e-5 {
+            sum_lat += lat[i];
+            valid_count += 1;
+        }
+        i += step;
+    }
+    if valid_count < 20 {
+        return None;
+    }
+
+    let cos_lat = (sum_lat / valid_count as f64).to_radians().cos();
+    let mut raw = Vec::with_capacity(valid_count);
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+
+    let mut idx = slice.start_idx;
+    while idx <= slice.end_idx {
+        if lat[idx].abs() > 1e-5 || lon[idx].abs() > 1e-5 {
+            let x = lon[idx] * cos_lat;
+            let y = -lat[idx];
+            min_x = min_x.min(x);
+            max_x = max_x.max(x);
+            min_y = min_y.min(y);
+            max_y = max_y.max(y);
+            raw.push((dist[idx] as f64, x, y));
+        }
+        idx += step;
+    }
+
+    let span = (max_x - min_x).max(max_y - min_y);
+    if span < 1e-7 {
+        return None;
+    }
+    let pad_x = (span - (max_x - min_x)) * 0.5;
+    let pad_y = (span - (max_y - min_y)) * 0.5;
+
+    Some(
+        raw.into_iter()
+            .map(|(pct, x, y)| TrackPoint2D {
+                pct,
+                x: ((x - min_x + pad_x) / span) as f32,
+                y: ((y - min_y + pad_y) / span) as f32,
+            })
+            .collect(),
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DetectedWindow {
+    start_bin: usize,
+    apex_bin: usize,
+    end_bin: usize,
+}
+
+fn detect_corner_windows(ref_lap: &ResampledLap) -> Vec<DetectedWindow> {
+    let bins = ref_lap.bins;
+    let mut smooth = vec![0.0f32; bins];
+    let half = 6usize;
+
+    for i in 0..bins {
+        let lo = i.saturating_sub(half);
+        let hi = (i + half).min(bins - 1);
+        let sum: f32 = ref_lap.speed_kph[lo..=hi].iter().sum();
+        smooth[i] = sum / (hi - lo + 1) as f32;
+    }
+
+    let mut raw_minima: Vec<(usize, f32)> = Vec::new();
+    let radius = 18usize;
+    for i in 15..(bins - 15) {
+        let lo = i.saturating_sub(radius);
+        let hi = (i + radius).min(bins - 1);
+        if smooth[lo..=hi].iter().all(|&v| v >= smooth[i]) {
+            let entry_lo = i.saturating_sub(90);
+            let entry_peak = smooth[entry_lo..i]
+                .iter()
+                .copied()
+                .fold(smooth[i], f32::max);
+            let drop = entry_peak - smooth[i];
+            if drop >= 16.0 {
+                raw_minima.push((i, drop));
+            }
+        }
+    }
+
+    let mut merged: Vec<(usize, f32)> = Vec::new();
+    for (bin, drop) in raw_minima {
+        if let Some(prev) = merged.last_mut() {
+            if bin - prev.0 < 42 {
+                if drop > prev.1 {
+                    *prev = (bin, drop);
+                }
+                continue;
+            }
+        }
+        merged.push((bin, drop));
+    }
+
+    if merged.is_empty() {
+        let count = 6usize;
+        let step = bins / count;
+        return (0..count)
+            .map(|idx| {
+                let start_bin = idx * step;
+                let end_bin = if idx == count - 1 {
+                    bins - 1
+                } else {
+                    (idx + 1) * step - 1
+                };
+                DetectedWindow {
+                    start_bin,
+                    apex_bin: (start_bin + end_bin) / 2,
+                    end_bin,
+                }
+            })
+            .collect();
+    }
+
+    let mut windows: Vec<DetectedWindow> = merged
+        .into_iter()
+        .map(|(apex, drop)| {
+            let mut start_bin = apex.saturating_sub(36);
+            for j in (apex.saturating_sub(75)..=apex).rev() {
+                if ref_lap.brake_pct[j] >= 8.0 {
+                    start_bin = j.saturating_sub(10);
+                } else if smooth[j] >= smooth[apex] + drop * 0.9 {
+                    start_bin = j.saturating_sub(6);
+                    break;
+                }
+            }
+
+            let mut end_bin = (apex + 34).min(bins - 1);
+            for j in (apex + 8)..=(apex + 70).min(bins - 1) {
+                if ref_lap.throttle_pct[j] >= 90.0 && smooth[j] >= smooth[apex] + 22.0 {
+                    end_bin = (j + 12).min(bins - 1);
+                    break;
+                }
+            }
+
+            DetectedWindow {
+                start_bin,
+                apex_bin: apex,
+                end_bin,
+            }
+        })
+        .collect();
+
+    for i in 1..windows.len() {
+        if windows[i].start_bin <= windows[i - 1].end_bin {
+            let mid = (windows[i - 1].apex_bin + windows[i].apex_bin) / 2;
+            windows[i - 1].end_bin = (windows[i - 1].apex_bin + 4).max(mid);
+            windows[i].start_bin = (windows[i].apex_bin.saturating_sub(4)).min(mid + 1);
+        }
+    }
+
+    windows
+}
+
+pub fn compute_segments_and_envelope(
+    resampled_laps: &BTreeMap<i32, ResampledLap>,
+    ref_lap_number: i32,
+    clean_lap_numbers: &[i32],
+    track_length_meters: f64,
+) -> (Vec<CornerSegment>, Option<StintEnvelope>, Option<f64>) {
+    let Some(ref_lap) = resampled_laps.get(&ref_lap_number) else {
+        return (Vec::new(), None, None);
+    };
+
+    let valid_clean: Vec<i32> = clean_lap_numbers
+        .iter()
+        .copied()
+        .filter(|n| resampled_laps.contains_key(n))
+        .collect();
+    let windows = detect_corner_windows(ref_lap);
+    let bins_denom = (ref_lap.bins - 1) as f64;
+
+    let segments: Vec<CornerSegment> = windows
+        .iter()
+        .enumerate()
+        .map(|(idx, w)| {
+            let ref_time_sec =
+                (ref_lap.elapsed_time[w.end_bin] - ref_lap.elapsed_time[w.start_bin]) as f64;
+
+            let mut clean_times = Vec::new();
+            let mut clean_losses = Vec::new();
+            let mut brake_pts_m = Vec::new();
+            let mut apex_speeds = Vec::new();
+            let mut throttle_pts_m = Vec::new();
+
+            for &lap_num in &valid_clean {
+                let r = &resampled_laps[&lap_num];
+                let seg_time = (r.elapsed_time[w.end_bin] - r.elapsed_time[w.start_bin]) as f64;
+                let loss = seg_time - ref_time_sec;
+                clean_times.push(seg_time);
+                if lap_num != ref_lap_number {
+                    clean_losses.push(loss);
+                }
+
+                for b in w.start_bin..=w.apex_bin {
+                    if r.brake_pct[b] >= 12.0 {
+                        brake_pts_m.push((b as f64 / bins_denom) * track_length_meters);
+                        break;
+                    }
+                }
+
+                let mut min_spd = f32::INFINITY;
+                let mut min_bin = w.apex_bin;
+                for b in w.start_bin..=w.end_bin {
+                    if r.speed_kph[b] < min_spd {
+                        min_spd = r.speed_kph[b];
+                        min_bin = b;
+                    }
+                }
+                apex_speeds.push(min_spd as f64);
+
+                for b in min_bin..=w.end_bin {
+                    if r.throttle_pct[b] >= 55.0 {
+                        throttle_pts_m.push((b as f64 / bins_denom) * track_length_meters);
+                        break;
+                    }
+                }
+            }
+
+            let best_time_sec = clean_times.iter().copied().fold(ref_time_sec, f64::min);
+            let median_loss_sec = median(&clean_losses);
+            let max_loss_sec = clean_losses.iter().copied().fold(0.0f64, f64::max);
+            let recurrence_count = clean_losses
+                .iter()
+                .filter(|&&l| l > LOSS_RECURRENCE_THRESHOLD_SEC)
+                .count();
+            let recurrence_rate = if clean_losses.is_empty() {
+                0.0
+            } else {
+                recurrence_count as f64 / clean_losses.len() as f64
+            };
+
+            let brake_point_spread_meters = if brake_pts_m.len() >= 2 {
+                Some(robust_spread(&brake_pts_m))
+            } else {
+                None
+            };
+            let apex_speed_spread_kph = if apex_speeds.len() >= 2 {
+                let min_s = apex_speeds.iter().copied().fold(f64::INFINITY, f64::min);
+                let max_s = apex_speeds
+                    .iter()
+                    .copied()
+                    .fold(f64::NEG_INFINITY, f64::max);
+                max_s - min_s
+            } else {
+                0.0
+            };
+            let throttle_pickup_spread_meters = if throttle_pts_m.len() >= 2 {
+                Some(robust_spread(&throttle_pts_m))
+            } else {
+                None
+            };
+
+            let start_pct = w.start_bin as f64 / bins_denom;
+            let end_pct = w.end_bin as f64 / bins_denom;
+            let apex_pct = w.apex_bin as f64 / bins_denom;
+
+            CornerSegment {
+                id: format!("seg-{}", idx + 1),
+                index: idx + 1,
+                label: format!("T{}", idx + 1),
+                start_pct,
+                end_pct,
+                apex_pct,
+                start_meters: (start_pct * track_length_meters).round(),
+                end_meters: (end_pct * track_length_meters).round(),
+                best_time_sec,
+                ref_time_sec,
+                median_loss_sec,
+                max_loss_sec,
+                recurrence_rate,
+                recurrence_count,
+                clean_lap_count: clean_losses.len(),
+                brake_point_spread_meters,
+                apex_speed_spread_kph,
+                throttle_pickup_spread_meters,
+            }
+        })
+        .collect();
+
+    let ref_lap_total = ref_lap.elapsed_time[ref_lap.bins - 1] as f64;
+    let recoverable: f64 = segments
+        .iter()
+        .map(|s| (s.ref_time_sec - s.best_time_sec).max(0.0))
+        .sum();
+    let theoretical_best_sec = (ref_lap_total - recoverable).max(0.0);
+
+    let envelope = if valid_clean.len() >= 2 {
+        let bins = ref_lap.bins;
+        let mut speed_min = vec![f32::INFINITY; bins];
+        let mut speed_max = vec![f32::NEG_INFINITY; bins];
+        for &lap_num in &valid_clean {
+            let r = &resampled_laps[&lap_num];
+            for b in 0..bins {
+                speed_min[b] = speed_min[b].min(r.speed_kph[b]);
+                speed_max[b] = speed_max[b].max(r.speed_kph[b]);
+            }
+        }
+        Some(StintEnvelope {
+            bins,
+            speed_min,
+            speed_max,
+        })
+    } else {
+        None
+    };
+
+    (segments, envelope, Some(theoretical_best_sec))
+}
+
+pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
+    let mut warnings = Vec::new();
+    if !parsed.meta.missing_optional_channels.is_empty() {
+        warnings.push(format!(
+            "Optional channels absent in file: {}.",
+            parsed.meta.missing_optional_channels.join(", ")
+        ));
+    }
+
+    let slices = segment_laps(parsed);
+    if slices.is_empty() {
+        warnings.push("No laps could be detected from Lap / LapDistPct channels.".to_string());
+    }
+
+    let ch = &parsed.channels;
+    let has_fuel = !parsed
+        .meta
+        .missing_optional_channels
+        .iter()
+        .any(|c| c == "FuelLevel");
+    let has_inc = !parsed
+        .meta
+        .missing_optional_channels
+        .iter()
+        .any(|c| c == "PlayerCarMyIncidentCount");
+    let has_surface = !parsed
+        .meta
+        .missing_optional_channels
+        .iter()
+        .any(|c| c == "PlayerTrackSurface");
+
+    let mut laps = Vec::with_capacity(slices.len());
+    let mut resampled_laps = BTreeMap::new();
+    let mut slice_by_lap = BTreeMap::new();
+
+    for slice in slices {
+        let start_dist = ch.lap_dist_pct[slice.start_idx];
+        let end_dist = ch.lap_dist_pct[slice.end_idx];
+        let lap_time_sec = ch.session_time[slice.end_idx] - ch.session_time[slice.start_idx];
+
+        let mut max_dist = 0.0f32;
+        let mut min_dist = 1.0f32;
+        let mut max_speed = 0.0f32;
+        let mut min_speed = f32::INFINITY;
+        let mut pit_samples = 0usize;
+        let mut off_track_samples = 0usize;
+        let mut towed = false;
+
+        let start_inc = ch.incident_count[slice.start_idx];
+        let end_inc = ch.incident_count[slice.end_idx];
+
+        for i in slice.start_idx..=slice.end_idx {
+            let d = ch.lap_dist_pct[i];
+            max_dist = max_dist.max(d);
+            min_dist = min_dist.min(d);
+            let spd = ch.speed[i] * 3.6;
+            max_speed = max_speed.max(spd);
+            min_speed = min_speed.min(spd);
+            if ch.on_pit_road[i] != 0 {
+                pit_samples += 1;
+            }
+            if has_surface && ch.track_surface[i] == 0 {
+                off_track_samples += 1;
+            }
+            if ch.tow_time[i] > 0.0 || d < 0.0 {
+                towed = true;
+            }
+            if i > slice.start_idx {
+                // A car at 100 m/s on a 1 km track moves 0.17 % of a lap per 60 Hz tick; a jump
+                // of several percent that isn't the start/finish wrap is a tow or reset to pits.
+                let prev = ch.lap_dist_pct[i - 1];
+                let wrap = (prev > 0.85 && d < 0.15) || (prev < 0.15 && d > 0.85);
+                if !wrap && prev >= 0.0 && d >= 0.0 && (d - prev).abs() > 0.03 {
+                    towed = true;
+                }
+            }
+        }
+
+        let coverage = max_dist - min_dist;
+        let mut exclude_reasons = Vec::new();
+        let start_on_pit = ch.on_pit_road[slice.start_idx] != 0;
+        let end_on_pit = ch.on_pit_road[slice.end_idx] != 0;
+        if towed {
+            exclude_reasons.push(LapExcludeReason::Towed);
+        }
+        if start_on_pit {
+            exclude_reasons.push(LapExcludeReason::Outlap);
+        }
+        if end_on_pit {
+            exclude_reasons.push(LapExcludeReason::Inlap);
+        }
+        // Unfinished lap (DNF): recording began or ended mid-lap away from the pits, e.g. the
+        // driver quit to the garage in practice/qualifying, or the lap simply doesn't cover the track.
+        let started_mid_lap = !start_on_pit && start_dist > 0.08 && start_dist < 0.92;
+        let ended_mid_lap = !end_on_pit && end_dist < 0.92 && end_dist > 0.08;
+        if (started_mid_lap || ended_mid_lap || coverage < 0.90 || lap_time_sec < 15.0) && !towed {
+            exclude_reasons.push(LapExcludeReason::Partial);
+        }
+        if pit_samples > 5
+            && !towed
+            && !exclude_reasons.contains(&LapExcludeReason::Outlap)
+            && !exclude_reasons.contains(&LapExcludeReason::Inlap)
+        {
+            exclude_reasons.push(LapExcludeReason::Pit);
+        }
+        let off_track_sec = off_track_samples as f64 / parsed.meta.tick_rate.max(1) as f64;
+        if (has_inc && end_inc > start_inc) || off_track_sec > 0.35 {
+            exclude_reasons.push(LapExcludeReason::Incident);
+        }
+
+        let fuel_used_liters = if has_fuel
+            && ch.fuel_level[slice.start_idx] > 0.0
+            && ch.fuel_level[slice.end_idx] >= 0.0
+        {
+            Some((ch.fuel_level[slice.start_idx] - ch.fuel_level[slice.end_idx]).max(0.0))
+        } else {
+            None
+        };
+
+        let is_clean = exclude_reasons.is_empty();
+        laps.push(LapSummary {
+            lap_number: slice.lap_number,
+            lap_time_sec,
+            delta_to_best_sec: 0.0,
+            is_clean,
+            exclude_reasons,
+            fuel_used_liters,
+            max_speed_kph: max_speed,
+            min_speed_kph: if min_speed.is_finite() {
+                min_speed
+            } else {
+                0.0
+            },
+        });
+        slice_by_lap.insert(slice.lap_number, slice);
+
+        if coverage >= 0.75 && lap_time_sec >= 10.0 {
+            resampled_laps.insert(slice.lap_number, resample_lap(parsed, slice, lap_time_sec));
+        }
+    }
+
+    // Race lap 1 runs from the grid (standing or rolling start) and in traffic: it's real pace
+    // for nobody, so keep it out of the medians and the reference-lap choice.
+    if parsed
+        .meta
+        .session_type
+        .to_ascii_lowercase()
+        .contains("race")
+    {
+        if let Some(first) = laps
+            .iter_mut()
+            .find(|l| !l.exclude_reasons.contains(&LapExcludeReason::Partial))
+        {
+            if !first.exclude_reasons.contains(&LapExcludeReason::Outlap) {
+                first.exclude_reasons.push(LapExcludeReason::Start);
+                first.is_clean = false;
+            }
+        }
+    }
+
+    // Slipstream: same stretch of straight, same speed range, clearly less time to accelerate
+    // through it than this driver's usual → less drag → a car ahead was giving a tow.
+    let candidates: Vec<i32> = laps
+        .iter()
+        .filter(|l| l.is_clean && resampled_laps.contains_key(&l.lap_number))
+        .map(|l| l.lap_number)
+        .collect();
+    for (lap_num, _) in detect_slipstream(&resampled_laps, &candidates) {
+        if let Some(l) = laps.iter_mut().find(|l| l.lap_number == lap_num) {
+            l.exclude_reasons.push(LapExcludeReason::Slipstream);
+            l.is_clean = false;
+        }
+    }
+
+    let clean_lap_numbers: Vec<i32> = laps
+        .iter()
+        .filter(|l| l.is_clean && resampled_laps.contains_key(&l.lap_number))
+        .map(|l| l.lap_number)
+        .collect();
+    let fallback_numbers: Vec<i32> = if !clean_lap_numbers.is_empty() {
+        clean_lap_numbers.clone()
+    } else {
+        laps.iter()
+            .filter(|l| resampled_laps.contains_key(&l.lap_number))
+            .map(|l| l.lap_number)
+            .collect()
+    };
+
+    let best_lap = fallback_numbers
+        .iter()
+        .filter_map(|&num| laps.iter().find(|l| l.lap_number == num))
+        .min_by(|a, b| a.lap_time_sec.total_cmp(&b.lap_time_sec))
+        .cloned();
+
+    if let Some(ref best) = best_lap {
+        for l in &mut laps {
+            l.delta_to_best_sec = l.lap_time_sec - best.lap_time_sec;
+        }
+    }
+
+    let default_ref_lap = best_lap.as_ref().map(|b| b.lap_number);
+    let mut other_clean: Vec<&LapSummary> = laps
+        .iter()
+        .filter(|l| {
+            l.is_clean
+                && Some(l.lap_number) != default_ref_lap
+                && resampled_laps.contains_key(&l.lap_number)
+        })
+        .collect();
+    other_clean.sort_by(|a, b| b.lap_time_sec.total_cmp(&a.lap_time_sec));
+
+    let default_comp_lap = if !other_clean.is_empty() {
+        Some(other_clean[1.min(other_clean.len() - 1)].lap_number)
+    } else {
+        fallback_numbers
+            .iter()
+            .copied()
+            .find(|&n| Some(n) != default_ref_lap)
+            .or(default_ref_lap)
+    };
+
+    let (segments, envelope, theoretical_best_sec) = match default_ref_lap {
+        Some(ref_num) => compute_segments_and_envelope(
+            &resampled_laps,
+            ref_num,
+            &fallback_numbers,
+            parsed.meta.track_length_meters,
+        ),
+        None => (Vec::new(), None, None),
+    };
+
+    let best_clean_lap_sec = best_lap.as_ref().map(|b| b.lap_time_sec);
+    let potential_gain_sec = match (best_clean_lap_sec, theoretical_best_sec) {
+        (Some(best), Some(theo)) => Some((best - theo).max(0.0)),
+        _ => None,
+    };
+
+    let clean_times: Vec<f64> = laps
+        .iter()
+        .filter(|l| l.is_clean)
+        .map(|l| l.lap_time_sec)
+        .collect();
+    let clean_xs: Vec<f64> = laps
+        .iter()
+        .filter(|l| l.is_clean)
+        .map(|l| l.lap_number as f64)
+        .collect();
+    let lap_time_std_dev_sec = if clean_times.len() >= 2 {
+        Some(std_dev(&clean_times))
+    } else {
+        None
+    };
+    let pace_drift_sec_per_lap = linear_slope(&clean_xs, &clean_times);
+
+    let track_outline = default_ref_lap
+        .and_then(|num| slice_by_lap.get(&num).copied())
+        .and_then(|slice| build_track_outline(parsed, slice));
+
+    let clean_lap_count = clean_lap_numbers.len();
+    let excluded_lap_count = laps.len().saturating_sub(clean_lap_count);
+    if clean_lap_count == 0 && !laps.is_empty() {
+        warnings.push(
+            "No clean complete laps detected; falling back to all resampled laps.".to_string(),
+        );
+    }
+
+    DebriefAnalysis {
+        meta: parsed.meta.clone(),
+        laps,
+        resampled_laps,
+        default_ref_lap,
+        default_comp_lap,
+        best_clean_lap_sec,
+        theoretical_best_sec,
+        potential_gain_sec,
+        clean_lap_count,
+        excluded_lap_count,
+        lap_time_std_dev_sec,
+        pace_drift_sec_per_lap,
+        segments,
+        track_outline,
+        envelope,
+        warnings,
+    }
+}
+
+/// Splits a recording into its iRacing sessions (practice / qualify / race, from `SessionNum`)
+/// and analyses each one on its own, so lap numbers that restart per session never collide
+/// and race laps aren't mixed with qualifying runs. Sessions without any lap are dropped.
+pub fn analyze_sessions(parsed: &ParsedIbt) -> Vec<DebriefAnalysis> {
+    let ch = &parsed.channels;
+    let mut runs: Vec<(i32, std::ops::Range<usize>)> = Vec::new();
+    let mut start = 0usize;
+    for i in 1..=ch.sample_count {
+        if i == ch.sample_count || ch.session_num[i] != ch.session_num[start] {
+            runs.push((ch.session_num[start], start..i));
+            start = i;
+        }
+    }
+    if runs.len() <= 1 {
+        return vec![analyze_ibt(parsed)];
+    }
+
+    let analyses: Vec<DebriefAnalysis> = runs
+        .into_iter()
+        .filter(|(_, r)| r.len() >= 20)
+        .filter_map(|(num, r)| {
+            let mut sub = parsed.clone();
+            sub.channels = ch.slice(r.clone());
+            sub.meta.record_count = r.len();
+            sub.meta.duration_sec =
+                (ch.session_time[r.end - 1] - ch.session_time[r.start]).max(0.0);
+            sub.meta.session_type = parsed
+                .meta
+                .session_types
+                .iter()
+                .find(|(n, _)| *n == num)
+                .map(|(_, t)| t.clone())
+                .unwrap_or_else(|| format!("Session {}", num + 1));
+            let a = analyze_ibt(&sub);
+            (!a.laps.is_empty()).then_some(a)
+        })
+        .collect();
+    if analyses.is_empty() {
+        vec![analyze_ibt(parsed)]
+    } else {
+        analyses
+    }
+}
+
+/// A lap counts as towed when, on some straight, it gets through the shared speed range in
+/// this fraction of the median time of the other laps (or less).
+const SLIPSTREAM_TIME_RATIO: f64 = 0.88;
+const MIN_STRAIGHT_BINS: usize = 25;
+const MIN_SPEED_SPAN_KPH: f32 = 8.0;
+
+/// One flat-out stretch of track, as a range of resample bins.
+fn full_throttle_straights(
+    laps: &BTreeMap<i32, ResampledLap>,
+    nums: &[i32],
+) -> Vec<std::ops::Range<usize>> {
+    let bins = laps[&nums[0]].bins;
+    let flat_out = |b: usize| {
+        let n = nums
+            .iter()
+            .filter(|n| {
+                let l = &laps[n];
+                l.throttle_pct[b] >= 97.0 && l.brake_pct[b] < 2.0
+            })
+            .count();
+        n * 4 >= nums.len() * 3 // flat out on at least 3 of 4 laps
+    };
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for b in 0..=bins {
+        let on = b < bins && flat_out(b);
+        match (on, start) {
+            (true, None) => start = Some(b),
+            (false, Some(s)) => {
+                if b - s >= MIN_STRAIGHT_BINS {
+                    out.push(s..b);
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Time (s) for `lap` to accelerate from `v0` to `v1` km/h inside `range`, staying flat out.
+/// `None` if the lap lifts, brakes or never spans the whole speed range there.
+fn accel_time(lap: &ResampledLap, range: &std::ops::Range<usize>, v0: f32, v1: f32) -> Option<f64> {
+    let cross = |v: f32| -> Option<f64> {
+        for b in range.start + 1..range.end {
+            let (a, c) = (lap.speed_kph[b - 1], lap.speed_kph[b]);
+            if a < v && c >= v {
+                let f = ((v - a) / (c - a).max(1e-3)) as f64;
+                let (ta, tc) = (lap.elapsed_time[b - 1] as f64, lap.elapsed_time[b] as f64);
+                return Some(ta + (tc - ta) * f);
+            }
+        }
+        None
+    };
+    let (t0, t1) = (cross(v0)?, cross(v1)?);
+    let flat = range
+        .clone()
+        .filter(|&b| lap.speed_kph[b] >= v0 && lap.speed_kph[b] <= v1)
+        .all(|b| lap.throttle_pct[b] >= 95.0 && lap.brake_pct[b] < 2.0);
+    (flat && t1 > t0).then_some(t1 - t0)
+}
+
+/// Returns `(lap, ratio)` for laps that accelerated clearly faster than usual on some straight.
+/// Exit speed doesn't matter: every lap is timed over the same speed range on the same stretch,
+/// so a better exit just reaches that range earlier, while a tow gets through it quicker.
+pub fn detect_slipstream(laps: &BTreeMap<i32, ResampledLap>, nums: &[i32]) -> Vec<(i32, f64)> {
+    if nums.len() < 4 {
+        return Vec::new();
+    }
+    let mut worst: BTreeMap<i32, f64> = BTreeMap::new();
+    for range in full_throttle_straights(laps, nums) {
+        // Shared speed range: above every lap's speed at the start, below every lap's top speed.
+        let v0 = nums
+            .iter()
+            .map(|n| laps[n].speed_kph[range.start])
+            .fold(f32::MIN, f32::max)
+            + 2.0;
+        let v1 = nums
+            .iter()
+            .map(|n| {
+                laps[n].speed_kph[range.clone()]
+                    .iter()
+                    .copied()
+                    .fold(0.0f32, f32::max)
+            })
+            .fold(f32::MAX, f32::min)
+            - 2.0;
+        if v1 - v0 < MIN_SPEED_SPAN_KPH {
+            continue;
+        }
+        let times: Vec<(i32, f64)> = nums
+            .iter()
+            .filter_map(|&n| accel_time(&laps[&n], &range, v0, v1).map(|t| (n, t)))
+            .collect();
+        if times.len() < 4 {
+            continue;
+        }
+        for &(n, t) in &times {
+            let others: Vec<f64> = times.iter().filter(|(m, _)| *m != n).map(|x| x.1).collect();
+            let ratio = t / median(&others);
+            if ratio <= SLIPSTREAM_TIME_RATIO {
+                let e = worst.entry(n).or_insert(ratio);
+                *e = e.min(ratio);
+            }
+        }
+    }
+    worst.into_iter().collect()
+}

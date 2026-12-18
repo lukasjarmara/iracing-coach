@@ -11,6 +11,12 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.3.0
+
+- **One app.** Double-clicking `iracing-coach.exe` opens the main window with the post-session debrief (`.ibt` and Garage 61 laps: corner losses, sessions, tows/DNF/out- and in-laps, slipstream laps, zoomable traces). The live coach starts by itself when iRacing starts and stops when iRacing closes. Its status and settings are in the top bar.
+- **Minimize and forget it.** A minimized main window does no work, and when iRacing is not running nothing polls except a two-second check for the sim.
+- **In-app updates.** When a newer release exists, the top bar shows **Update to vX.Y.Z** and the window title says *update available*. One click downloads the new exe, checks it against the SHA-256 that GitHub publishes for it, replaces the running exe and restarts. `config.json` is kept.
+
 ## What's new in 0.2.0
 
 Fixes from live, track-tested driving on Windows:
@@ -24,14 +30,17 @@ Fixes from live, track-tested driving on Windows:
 
 ## Quick start
 
-1. Download `iracing-coach-windows-x64` from the GitHub Actions artifacts, or build it yourself (see below).
+1. Download `iracing-coach.exe` from the [latest release](https://github.com/lukasjarmara/iracing-coach/releases/latest), or build it yourself (see below). Later versions install from the app's **Update** button.
 2. Run iRacing in **Borderless Windowed** mode: *Options → Graphics*, **uncheck "Fullscreen"** and **uncheck "Border"**. The locked overlay passes clicks through to the sim.
-3. Double-click `iracing-coach.exe`. The first launch opens a setup window if there is no `config.json`. Enter a Garage 61 token for automatic lap downloads or paste the path to a local reference CSV. The NVIDIA key is optional. **Save setup** creates `config.json` and starts the coach. You can save with the fields blank and run `iracing-coach.exe --setup` to update them later. Upgrades can use an existing `config.json`.
+3. Double-click `iracing-coach.exe`. Without a `config.json` the top bar says *Coach needs setup*: open it, choose **Settings…**, then enter a Garage 61 token for automatic lap downloads or paste the path to a local reference CSV. The NVIDIA key is optional. **Save setup** creates `config.json` next to the exe. Upgrades can use an existing `config.json`.
+4. Leave the window open or minimized. The coach (overlay, beeps, radio) runs while iRacing runs. Its output goes to `coach.log` next to the exe.
 
 Other launch options from the folder containing the exe:
 
 ```powershell
-iracing-coach.exe                                  # live: overlay + beeps + radio
+iracing-coach.exe                                  # main window; coach runs with iRacing
+iracing-coach.exe --live                           # coach only: overlay + beeps + radio
+iracing-coach.exe debrief stint.ibt                # debrief in the terminal (.ibt or Garage 61 .csv)
 iracing-coach.exe --setup                          # open settings and save without starting live coaching
 iracing-coach.exe --unlock-overlay                 # drag/resize the overlay, click "Save position"
 iracing-coach.exe --beeps-only --ref fast.csv      # just the countdown, local reference lap
@@ -53,7 +62,9 @@ iracing-coach.exe --replay my_lap.csv --ref fast_lap.csv --headless
 
 | Flag | Meaning |
 | --- | --- |
-| `--live` | Live iRacing mode (default) |
+| *(none)* | Main window: debrief, coach status, updates; the coach starts with iRacing |
+| `debrief <files>` | Corner-by-corner debrief of `.ibt` files or Garage 61 CSVs in the terminal (`--g61-lap <id>`, `--g61-ref <csv>`, `--g61-list` with `GARAGE61_TOKEN`) |
+| `--live` | Live iRacing coach without the main window |
 | `--replay <lap.csv>` | Replay a Garage 61 CSV instead of reading iRacing |
 | `--ref <ref.csv>` | Reference lap. Overrides `reference_csv` and the Garage 61 download. With `--replay` and no reference, the replayed lap is used. |
 | `--headless` | With `--replay`: no window and no audio. The lap is processed instantly and the results are printed. |
@@ -98,6 +109,9 @@ Setup saves entered keys locally in this file. `GARAGE61_TOKEN` and `NVIDIA_NIM_
 | `src/beeps.rs` | Five warm 16-bit mono WAVs synthesized in RAM (soft attack, raised-cosine release). Plays them with `PlaySoundW(SND_MEMORY \| SND_ASYNC)` and calls `timeBeginPeriod(1)`. The metronome scheduler starts the countdown from the reference elapsed-time table and spaces beats using the telemetry clock, handles start/finish wrap-around, skips stale steps and fires a late final cue if a tick is missed. |
 | `src/overlay.rs` | The eframe/egui (glow) overlay: solid surface, Win32 `WS_EX_LAYERED`/`WS_EX_TRANSPARENT`/`HWND_TOPMOST` styling, pedal and steering traces. |
 | `src/nim.rs` | NVIDIA NIM chat completions on a background thread, the feet-and-hands local fallback, the radio-rule filter, the delivery gate (incl. the 4.5 s cue quiet zone) and Windows TTS. |
+| `src/app.rs`, `src/supervisor.rs` | The main window. The supervisor probes the iRacing header every 2 s and runs `--live` as a child process while the sim is connected (stopped 20 s after it disconnects, not restarted after the overlay is closed until iRacing restarts). |
+| `src/update.rs` | Reads `releases/latest` from GitHub at start and every 6 h, offers only a newer non-draft release whose `iracing-coach.exe` asset has a `sha256` digest, verifies size and digest after download and swaps the exe with `self-replace`. |
+| `src/debrief/` | The debrief: `.ibt` parser, lap segmentation and corner analysis, Garage 61 OAuth and lap import, the debrief UI. |
 | `src/engine.rs` | The 60 Hz loop shared by live and replay modes. On each tick it plays any due cue first, then updates lap recording, delta and radio, then publishes `LiveState`. Closing the overlay sets a shared shutdown flag; the worker stops within ~50 ms and is joined before exit. |
 
 ## Build
@@ -110,3 +124,5 @@ cargo build --release      # target\release\iracing-coach.exe
 ```
 
 CI (`.github/workflows/build-windows.yml`) runs both commands on `windows-latest` and uploads the exe.
+
+To release: bump `version` in `Cargo.toml`, merge, then push a matching tag (`git tag v0.3.1 && git push origin v0.3.1`). `.github/workflows/release.yml` builds the exe and attaches it to that release, which makes the update button appear in installed copies.
