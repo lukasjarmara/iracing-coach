@@ -4,10 +4,11 @@
 
 /// Below this car speed (m/s) nothing is flagged.
 const MIN_SPEED: f32 = 8.0;
-// Thresholds from ~270 laps of real .ibt recordings in 15 cars: hard braking peaks at
-// 9-13% slip with ABS and up to 34% on the MX-5, while real lockups go past 40%; traction
-// control holds 8-12% on power. The RPM checks found 27 of 39 spins and 6 of 6 driven-wheel
-// locks that the wheel speeds confirmed.
+// Thresholds from ~230 laps of real .ibt recordings with wheel speeds (11 cars): hard
+// braking typically peaks at 9-13% slip with ABS and up to 34% on the MX-5, while full
+// lockups go past 40%; GT cars mostly stay under 12% on power. Against the wheel speeds,
+// the RPM fallback finds 27 of 68 spins (27 of its 39 calls match) and 7 of 118 locks
+// (6 of 6 calls match): it cannot see undriven wheels.
 /// A wheel this much slower than the car while braking is locking.
 const LOCK_SLIP: f32 = 0.35;
 /// A wheel this much faster than the car on throttle is spinning.
