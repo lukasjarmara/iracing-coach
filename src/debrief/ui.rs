@@ -18,6 +18,7 @@ use crate::debrief::ibt::types::{
     CornerSegment, DebriefAnalysis, ResampledLap, StintEnvelope, TrackPoint2D,
 };
 use crate::debrief::ibt::{format_bytes, format_delta, format_lap_time};
+use crate::debrief::overlay_lap;
 use crate::debrief::watcher::IbtFolderWatcher;
 
 pub(crate) const BG_COLOR: Color32 = Color32::from_rgb(0x0D, 0x10, 0x13);
@@ -125,6 +126,19 @@ pub struct StintDebriefApp {
     g61_token: String,
     g61_laps: Vec<G61LapSummary>,
     g61_fast_laps: Vec<G61LapSummary>,
+
+    /// Where the coach looks for a lap picked for the overlay (unset: no overlay section).
+    overlay_cache: Option<PathBuf>,
+    /// Label of the lap picked for this session's car and track.
+    overlay_choice: Option<String>,
+    overlay_error: Option<String>,
+    overlay_changed: bool,
+}
+
+/// What the overlay section of the Laps panel asked for.
+enum OverlayAction {
+    Use(i32),
+    Clear,
 }
 
 impl StintDebriefApp {
@@ -167,6 +181,10 @@ impl StintDebriefApp {
             g61_token: std::env::var("GARAGE61_TOKEN").unwrap_or_default(),
             g61_laps: Vec::new(),
             g61_fast_laps: Vec::new(),
+            overlay_cache: None,
+            overlay_choice: None,
+            overlay_error: None,
+            overlay_changed: false,
         }
     }
 
@@ -441,6 +459,53 @@ impl StintDebriefApp {
         self.cursor_meters = Some(loaded.analysis.meta.track_length_meters * 0.055);
         self.playing = false;
         self.session = Some(loaded);
+        self.refresh_overlay_choice();
+    }
+
+    fn overlay_combo(&self) -> Option<(&std::path::Path, (i32, i32))> {
+        let combo = self.session.as_ref()?.analysis.meta.combo?;
+        Some((self.overlay_cache.as_deref()?, combo))
+    }
+
+    fn refresh_overlay_choice(&mut self) {
+        self.overlay_error = None;
+        self.overlay_choice = self
+            .overlay_combo()
+            .and_then(|(dir, combo)| overlay_lap::chosen_label(dir, combo));
+    }
+
+    fn apply_overlay_action(&mut self, action: OverlayAction) {
+        let Some((dir, combo)) = self.overlay_combo() else {
+            return;
+        };
+        let result = match action {
+            OverlayAction::Use(n) => {
+                let analysis = &self.session.as_ref().unwrap().analysis;
+                match analysis.resampled_laps.get(&n) {
+                    Some(lap) => overlay_lap::choose(dir, combo, lap, &lap_label_text(analysis, n)),
+                    None => return,
+                }
+            }
+            OverlayAction::Clear => overlay_lap::clear(dir, combo),
+        };
+        match result {
+            Ok(()) => {
+                self.overlay_changed = true;
+                self.refresh_overlay_choice();
+            }
+            Err(e) => self.overlay_error = Some(format!("{e:#}")),
+        }
+    }
+
+    /// Lets the Laps panel pick the overlay's reference lap, stored in `cache_dir`.
+    pub fn set_overlay_cache(&mut self, cache_dir: PathBuf) {
+        self.overlay_cache = Some(cache_dir);
+        self.refresh_overlay_choice();
+    }
+
+    /// True once after the overlay's reference lap was picked or cleared.
+    pub fn take_overlay_changed(&mut self) -> bool {
+        std::mem::take(&mut self.overlay_changed)
     }
 
     fn switch_session(&mut self, idx: usize) {
@@ -993,6 +1058,8 @@ impl StintDebriefApp {
         let mut new_comp_lap: Option<i32> = None;
         let mut do_swap = false;
         let mut zoom_sector: Option<usize> = None;
+        let mut overlay_action: Option<OverlayAction> = None;
+        let can_pick_overlay = self.overlay_combo().is_some();
 
         egui::SidePanel::left("studio_sidebar")
             .default_width(284.0)
@@ -1108,6 +1175,46 @@ impl StintDebriefApp {
                                     },
                                 );
                             });
+                        }
+
+                        if can_pick_overlay {
+                            ui.add_space(8.0);
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Overlay").size(11.5).color(INK_MUTED));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let shown = self
+                                            .overlay_choice
+                                            .as_deref()
+                                            .unwrap_or("Garage 61 lap");
+                                        ui.label(RichText::new(shown).size(11.5).color(INK_COLOR));
+                                    },
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                let a_label = lap_label_text(analysis, sel_a);
+                                if self.overlay_choice.as_deref() != Some(a_label.as_str())
+                                    && ui
+                                        .small_button("Use lap A")
+                                        .on_hover_text(
+                                            "Shows lap A and its beeps on the in-car overlay \
+                                             for this car and track",
+                                        )
+                                        .clicked()
+                                {
+                                    overlay_action = Some(OverlayAction::Use(sel_a));
+                                }
+                                if self.overlay_choice.is_some()
+                                    && ui.small_button("Use Garage 61 lap").clicked()
+                                {
+                                    overlay_action = Some(OverlayAction::Clear);
+                                }
+                            });
+                            if let Some(err) = &self.overlay_error {
+                                ui.label(RichText::new(err).size(11.5).color(BRAKE_RED));
+                            }
                         }
                     });
 
@@ -1319,6 +1426,9 @@ impl StintDebriefApp {
             }
             self.comp_lap = a;
         } else {
+            if let Some(action) = overlay_action {
+                self.apply_overlay_action(action);
+            }
             if let Some(a) = new_ref_lap {
                 self.recompute_for_ref_lap(a);
             }

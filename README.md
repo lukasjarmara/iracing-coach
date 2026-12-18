@@ -15,6 +15,8 @@ Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so o
 
 - **One app.** Double-clicking `iracing-coach.exe` opens the main window with the post-session debrief (`.ibt` and Garage 61 laps: corner losses, sessions, tows/DNF/out- and in-laps, slipstream laps, zoomable traces). The live coach starts by itself when iRacing starts and stops when iRacing closes. Its status and settings are in the top bar.
 - **Minimize and forget it.** A minimized main window does no work, and when iRacing is not running nothing polls except a two-second check for the sim.
+- **Your lap against any lap, in sync with the beeps.** The overlay shows the reference lap over yours, looking further ahead. A tick marks where the reference hears each countdown beep and a dot marks where you heard it, so a beep that lands off its tick shows up immediately. In the debrief, **Use lap A** in the Laps panel makes any lap (your own or a Garage 61 lap) the overlay reference for that car and track; **Use Garage 61 lap** goes back to the automatic one. Turn it off in **Settings → Show the reference lap and beep marks**.
+- **Settings** sits at the right end of the top bar.
 - **In-app updates.** When a newer release exists, the top bar shows **Update to vX.Y.Z** and the window title says *update available*. One click downloads the new exe, checks it against the SHA-256 that GitHub publishes for it, replaces the running exe and restarts. `config.json` is kept.
 
 ## What's new in 0.2.0
@@ -32,7 +34,7 @@ Fixes from live, track-tested driving on Windows:
 
 1. Download `iracing-coach.exe` from the [latest release](https://github.com/lukasjarmara/iracing-coach/releases/latest), or build it yourself (see below). Later versions install from the app's **Update** button.
 2. Run iRacing in **Borderless Windowed** mode: *Options → Graphics*, **uncheck "Fullscreen"** and **uncheck "Border"**. The locked overlay passes clicks through to the sim.
-3. Double-click `iracing-coach.exe`. Without a `config.json` the top bar says *Coach needs setup*: open it, choose **Settings…**, then enter a Garage 61 token for automatic lap downloads or paste the path to a local reference CSV. The NVIDIA key is optional. **Save setup** creates `config.json` next to the exe. Upgrades can use an existing `config.json`.
+3. Double-click `iracing-coach.exe`. Without a `config.json` the top bar says *Coach needs setup*: click **Settings**, then enter a Garage 61 token for automatic lap downloads or paste the path to a local reference CSV. The NVIDIA key is optional. **Save** creates `config.json` next to the exe. Upgrades can use an existing `config.json`.
 4. Leave the window open or minimized. The coach (overlay, beeps, radio) runs while iRacing runs. Its output goes to `coach.log` next to the exe.
 
 Other launch options from the folder containing the exe:
@@ -73,7 +75,7 @@ iracing-coach.exe --replay my_lap.csv --ref fast_lap.csv --headless
 | `--no-overlay` | No window |
 | `--offset <m>` | Cue offset in meters (default 4.0 while learning a track); converted to lap % and applied to the reference-time countdown |
 | `--config <path>` | Config file (default `config.json`) |
-| `--setup` | Open setup to change the Garage 61 token, reference CSV or NVIDIA key |
+| `--setup` | Open Settings (overlay options, Garage 61 token, reference CSV, NVIDIA key) |
 | `--unlock-overlay` | Makes the overlay movable and resizable instead of click-through, and adds a "Save position" button |
 
 ## Configuration (`config.json`)
@@ -95,9 +97,9 @@ Setup saves entered keys locally in this file. `GARAGE61_TOKEN` and `NVIDIA_NIM_
 | `enable_voice_coach` | `true` | Speak radio calls with Windows TTS |
 | `g61_target_rank` | `5` | Rank among returned clean driver bests with visible telemetry. If the selected lap is unavailable, the coach tries nearby ranks. |
 | `g61_max_age` | `-1` | Current season (`-1`), last two seasons (`-2`), last N days (positive), or all time (`null`). The search widens if the date filter finds no usable laps. |
-| `reference_csv` | `null` | Always use this local CSV |
+| `reference_csv` | `null` | Always use this local CSV, except for a car and track where a lap was picked with **Use lap A** (`cache/chosen_car_<CarID>__track_<TrackID>.csv`) |
 | `cache_dir` | `cache` | Stores downloads by car, track, rank, and age filter. With a Garage 61 token, age-filtered entries are refreshed when a combo loads after 24 hours. Old car/track-only files are available offline. |
-| `overlay.*` | | `x`, `y`, `width`, `height` (default 560×280), `fps` (repaint rate while on track; ~4 Hz while disconnected), `trace_seconds`, `background_alpha` (whole-window opacity on Windows, default `215`, clamped to `120..255` so it can never become invisible) |
+| `overlay.*` | | `x`, `y`, `width`, `height` (default 560×280), `fps` (repaint rate while on track; ~4 Hz while disconnected), `trace_seconds`, `background_alpha` (whole-window opacity on Windows, default `215`, clamped to `120..255` so it can never become invisible), `show_reference` (reference lap and beep marks, default `true`) |
 
 ## How it works
 

@@ -19,6 +19,8 @@ pub struct OverlayConfig {
     pub trace_seconds: f32,
     /// Whole-window opacity on Windows (`SetLayeredWindowAttributes`), clamped 120..=255.
     pub background_alpha: u8,
+    /// Draw the reference lap and the countdown beats over the live trace.
+    pub show_reference: bool,
 }
 
 impl Default for OverlayConfig {
@@ -31,6 +33,7 @@ impl Default for OverlayConfig {
             fps: 30,
             trace_seconds: 7.0,
             background_alpha: 215,
+            show_reference: true,
         }
     }
 }

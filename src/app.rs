@@ -60,9 +60,14 @@ impl MainApp {
         config: PathBuf,
     ) -> Self {
         let mut debrief = StintDebriefApp::new(cc, initial_file);
-        if let Ok(Some(cfg)) = Config::load_file(&config) {
+        let cfg = Config::load_file(&config).ok().flatten();
+        if let Some(cfg) = &cfg {
             debrief.use_g61_token_if_unset(&cfg.garage61_token);
         }
+        // The coach runs from the exe's folder, so its relative cache dir starts there.
+        let cache_dir = cfg.unwrap_or_default().cache_dir;
+        let base = config.parent().unwrap_or(std::path::Path::new("."));
+        debrief.set_overlay_cache(base.join(cache_dir));
         let ctx = cc.egui_ctx.clone();
         let coach = Supervisor::start(exe, config, move || ctx.request_repaint());
 
@@ -122,6 +127,10 @@ impl Shell {
 
     fn app_bar(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        // Right-to-left: Settings sits at the far right.
+        if ui.button("Settings").clicked() {
+            self.coach.open_setup();
+        }
         match self.update_state() {
             UpdateState::Available(release) => {
                 let button = egui::Button::new(
@@ -181,10 +190,6 @@ impl Shell {
             if ui.checkbox(&mut on, "Run with iRacing").changed() {
                 self.coach.set_enabled(on);
             }
-            if ui.button("Settings…").clicked() {
-                self.coach.open_setup();
-                ui.close_menu();
-            }
             if matches!(state, CoachState::Running | CoachState::Exited(_))
                 && ui.button("Restart coach").clicked()
             {
@@ -234,6 +239,9 @@ impl eframe::App for MainApp {
         }
         self.debrief
             .render_ui_with(ctx, &mut |ui: &mut egui::Ui| shell.app_bar(ui));
+        if self.debrief.take_overlay_changed() && shell.coach.state() == CoachState::Running {
+            shell.coach.restart();
+        }
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

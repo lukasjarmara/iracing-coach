@@ -495,7 +495,7 @@ pub fn generate_sample_ibt_bytes(tick_rate: i32) -> Vec<u8> {
         }
     }
 
-    let session_yaml = "---\nWeekendInfo:\n TrackName: spa gp\n TrackID: 163\n TrackLength: 7.00 km\n TrackDisplayName: Circuit de Spa-Francorchamps\n TrackConfigName: Grand Prix Pits\nSessionInfo:\n Sessions:\n - SessionNum: 0\n   SessionType: Practice\nDriverInfo:\n DriverCarIdx: 0\n Drivers:\n - CarIdx: 0\n   UserName: Sample Driver\n   CarScreenName: Porsche 911 GT3 R (992)\n   CarPath: porsche992gt3r\n...\n";
+    let session_yaml = "---\nWeekendInfo:\n TrackName: spa gp\n TrackID: 163\n TrackLength: 7.00 km\n TrackDisplayName: Circuit de Spa-Francorchamps\n TrackConfigName: Grand Prix Pits\nSessionInfo:\n Sessions:\n - SessionNum: 0\n   SessionType: Practice\nDriverInfo:\n DriverCarIdx: 0\n Drivers:\n - CarIdx: 0\n   UserName: Sample Driver\n   CarScreenName: Porsche 911 GT3 R (992)\n   CarPath: porsche992gt3r\n   CarID: 169\n...\n";
 
     let session_info_offset = 144usize;
     let session_info_len = session_yaml.len() + 1;

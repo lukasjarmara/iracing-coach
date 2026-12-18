@@ -897,6 +897,7 @@ pub fn analyze_g61_csv_laps(
                 .map(|v| (v.iter().map(|x| x.abs()).fold(0.0f32, f32::max) * 1.05).max(18.0))
                 .unwrap_or(25.0),
             steer_force_estimated: !all_have_torque,
+            combo: None,
         },
         channels: RawTelemetryChannels {
             sample_count: total_samples,

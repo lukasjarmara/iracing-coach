@@ -506,6 +506,7 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
         missing_optional_channels,
         max_ffb_nm,
         steer_force_estimated,
+        combo: crate::irsdk::SessionInfo::parse(&session_yaml).combo(),
     };
 
     let channels = RawTelemetryChannels {

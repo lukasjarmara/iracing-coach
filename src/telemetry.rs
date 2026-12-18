@@ -876,6 +876,28 @@ impl RefLookup {
         };
         t.max(0.0)
     }
+
+    /// LapDistPct the reference reaches `secs` before it reaches `to_pct` (wrapping back
+    /// across Start/Finish): the inverse of `forward_time`.
+    pub fn pct_before(&self, to_pct: f64, secs: f64) -> f64 {
+        let to = if to_pct.is_finite() {
+            to_pct.rem_euclid(1.0)
+        } else {
+            0.0
+        };
+        let lap = self.lap_time_s.max(1e-9);
+        let target = (self.elapsed_at(to) - secs.max(0.0)).rem_euclid(lap);
+        let e = &self.elapsed_s;
+        // First bucket edge at or past `target` (elapsed is non-decreasing).
+        let i = e.partition_point(|&v| v < target).clamp(1, self.buckets);
+        let (a, b) = (e[i - 1], e[i]);
+        let f = if b > a {
+            ((target - a) / (b - a)).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        ((i - 1) as f64 + f) / self.buckets as f64
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1496,6 +1518,8 @@ mod tests {
         assert!((lu.forward_time(0.25, 0.5) - 25.0).abs() < 1e-6);
         assert!((lu.forward_time(0.9, 0.1) - 20.0).abs() < 1e-6);
         assert!((lu.forward_time(0.4, 0.4)).abs() < 1e-9);
+        assert!((lu.pct_before(0.5, 25.0) - 0.25).abs() < 1e-9);
+        assert!((lu.pct_before(0.1, 20.0) - 0.9).abs() < 1e-9, "wraps back");
     }
 
     #[test]

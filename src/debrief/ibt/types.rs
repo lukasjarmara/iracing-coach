@@ -80,6 +80,8 @@ pub struct SessionMeta {
     pub missing_optional_channels: Vec<String>,
     pub max_ffb_nm: f32,
     pub steer_force_estimated: bool,
+    /// iRacing `(CarID, TrackID)` of the player's car, when the recording has them.
+    pub combo: Option<(i32, i32)>,
 }
 
 #[derive(Debug, Clone)]

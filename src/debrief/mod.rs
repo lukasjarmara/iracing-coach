@@ -2,6 +2,7 @@
 
 pub mod garage61;
 pub mod ibt;
+pub mod overlay_lap;
 pub mod ui;
 pub mod watcher;
 
@@ -154,6 +155,30 @@ pub fn print_cli_debrief(args: &[String]) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::debrief::ibt::analyzer::compute_segments_and_envelope;
+
+    #[test]
+    fn a_debrief_lap_becomes_the_overlay_reference_for_its_combo() {
+        let parsed = parse_ibt_bytes(&generate_sample_ibt_bytes(20)).unwrap();
+        let combo = parsed.meta.combo.expect("sample has CarID and TrackID");
+        assert_eq!(combo, (169, 163));
+        let d = analyze_ibt(&parsed);
+        let n = d.default_ref_lap.unwrap();
+        let lap = &d.resampled_laps[&n];
+        let lap_time = d.laps.iter().find(|l| l.lap_number == n).unwrap().lap_time_sec;
+
+        let dir = tempfile::tempdir().unwrap();
+        overlay_lap::choose(dir.path(), combo, lap, "Lap 3").unwrap();
+        assert_eq!(overlay_lap::chosen_label(dir.path(), combo).as_deref(), Some("Lap 3"));
+        assert!(overlay_lap::chosen_label(dir.path(), (169, 1)).is_none(), "other track");
+
+        let path = crate::engine::chosen_reference_path(dir.path(), combo.0, combo.1);
+        let r = crate::engine::Reference::load(&path, Some(7000.0), &Default::default()).unwrap();
+        assert!((r.lookup.lap_time_s - lap_time).abs() < 0.1, "{} vs {lap_time}", r.lookup.lap_time_s);
+        assert!(!r.cues.is_empty());
+
+        overlay_lap::clear(dir.path(), combo).unwrap();
+        assert!(overlay_lap::chosen_label(dir.path(), combo).is_none());
+    }
 
     #[test]
     fn round_trip_binary_ibt_and_yaml_meta() {
