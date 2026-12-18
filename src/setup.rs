@@ -17,6 +17,7 @@ pub fn run(config_path: PathBuf) -> Result<()> {
         nvidia_key: config.nvidia_nim_api_key,
         show_reference: config.overlay.show_reference,
         enable_beeps: config.enable_beeps,
+        smooth: config.overlay.fps >= 60,
         error: None,
     };
     let options = eframe::NativeOptions {
@@ -55,6 +56,7 @@ struct Setup {
     nvidia_key: String,
     show_reference: bool,
     enable_beeps: bool,
+    smooth: bool,
     error: Option<String>,
 }
 
@@ -79,6 +81,9 @@ impl Setup {
         config.nvidia_nim_api_key = self.nvidia_key.trim().to_owned();
         config.overlay.show_reference = self.show_reference;
         config.enable_beeps = self.enable_beeps;
+        if self.smooth != (config.overlay.fps >= 60) {
+            config.overlay.fps = if self.smooth { 60 } else { 30 };
+        }
         if self.editing_existing {
             Config::edit_file(&self.config_path, false, |fields| {
                 fields.insert("enable_beeps".into(), json!(config.enable_beeps));
@@ -87,10 +92,13 @@ impl Setup {
                     .or_insert_with(|| json!({}))
                     .as_object_mut()
                     .context("overlay config must be a JSON object")?
-                    .insert(
-                        "show_reference".into(),
-                        json!(config.overlay.show_reference),
-                    );
+                    .extend([
+                        (
+                            "show_reference".into(),
+                            json!(config.overlay.show_reference),
+                        ),
+                        ("fps".into(), json!(config.overlay.fps)),
+                    ]);
                 fields.insert("reference_csv".into(), json!(config.reference_csv));
                 fields.insert("garage61_token".into(), json!(config.garage61_token));
                 fields.insert(
@@ -123,6 +131,8 @@ impl eframe::App for Setup {
                         "Ticks mark where the reference hears each beep, dots where you heard it.",
                     );
                     ui.checkbox(&mut self.enable_beeps, "Countdown beeps");
+                    ui.checkbox(&mut self.smooth, "Redraw at 60 fps")
+                        .on_hover_text("Matches iRacing's 60 Hz telemetry. Off redraws at 30 fps.");
                     ui.add_space(16.0);
                     ui.label(egui::RichText::new("Coach").size(17.0).strong());
                     ui.add_space(4.0);

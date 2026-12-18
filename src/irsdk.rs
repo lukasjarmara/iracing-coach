@@ -340,7 +340,13 @@ pub struct LiveSample {
     pub is_on_track: bool,
     pub on_pit_road: bool,
     pub abs_active: bool,
+    pub rpm: Option<f32>,
+    /// LF, RF, LR, RR wheel speeds (m/s), when iRacing publishes them live.
+    pub wheel_speeds: Option<[f32; 4]>,
 }
+
+/// Per-wheel speed channels, in `LiveSample::wheel_speeds` order.
+pub const WHEEL_SPEED_VARS: [&str; 4] = ["LFspeed", "RFspeed", "LRspeed", "RRspeed"];
 
 impl LiveSample {
     pub fn from_buffer(vars: &VarMap, buf: &[u8]) -> Self {
@@ -358,6 +364,11 @@ impl LiveSample {
             is_on_track: vars.bool(buf, "IsOnTrack").unwrap_or(false),
             on_pit_road: vars.bool(buf, "OnPitRoad").unwrap_or(false),
             abs_active: vars.bool(buf, "BrakeABSactive").unwrap_or(false),
+            rpm: vars.f32(buf, "RPM"),
+            wheel_speeds: (|| {
+                let [a, b, c, d] = WHEEL_SPEED_VARS.map(|n| vars.f32(buf, n));
+                Some([a?, b?, c?, d?])
+            })(),
         }
     }
 }
@@ -675,6 +686,17 @@ impl FrameReader {
                 let Some(v) = parsed else {
                     return IrsdkEvent::Disconnected("could not read iRacing var headers".into());
                 };
+                let wheels = WHEEL_SPEED_VARS.iter().all(|n| v.get(n).is_some());
+                println!(
+                    "[iRacing] {} channels; wheel speeds {}, RPM {}",
+                    v.len(),
+                    if wheels { "live" } else { "missing" },
+                    if v.get("RPM").is_some() {
+                        "live"
+                    } else {
+                        "missing"
+                    },
+                );
                 self.vars = Some(v);
                 self.var_key = Some(key);
             }

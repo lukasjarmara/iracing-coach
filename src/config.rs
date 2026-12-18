@@ -28,9 +28,9 @@ impl Default for OverlayConfig {
         OverlayConfig {
             x: 40.0,
             y: 40.0,
-            width: 560.0,
-            height: 280.0,
-            fps: 30,
+            width: 480.0,
+            height: 220.0,
+            fps: 60,
             trace_seconds: 7.0,
             background_alpha: 215,
             show_reference: true,
@@ -270,7 +270,7 @@ mod tests {
         assert_eq!(cfg.brake_offset_m, 10.0);
         assert_eq!(cfg.sample_hz, 60.0);
         assert_eq!(cfg.overlay.fps, 144);
-        assert_eq!(cfg.overlay.width, 560.0);
+        assert_eq!(cfg.overlay.width, 480.0);
         assert!(cfg.enable_beeps);
         assert!(cfg.include_lift_zones);
         assert_eq!(cfg.overlay.background_alpha, 215);

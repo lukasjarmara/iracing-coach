@@ -18,9 +18,9 @@
   "overlay": {
     "x": 40.0,
     "y": 40.0,
-    "width": 560.0,
-    "height": 280.0,
-    "fps": 30,
+    "width": 480.0,
+    "height": 220.0,
+    "fps": 60,
     "trace_seconds": 7.0,
     "background_alpha": 215,
     "show_reference": true

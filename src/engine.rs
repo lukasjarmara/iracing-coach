@@ -8,6 +8,7 @@ use crate::garage61::{Garage61Client, RateLimited};
 use crate::irsdk::{IrsdkEvent, IrsdkReader, LiveSample, SessionInfo};
 use crate::nim::{can_deliver, speak_async, DeliveryContext, NimCoach, RadioCall};
 use crate::overlay::{lock, NextCueHud, SharedState, TracePoint};
+use crate::slip::{SlipDetector, SlipInput};
 use crate::telemetry::{
     build_cues, compare_laps, detect_corners, estimate_track_length_m, load_g61_csv,
     validate_reference_coverage, Corner, CornerCue, LapComparison, RefLookup, Sample,
@@ -324,6 +325,7 @@ pub struct CoachEngine {
     radio_tx: Sender<RadioCall>,
     radio_rx: Receiver<RadioCall>,
     pending_radio: Option<String>,
+    slip: SlipDetector,
     /// Bumped on every session/reference change or disconnect.
     session_gen: u64,
     /// Bumped on every lap start or lap reset. Radio calls are only delivered during the
@@ -358,6 +360,7 @@ impl CoachEngine {
             radio_tx,
             radio_rx,
             pending_radio: None,
+            slip: SlipDetector::default(),
             session_gen: 0,
             lap_seq: 0,
             lap_buf: Vec::with_capacity(8192),
@@ -433,6 +436,7 @@ impl CoachEngine {
         self.last_time = None;
         self.wraps = 0;
         self.last_comparison = None;
+        self.slip = SlipDetector::default();
         let mut st = lock(&self.state);
         st.delta_s = None;
         st.last_lap_delta_s = None;
@@ -647,6 +651,15 @@ impl CoachEngine {
                 st.last_cue = Some(ev.tone.label().to_string());
             }
             let pos = self.wraps as f64 + f64::from(pct);
+            let slip = self.slip.update(&SlipInput {
+                t: s.session_time,
+                speed: s.speed,
+                brake: s.brake,
+                throttle: s.throttle,
+                gear: s.gear,
+                rpm: s.rpm,
+                wheels: s.wheel_speeds,
+            });
             st.push_trace(TracePoint {
                 pos,
                 t: s.session_time,
@@ -654,6 +667,8 @@ impl CoachEngine {
                 throttle: s.throttle,
                 steer_deg: s.steering_wheel_angle.to_degrees(),
                 speed_kmh: s.speed * 3.6,
+                lock: slip.lock,
+                spin: slip.spin,
             });
             if let Some(ev) = &cue {
                 st.beeps.push_back(BeepMark::fired(ev, pos));
@@ -893,6 +908,8 @@ pub fn run_replay(
                 is_on_track: true,
                 on_pit_road: false,
                 abs_active: s.abs_active,
+                rpm: None,
+                wheel_speeds: None,
             });
         }
         if !loop_forever {

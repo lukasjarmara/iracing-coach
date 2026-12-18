@@ -45,6 +45,10 @@ pub struct TracePoint {
     /// Steering wheel angle (degrees).
     pub steer_deg: f32,
     pub speed_kmh: f32,
+    /// A wheel is locking (see `slip`).
+    pub lock: bool,
+    /// A wheel is spinning.
+    pub spin: bool,
 }
 
 /// HUD badge for the next cue: "T5 BRAKE · G3 · 140m".
@@ -448,14 +452,14 @@ impl eframe::App for OverlayApp {
         self.keep_on_top(ctx);
         // Copy out quickly; never hold the lock while painting.
         let snap = lock(&self.state).clone();
-        let frame = egui::Frame::NONE.fill(bg()).inner_margin(8.0);
+        let frame = egui::Frame::NONE.fill(bg()).inner_margin(6.0);
         let unlock = self.opts.unlock;
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             if unlock {
                 self.unlock_controls(ctx, ui);
             }
             draw_hud(ui, &snap);
-            ui.add_space(4.0);
+            ui.add_space(2.0);
             draw_trace(ui, &snap, self.opts.overlay.show_reference);
         });
         ctx.request_repaint_after(repaint_interval(snap.connected, self.opts.overlay.fps));
@@ -500,14 +504,15 @@ fn draw_hud(ui: &mut egui::Ui, s: &LiveState) {
                 right = format!("last {d:+.2}s  {right}");
             }
             ui.label(RichText::new(right).small().color(grey()));
+            if let Some(radio) = s.radio.as_deref() {
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(radio).size(13.0).color(amber())).truncate(),
+                    );
+                });
+            }
         });
     });
-    let radio = s.radio.as_deref().unwrap_or("");
-    ui.label(
-        RichText::new(format!("RADIO  {radio}"))
-            .size(13.0)
-            .color(amber()),
-    );
 }
 
 fn draw_trace(ui: &mut egui::Ui, s: &LiveState, show_reference: bool) {
@@ -641,6 +646,8 @@ fn draw_trace(ui: &mut egui::Ui, s: &LiveState, show_reference: bool) {
         .collect();
     painter.add(Shape::line(steer_line, Stroke::new(2.2_f32, cyan())));
 
+    draw_slip(&painter, s, plot, &to_x);
+
     // "Now" cursor.
     let xn = to_x(now);
     painter.line_segment(
@@ -669,6 +676,43 @@ fn draw_trace(ui: &mut egui::Ui, s: &LiveState, show_reference: bool) {
         FontId::monospace(10.0),
         grey(),
     );
+}
+
+/// Wheel lock (red, on the brake trace) and wheelspin (amber, on the throttle trace):
+/// a thick band over each stretch where it happened.
+fn draw_slip(painter: &egui::Painter, s: &LiveState, plot: Rect, to_x: &dyn Fn(f64) -> f32) {
+    let to_y = |v: f32| plot.bottom() - 2.0 - v.clamp(0.0, 1.05) * (plot.height() - 4.0);
+    let pts: Vec<&TracePoint> = s.trace.iter().collect();
+    for (flag, value, color) in [
+        (
+            (|p: &TracePoint| p.lock) as fn(&TracePoint) -> bool,
+            (|p: &TracePoint| p.brake) as fn(&TracePoint) -> f32,
+            red(),
+        ),
+        (
+            |p: &TracePoint| p.spin,
+            |p: &TracePoint| p.throttle,
+            amber(),
+        ),
+    ] {
+        for run in pts.chunk_by(|a, b| flag(a) == flag(b)) {
+            if !flag(run[0]) {
+                continue;
+            }
+            let line: Vec<egui::Pos2> = run
+                .iter()
+                .map(|p| pos2(to_x(p.pos), to_y(value(p))))
+                .collect();
+            if let [only] = line[..] {
+                painter.circle_filled(only, 3.5, color);
+            } else {
+                painter.add(Shape::line(
+                    line,
+                    Stroke::new(6.0_f32, with_alpha(color, 230)),
+                ));
+            }
+        }
+    }
 }
 
 /// Height of the beep-mark lane above the pedal traces.
