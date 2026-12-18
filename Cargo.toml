@@ -1,9 +1,9 @@
 [package]
 name = "iracing-coach"
-version = "0.2.2"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.88"
-description = "Ultra-lightweight iRacing career pace coach: Turn-numbered brake/lift metronome beeps, live pedal + steering overlay and an optional NVIDIA NIM feet-and-hands race engineer."
+description = "Ultra-lightweight iRacing career pace coach (brake/lift beeps, live overlay, NVIDIA NIM race engineer) with a post-session .ibt / Garage 61 debrief and in-app updates."
 license = "MIT"
 publish = false
 
@@ -21,13 +21,22 @@ serde_json = "1.0"
 tempfile = "3"
 # Blocking HTTP client (rustls TLS by default) - tiny compared to reqwest+tokio.
 ureq = { version = "2.10", features = ["json"] }
-# Native overlay. Only the OpenGL (glow) backend and default fonts: no wgpu, no accesskit.
-eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow"] }
+# Native windows. Only the OpenGL (glow) backend and default fonts: no wgpu.
+eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
+egui_plot = "0.31"
+base64 = "0.22"
+memmap2 = "0.9"
+notify = "8"
+rand = "0.9"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
+self-replace = "1"
+sha2 = "0.10"
+webbrowser = "1"
 
 # Linux builds (dev convenience only: `cargo check`/`cargo test` on a Linux box) need a
 # windowing backend for winit. Features are unified with the entry above.
 [target.'cfg(target_os = "linux")'.dependencies]
-eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "glow", "x11", "wayland"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
@@ -36,6 +45,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
     "Win32_Media",
     "Win32_Media_Audio",
+    # Print to the terminal the exe was started from (GUI-subsystem exe).
+    "Win32_System_Console",
     # Overlay HWND: FindWindowW, Get/SetWindowLongPtrW, SetLayeredWindowAttributes,
     # SetWindowPos(HWND_TOPMOST), GetWindowThreadProcessId.
     "Win32_UI_WindowsAndMessaging",

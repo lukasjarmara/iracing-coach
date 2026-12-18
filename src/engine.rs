@@ -2,7 +2,7 @@
 //! beeps first (zero lag), then lap recording, live delta, radio delivery and a short
 //! `LiveState` update for the overlay.
 
-use crate::beeps::{BeepEvent, BeepPlayer, BeepScheduler, CueFilter};
+use crate::beeps::{BeepEvent, BeepMark, BeepPlayer, BeepScheduler, CueFilter};
 use crate::config::Config;
 use crate::garage61::{Garage61Client, RateLimited};
 use crate::irsdk::{IrsdkEvent, IrsdkReader, LiveSample, SessionInfo};
@@ -110,8 +110,13 @@ impl Reference {
     }
 }
 
-/// Resolve the reference CSV: `--ref` > config `reference_csv` > Garage 61 cache/download
-/// for the exact iRacing `(car_id, track_id)` combo.
+/// The lap picked in the app for this exact car and track (written by the debrief).
+pub fn chosen_reference_path(cache_dir: &Path, car_id: i32, track_id: i32) -> PathBuf {
+    cache_dir.join(format!("chosen_car_{car_id}__track_{track_id}.csv"))
+}
+
+/// Resolve the reference CSV: `--ref` > the lap picked in the app for this combo > config
+/// `reference_csv` > Garage 61 cache/download for the exact iRacing `(car_id, track_id)` combo.
 pub fn resolve_reference(
     cfg: &Config,
     cli_ref: Option<&Path>,
@@ -129,8 +134,13 @@ fn resolve_reference_with_client(
     track_len: Option<f64>,
     garage61: &Garage61Client,
 ) -> Result<Reference> {
+    let chosen = combo
+        .map(|(car, track)| chosen_reference_path(Path::new(&cfg.cache_dir), car, track))
+        .filter(|p| p.is_file());
     let path: PathBuf = if let Some(p) = cli_ref {
         p.to_path_buf()
+    } else if let Some(p) = chosen {
+        p
     } else if let Some(p) = cfg
         .reference_csv
         .as_deref()
@@ -382,7 +392,12 @@ impl CoachEngine {
         {
             let mut st = lock(&self.state);
             st.reference = r.as_ref().map(|r| r.lookup.clone());
-            st.cues = Arc::new(r.as_ref().map(|r| r.cues.clone()).unwrap_or_default());
+            st.beep_plan = Arc::new(
+                self.scheduler
+                    .as_ref()
+                    .map(|s| s.plan())
+                    .unwrap_or_default(),
+            );
             st.track_length_m = r.as_ref().map(|r| r.track_length_m).unwrap_or(0.0);
             if r.is_none() {
                 st.next_cue = None;
@@ -425,6 +440,7 @@ impl CoachEngine {
         st.last_cue = None;
         st.radio = None;
         st.trace.clear();
+        st.beeps.clear();
     }
 
     /// Invalidate every radio call made for an earlier session.
@@ -630,14 +646,18 @@ impl CoachEngine {
             if let Some(ev) = &cue {
                 st.last_cue = Some(ev.tone.label().to_string());
             }
+            let pos = self.wraps as f64 + f64::from(pct);
             st.push_trace(TracePoint {
-                pos: self.wraps as f64 + f64::from(pct),
+                pos,
                 t: s.session_time,
                 brake: s.brake,
                 throttle: s.throttle,
                 steer_deg: s.steering_wheel_angle.to_degrees(),
                 speed_kmh: s.speed * 3.6,
             });
+            if let Some(ev) = &cue {
+                st.beeps.push_back(BeepMark::fired(ev, pos));
+            }
         }
         cue
     }
@@ -943,11 +963,14 @@ mod tests {
         assert!(st.delta_s.unwrap().abs() < 0.05);
         assert!(st.radio.is_some());
         assert!(!st.trace.is_empty());
-        assert_eq!(st.cues.len(), 2);
-        assert_eq!(
-            st.cues.iter().map(|c| c.turn).collect::<Vec<_>>(),
-            vec![1, 2]
-        );
+        let finals: Vec<usize> = st
+            .beep_plan
+            .iter()
+            .filter(|b| b.last)
+            .map(|b| b.turn)
+            .collect();
+        assert_eq!(finals, vec![1, 2]);
+        assert_eq!(st.beep_plan.len(), 6);
         drop(st);
         // Steering (radians from iRacing) lands in the live trace in degrees.
         let last = *lap.last().unwrap();
@@ -956,6 +979,31 @@ mod tests {
         e.tick(&steer);
         let p = *lock(&state).trace.back().unwrap();
         assert!((p.steer_deg - 1.0f32.to_degrees()).abs() < 1e-3);
+    }
+
+    #[test]
+    fn beeps_fire_on_their_planned_overlay_marks() {
+        let lap = synthetic_lap(3000.0, &[(0.2, 0.9, 0.02), (0.6, 0.2, 0.01)], 1.0);
+        let (mut e, state) = engine_with(&lap, false);
+        let plan = lock(&state).beep_plan.clone();
+        let mut fired = 0;
+        for s in &lap {
+            if e.tick(&live(s, s.elapsed_s)).is_some() {
+                let b = *lock(&state).beeps.back().expect("fired beat recorded");
+                let nearest = plan
+                    .iter()
+                    .filter(|p| p.turn == b.turn && p.last == b.last)
+                    .map(|p| (p.pos - b.pos.rem_euclid(1.0)).abs() * 3000.0)
+                    .fold(f64::INFINITY, f64::min);
+                // Within one 60 Hz tick of travel.
+                assert!(
+                    nearest <= f64::from(s.speed_ms) / 60.0 + 0.5,
+                    "{b:?} {nearest} m"
+                );
+                fired += 1;
+            }
+        }
+        assert_eq!(fired, plan.len());
     }
 
     #[test]

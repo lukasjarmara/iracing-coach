@@ -1,0 +1,250 @@
+//! The main window: the debrief, plus the live coach's status and in-app updates in its
+//! top bar. Minimized, it draws nothing; only the coach process does any work.
+
+use crate::config::Config;
+use crate::debrief::ui::{StintDebriefApp, BRAKE_RED, GAIN_GREEN, INK_COLOR, INK_MUTED};
+use crate::supervisor::{CoachState, Supervisor};
+use crate::update::{self, Release};
+use eframe::egui::{self, Color32, RichText};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+const TITLE: &str = "iRacing Coach";
+const UPDATE_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
+
+#[derive(Clone)]
+enum UpdateState {
+    Idle,
+    Available(Release),
+    Installing(String),
+    Installed(PathBuf),
+    Failed(String),
+}
+
+pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
+    let exe = std::env::current_exe()?;
+    let config = exe.with_file_name("config.json");
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1360.0, 860.0])
+            .with_min_inner_size([920.0, 620.0])
+            .with_title(TITLE),
+        ..Default::default()
+    };
+    eframe::run_native(
+        TITLE,
+        options,
+        Box::new(move |cc| Ok(Box::new(MainApp::new(cc, initial_file, exe, config)))),
+    )
+    .map_err(|e| anyhow::anyhow!("could not open the main window: {e}"))
+}
+
+struct MainApp {
+    debrief: StintDebriefApp,
+    shell: Shell,
+}
+
+/// Coach supervisor and updater: everything in the top bar that is not the debrief.
+struct Shell {
+    coach: Supervisor,
+    update: Arc<Mutex<UpdateState>>,
+    title_has_update: bool,
+}
+
+impl MainApp {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial_file: Option<PathBuf>,
+        exe: PathBuf,
+        config: PathBuf,
+    ) -> Self {
+        let mut debrief = StintDebriefApp::new(cc, initial_file);
+        let cfg = Config::load_file(&config).ok().flatten();
+        if let Some(cfg) = &cfg {
+            debrief.use_g61_token_if_unset(&cfg.garage61_token);
+        }
+        // The coach runs from the exe's folder, so its relative cache dir starts there.
+        let cache_dir = cfg.unwrap_or_default().cache_dir;
+        let base = config.parent().unwrap_or(std::path::Path::new("."));
+        debrief.set_overlay_cache(base.join(cache_dir));
+        let ctx = cc.egui_ctx.clone();
+        let coach = Supervisor::start(exe, config, move || ctx.request_repaint());
+
+        let update = Arc::new(Mutex::new(UpdateState::Idle));
+        let (state, ctx) = (update.clone(), cc.egui_ctx.clone());
+        let _ = std::thread::Builder::new()
+            .name("update-check".into())
+            .spawn(move || loop {
+                // Failed checks stay quiet: the next one runs on schedule.
+                if let Ok(Some(release)) = update::check() {
+                    let mut s = state.lock().unwrap_or_else(|p| p.into_inner());
+                    if matches!(*s, UpdateState::Idle | UpdateState::Available(_)) {
+                        *s = UpdateState::Available(release);
+                        ctx.request_repaint();
+                    }
+                }
+                std::thread::sleep(UPDATE_EVERY);
+            });
+
+        Self {
+            debrief,
+            shell: Shell {
+                coach,
+                update,
+                title_has_update: false,
+            },
+        }
+    }
+}
+
+impl Shell {
+    fn update_state(&self) -> UpdateState {
+        self.update
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn set_update_state(&self, s: UpdateState) {
+        *self.update.lock().unwrap_or_else(|p| p.into_inner()) = s;
+    }
+
+    fn start_install(&self, release: Release, ctx: &egui::Context) {
+        self.set_update_state(UpdateState::Installing(release.tag.clone()));
+        let (state, ctx) = (self.update.clone(), ctx.clone());
+        let _ = std::thread::Builder::new()
+            .name("update-install".into())
+            .spawn(move || {
+                let next = match update::install(&release) {
+                    Ok(exe) => UpdateState::Installed(exe),
+                    Err(e) => UpdateState::Failed(format!("{e:#}")),
+                };
+                *state.lock().unwrap_or_else(|p| p.into_inner()) = next;
+                ctx.request_repaint();
+            });
+    }
+
+    fn app_bar(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        // Right-to-left: Settings sits at the far right.
+        if ui.button("Settings").clicked() {
+            self.coach.open_setup();
+        }
+        match self.update_state() {
+            UpdateState::Available(release) => {
+                let button = egui::Button::new(
+                    RichText::new(format!("Update to {}", release.tag))
+                        .strong()
+                        .color(Color32::BLACK),
+                )
+                .fill(GAIN_GREEN);
+                if ui
+                    .add(button)
+                    .on_hover_text("Downloads the new version and restarts the app and the coach")
+                    .clicked()
+                {
+                    self.start_install(release, &ctx);
+                }
+            }
+            UpdateState::Installing(tag) => {
+                ui.label(RichText::new(format!("Updating to {tag}")).color(INK_MUTED));
+                ui.spinner();
+            }
+            UpdateState::Failed(msg) => {
+                if ui
+                    .add(egui::Button::new(
+                        RichText::new("Update failed").color(BRAKE_RED),
+                    ))
+                    .on_hover_text(format!("{msg}\nClick to check again"))
+                    .clicked()
+                {
+                    self.set_update_state(UpdateState::Idle);
+                    let (state, ctx) = (self.update.clone(), ctx.clone());
+                    std::thread::spawn(move || {
+                        let next = match update::check() {
+                            Ok(Some(r)) => UpdateState::Available(r),
+                            Ok(None) => UpdateState::Idle,
+                            Err(e) => UpdateState::Failed(format!("{e:#}")),
+                        };
+                        *state.lock().unwrap_or_else(|p| p.into_inner()) = next;
+                        ctx.request_repaint();
+                    });
+                }
+            }
+            UpdateState::Idle | UpdateState::Installed(_) => {}
+        }
+
+        let state = self.coach.state();
+        let dot = match state {
+            CoachState::Running => GAIN_GREEN,
+            CoachState::Exited(_) | CoachState::NeedsSetup => BRAKE_RED,
+            CoachState::WaitingForSim | CoachState::Off => INK_MUTED,
+        };
+        ui.menu_button(RichText::new(state.label()).color(INK_COLOR), |ui| {
+            if let CoachState::Exited(why) = &state {
+                ui.label(RichText::new(why).color(INK_MUTED));
+                ui.separator();
+            }
+            let mut on = self.coach.enabled();
+            if ui.checkbox(&mut on, "Run with iRacing").changed() {
+                self.coach.set_enabled(on);
+            }
+            if matches!(state, CoachState::Running | CoachState::Exited(_))
+                && ui.button("Restart coach").clicked()
+            {
+                self.coach.restart();
+                ui.close_menu();
+            }
+            if self.coach.log_path().exists() && ui.button("Open log").clicked() {
+                let _ = webbrowser::open(&self.coach.log_path().to_string_lossy());
+                ui.close_menu();
+            }
+        });
+        // Right-to-left layout: the dot lands left of the status.
+        let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+        ui.painter().circle_filled(dot_rect.center(), 4.0, dot);
+        ui.separator();
+    }
+}
+
+impl eframe::App for MainApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let shell = &mut self.shell;
+        if let UpdateState::Installed(exe) = shell.update_state() {
+            shell.coach.shutdown();
+            match update::restart(&exe) {
+                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Err(e) => shell.set_update_state(UpdateState::Failed(format!(
+                    "Updated, but restarting failed ({e:#}). Start the app again."
+                ))),
+            }
+        }
+
+        let has_update = matches!(shell.update_state(), UpdateState::Available(_));
+        if has_update != shell.title_has_update {
+            shell.title_has_update = has_update;
+            let title = if has_update {
+                format!("{TITLE} · update available")
+            } else {
+                TITLE.to_string()
+            };
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+
+        // Minimized: keep the window idle (playback would repaint every frame).
+        if ctx.input(|i| i.viewport().minimized) == Some(true) {
+            self.debrief.pause_playback();
+            return;
+        }
+        self.debrief
+            .render_ui_with(ctx, &mut |ui: &mut egui::Ui| shell.app_bar(ui));
+        if self.debrief.take_overlay_changed() && shell.coach.state() == CoachState::Running {
+            shell.coach.restart();
+        }
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.shell.coach.shutdown();
+    }
+}

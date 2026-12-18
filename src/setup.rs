@@ -15,17 +15,19 @@ pub fn run(config_path: PathBuf) -> Result<()> {
         garage61_token: config.garage61_token,
         reference_csv: config.reference_csv.unwrap_or_default(),
         nvidia_key: config.nvidia_nim_api_key,
+        show_reference: config.overlay.show_reference,
+        enable_beeps: config.enable_beeps,
         error: None,
     };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([520.0, 440.0])
+            .with_inner_size([520.0, 600.0])
             .with_min_inner_size([380.0, 300.0]),
         centered: true,
         ..Default::default()
     };
     eframe::run_native(
-        "iRacing Coach Setup",
+        "iRacing Coach Settings",
         options,
         Box::new(|creation| {
             let mut style = (*creation.egui_ctx.style()).clone();
@@ -51,6 +53,8 @@ struct Setup {
     garage61_token: String,
     reference_csv: String,
     nvidia_key: String,
+    show_reference: bool,
+    enable_beeps: bool,
     error: Option<String>,
 }
 
@@ -73,8 +77,20 @@ impl Setup {
         config.reference_csv = reference_csv;
         config.garage61_token = self.garage61_token.trim().to_owned();
         config.nvidia_nim_api_key = self.nvidia_key.trim().to_owned();
+        config.overlay.show_reference = self.show_reference;
+        config.enable_beeps = self.enable_beeps;
         if self.editing_existing {
             Config::edit_file(&self.config_path, false, |fields| {
+                fields.insert("enable_beeps".into(), json!(config.enable_beeps));
+                fields
+                    .entry("overlay")
+                    .or_insert_with(|| json!({}))
+                    .as_object_mut()
+                    .context("overlay config must be a JSON object")?
+                    .insert(
+                        "show_reference".into(),
+                        json!(config.overlay.show_reference),
+                    );
                 fields.insert("reference_csv".into(), json!(config.reference_csv));
                 fields.insert("garage61_token".into(), json!(config.garage61_token));
                 fields.insert(
@@ -95,9 +111,21 @@ impl eframe::App for Setup {
             .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(22.0))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("Coach setup");
-                    ui.label("Use any of these options, or save with the fields blank.");
+                    ui.heading("Settings");
                     ui.add_space(12.0);
+
+                    ui.label(egui::RichText::new("Overlay").size(17.0).strong());
+                    ui.checkbox(
+                        &mut self.show_reference,
+                        "Show the reference lap and beep marks",
+                    );
+                    ui.label(
+                        "Ticks mark where the reference hears each beep, dots where you heard it.",
+                    );
+                    ui.checkbox(&mut self.enable_beeps, "Countdown beeps");
+                    ui.add_space(16.0);
+                    ui.label(egui::RichText::new("Coach").size(17.0).strong());
+                    ui.add_space(4.0);
 
                     let label = ui.horizontal(|ui| {
                         let label = ui.strong("Garage 61 token");
@@ -144,7 +172,7 @@ impl eframe::App for Setup {
                     ui.label("Keys you enter are saved in your local config file.");
                     ui.horizontal(|ui| {
                         let save = egui::Button::new(
-                            egui::RichText::new("Save setup").color(egui::Color32::WHITE),
+                            egui::RichText::new("Save").color(egui::Color32::WHITE),
                         )
                         .fill(egui::Color32::from_rgb(28, 79, 131));
                         if ui.add_sized([98.0, 28.0], save).clicked() {

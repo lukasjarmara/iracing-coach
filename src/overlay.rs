@@ -11,8 +11,9 @@
 //! The overlay only *reads* `LiveState`; the 60 Hz telemetry/beep loop runs on its own
 //! thread and never waits for rendering.
 
+use crate::beeps::BeepMark;
 use crate::config::{Config, OverlayConfig};
-use crate::telemetry::{CornerCue, CueKind, RefLookup};
+use crate::telemetry::{CueKind, RefLookup};
 use eframe::egui::{
     self, pos2, Align, Align2, Color32, FontId, Layout, Rect, RichText, Sense, Shape, Stroke,
 };
@@ -88,7 +89,10 @@ pub struct LiveState {
     pub trace: VecDeque<TracePoint>,
     pub trace_seconds: f64,
     pub reference: Option<Arc<RefLookup>>,
-    pub cues: Arc<Vec<CornerCue>>,
+    /// Where each beat sounds on the reference lap (LapDistPct).
+    pub beep_plan: Arc<Vec<BeepMark>>,
+    /// Beats that sounded within the trace, at the driver's position.
+    pub beeps: VecDeque<BeepMark>,
     pub track_length_m: f64,
 }
 
@@ -109,7 +113,8 @@ impl Default for LiveState {
             trace: VecDeque::with_capacity(512),
             trace_seconds: 7.0,
             reference: None,
-            cues: Arc::new(Vec::new()),
+            beep_plan: Arc::new(Vec::new()),
+            beeps: VecDeque::new(),
             track_length_m: 0.0,
         }
     }
@@ -122,6 +127,7 @@ impl LiveState {
         if let Some(last) = self.trace.back() {
             if p.pos < last.pos - 0.005 || p.pos > last.pos + 0.2 || p.t < last.t {
                 self.trace.clear();
+                self.beeps.clear();
             }
         }
         self.pos = p.pos;
@@ -132,6 +138,10 @@ impl LiveState {
             } else {
                 break;
             }
+        }
+        let oldest = self.trace.front().map_or(p.pos, |f| f.pos);
+        while self.beeps.front().is_some_and(|b| b.pos < oldest) {
+            self.beeps.pop_front();
         }
     }
 }
@@ -438,7 +448,7 @@ impl eframe::App for OverlayApp {
         self.keep_on_top(ctx);
         // Copy out quickly; never hold the lock while painting.
         let snap = lock(&self.state).clone();
-        let frame = egui::Frame::none().fill(bg()).inner_margin(8.0);
+        let frame = egui::Frame::NONE.fill(bg()).inner_margin(8.0);
         let unlock = self.opts.unlock;
         egui::CentralPanel::default().frame(frame).show(ctx, |ui| {
             if unlock {
@@ -446,7 +456,7 @@ impl eframe::App for OverlayApp {
             }
             draw_hud(ui, &snap);
             ui.add_space(4.0);
-            draw_trace(ui, &snap);
+            draw_trace(ui, &snap, self.opts.overlay.show_reference);
         });
         ctx.request_repaint_after(repaint_interval(snap.connected, self.opts.overlay.fps));
     }
@@ -470,10 +480,10 @@ fn draw_hud(ui: &mut egui::Ui, s: &LiveState) {
         if let Some(nc) = &s.next_cue {
             let fill = with_alpha(cue_color(nc.kind), 80);
             let text = nc.text();
-            egui::Frame::none()
+            egui::Frame::NONE
                 .fill(fill)
-                .rounding(4.0)
-                .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::symmetric(6, 2))
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(text)
@@ -500,7 +510,7 @@ fn draw_hud(ui: &mut egui::Ui, s: &LiveState) {
     );
 }
 
-fn draw_trace(ui: &mut egui::Ui, s: &LiveState) {
+fn draw_trace(ui: &mut egui::Ui, s: &LiveState, show_reference: bool) {
     let size = ui.available_size();
     if size.x < 20.0 || size.y < 40.0 {
         return;
@@ -510,12 +520,20 @@ fn draw_trace(ui: &mut egui::Ui, s: &LiveState) {
     // Brake/throttle on top (60%), steering below (40%).
     let split = rect.top() + rect.height() * 0.6;
     let pedals = Rect::from_min_max(rect.min, pos2(rect.right(), split - 2.0));
+    // Pedal traces sit below a lane for the beep marks.
+    let lane = if show_reference { BEEP_LANE } else { 0.0 };
+    let plot = Rect::from_min_max(pos2(pedals.left(), pedals.top() + lane), pedals.max);
     let steer = Rect::from_min_max(pos2(rect.left(), split + 2.0), rect.max);
     for r in [pedals, steer] {
-        painter.rect_stroke(r, 4.0, Stroke::new(1.0_f32, Color32::from_white_alpha(30)));
+        painter.rect_stroke(
+            r,
+            4.0,
+            Stroke::new(1.0_f32, Color32::from_white_alpha(30)),
+            egui::StrokeKind::Middle,
+        );
     }
     for f in [0.25f32, 0.5, 0.75] {
-        let y = pedals.bottom() - f * pedals.height();
+        let y = plot.bottom() - f * plot.height();
         painter.line_segment(
             [pos2(pedals.left(), y), pos2(pedals.right(), y)],
             Stroke::new(1.0_f32, Color32::from_white_alpha(14)),
@@ -530,7 +548,8 @@ fn draw_trace(ui: &mut egui::Ui, s: &LiveState) {
         Stroke::new(1.0_f32, Color32::from_white_alpha(40)),
     );
 
-    // X axis: lap distance covering the last `trace_seconds` of driving + 15% look-ahead.
+    // X axis: lap distance covering the last `trace_seconds` of driving, plus a look-ahead
+    // long enough to see the next countdown coming when the reference is shown.
     let now = s.pos;
     let min_span = if s.track_length_m > 0.0 {
         150.0 / s.track_length_m
@@ -539,10 +558,10 @@ fn draw_trace(ui: &mut egui::Ui, s: &LiveState) {
     };
     let oldest = s.trace.front().map(|p| p.pos).unwrap_or(now);
     let x0 = oldest.min(now - min_span);
-    let x1 = now + (now - x0) * 0.15;
+    let x1 = now + (now - x0) * if show_reference { 0.5 } else { 0.15 };
     let span = (x1 - x0).max(1e-9);
     let to_x = |p: f64| rect.left() + ((p - x0) / span) as f32 * rect.width();
-    let to_y = |v: f32| pedals.bottom() - 2.0 - v.clamp(0.0, 1.05) * (pedals.height() - 4.0);
+    let to_y = |v: f32| plot.bottom() - 2.0 - v.clamp(0.0, 1.05) * (plot.height() - 4.0);
     let trace_max = s
         .trace
         .iter()
@@ -556,31 +575,12 @@ fn draw_trace(ui: &mut egui::Ui, s: &LiveState) {
         steer.center().y - v.clamp(-1.0, 1.0) * half
     };
 
-    // Cue markers (Turn N), across both panels.
-    for c in s.cues.iter() {
-        let base = x0.floor();
-        for k in 0..3 {
-            let p = base + k as f64 + c.start_pct;
-            if p >= x0 && p <= x1 {
-                let x = to_x(p);
-                let col = cue_color(c.kind);
-                painter.line_segment(
-                    [pos2(x, rect.top()), pos2(x, rect.bottom())],
-                    Stroke::new(1.0_f32, with_alpha(col, 50)),
-                );
-                painter.text(
-                    pos2(x + 2.0, rect.top() + 2.0),
-                    Align2::LEFT_TOP,
-                    format!("T{} G{}", c.turn, c.target_gear),
-                    FontId::monospace(10.0),
-                    with_alpha(col, 210),
-                );
-            }
-        }
+    if show_reference {
+        draw_beeps(&painter, s, pedals, rect, x0, x1, &to_x);
     }
 
     // Reference lap: translucent dashed speed / throttle / brake / steering.
-    if let Some(r) = &s.reference {
+    if let Some(r) = s.reference.as_ref().filter(|_| show_reference) {
         let n = 200;
         let max_speed = r.max_speed_kmh.max(50.0);
         let mut brake = Vec::with_capacity(n + 1);
@@ -650,17 +650,74 @@ fn draw_trace(ui: &mut egui::Ui, s: &LiveState) {
     painter.text(
         pos2(pedals.left() + 4.0, pedals.bottom() - 4.0),
         Align2::LEFT_BOTTOM,
-        "PEDALS  REF dashed  YOU solid",
+        if show_reference {
+            "PEDALS  REF dashed  YOU solid"
+        } else {
+            "PEDALS"
+        },
         FontId::monospace(10.0),
         grey(),
     );
     painter.text(
         pos2(steer.left() + 4.0, steer.bottom() - 2.0),
         Align2::LEFT_BOTTOM,
-        format!("STEER \u{b1}{scale:.0}\u{b0}  REF purple  YOU cyan"),
+        if show_reference {
+            format!("STEER \u{b1}{scale:.0}\u{b0}  REF purple  YOU cyan")
+        } else {
+            format!("STEER \u{b1}{scale:.0}\u{b0}")
+        },
         FontId::monospace(10.0),
         grey(),
     );
+}
+
+/// Height of the beep-mark lane above the pedal traces.
+const BEEP_LANE: f32 = 14.0;
+
+/// Countdown beats: where the reference hears each one (tick, plus a line through both
+/// panels for the final BRAKE / LIFT) and where they sounded for you (dot). A dot on its
+/// tick means the beep came exactly where the reference lap puts it.
+fn draw_beeps(
+    painter: &egui::Painter,
+    s: &LiveState,
+    pedals: Rect,
+    rect: Rect,
+    x0: f64,
+    x1: f64,
+    to_x: &dyn Fn(f64) -> f32,
+) {
+    let row = pedals.top() + BEEP_LANE / 2.0;
+    let base = x0.floor();
+    for b in s.beep_plan.iter() {
+        for lap in 0..3 {
+            let p = base + lap as f64 + b.pos;
+            if p < x0 || p > x1 {
+                continue;
+            }
+            let (x, col) = (to_x(p), cue_color(b.kind));
+            if b.last {
+                painter.line_segment(
+                    [pos2(x, rect.top()), pos2(x, rect.bottom())],
+                    Stroke::new(1.0_f32, with_alpha(col, 60)),
+                );
+                painter.text(
+                    pos2(x + 6.0, row),
+                    Align2::LEFT_CENTER,
+                    format!("T{} G{}", b.turn, b.gear),
+                    FontId::monospace(10.0),
+                    with_alpha(col, 210),
+                );
+            }
+            painter.line_segment(
+                [pos2(x, row - 5.0), pos2(x, row + 5.0)],
+                Stroke::new(1.5_f32, with_alpha(col, 170)),
+            );
+        }
+    }
+    for b in &s.beeps {
+        let r = if b.last { 4.0 } else { 3.0 };
+        painter.circle_filled(pos2(to_x(b.pos), row), r, cue_color(b.kind));
+    }
 }
 
 #[cfg(test)]

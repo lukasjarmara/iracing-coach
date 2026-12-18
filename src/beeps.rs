@@ -78,6 +78,11 @@ impl Tone {
         }
     }
 
+    /// The BRAKE / BRUSH / LIFT beat that ends a countdown.
+    pub fn is_final(self) -> bool {
+        matches!(self, Tone::BrakeNow | Tone::BrushNow | Tone::LiftNow)
+    }
+
     fn slot(self) -> usize {
         match self {
             Tone::Pip => 0,
@@ -285,6 +290,30 @@ pub struct BeepEvent {
     pub dist_to_cue_m: f64,
 }
 
+/// Where a countdown beat sounds: planned on the reference lap, or fired on the driver's.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BeepMark {
+    /// LapDistPct for a planned beat, continuous lap position for a fired one.
+    pub pos: f64,
+    pub turn: usize,
+    pub kind: CueKind,
+    pub gear: i32,
+    /// The final BRAKE / BRUSH / LIFT beat.
+    pub last: bool,
+}
+
+impl BeepMark {
+    pub fn fired(ev: &BeepEvent, pos: f64) -> Self {
+        BeepMark {
+            pos,
+            turn: ev.cue.turn,
+            kind: ev.cue.kind,
+            gear: ev.cue.target_gear,
+            last: ev.tone.is_final(),
+        }
+    }
+}
+
 /// HUD info about the next upcoming cue.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NextCue {
@@ -382,6 +411,23 @@ impl BeepScheduler {
 
     pub fn brake_offset_m(&self) -> f64 {
         self.brake_offset_m
+    }
+
+    /// Where every beat fires when the lap is driven exactly like the reference.
+    pub fn plan(&self) -> Vec<BeepMark> {
+        let mut marks = Vec::new();
+        for (cue, &point) in self.cues.iter().zip(&self.points) {
+            for &(step_s, tone) in steps_for(cue) {
+                marks.push(BeepMark {
+                    pos: self.lookup.pct_before(point, step_s + self.lead_s),
+                    turn: cue.turn,
+                    kind: cue.kind,
+                    gear: cue.target_gear,
+                    last: tone.is_final(),
+                });
+            }
+        }
+        marks
     }
 
     /// Forget countdown progress (e.g. after a tow, reset or reconnect).

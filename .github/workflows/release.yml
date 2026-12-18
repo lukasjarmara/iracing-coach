@@ -1,0 +1,61 @@
+# Pushing a tag like v0.3.1 builds iracing-coach.exe on Windows and attaches it to the
+# GitHub release of that tag (created if missing). The app's "Update" button downloads
+# that exe and checks it against the SHA-256 digest GitHub publishes for the asset.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Tag matches Cargo.toml version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ("v$version" -ne $env:TAG) { throw "Tag $env:TAG does not match Cargo.toml version $version" }
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build release
+        run: cargo build --release --locked
+
+      - name: Stage assets
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target/release/iracing-coach.exe dist/
+          Copy-Item config.example.json dist/
+          Copy-Item README.md dist/
+          Compress-Archive -Path dist/* -DestinationPath iracing-coach-windows-x64.zip -Force
+
+      - name: Publish release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          gh release view $env:TAG *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $env:TAG dist/iracing-coach.exe iracing-coach-windows-x64.zip --clobber
+          } else {
+            gh release create $env:TAG dist/iracing-coach.exe iracing-coach-windows-x64.zip --title "iRacing Coach $env:TAG" --generate-notes
+          }
+          if ($LASTEXITCODE -ne 0) { throw "publishing release assets failed" }

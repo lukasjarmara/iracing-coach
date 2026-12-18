@@ -22,6 +22,7 @@
     "height": 280.0,
     "fps": 30,
     "trace_seconds": 7.0,
-    "background_alpha": 215
+    "background_alpha": 215,
+    "show_reference": true
   }
 }
