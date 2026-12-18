@@ -693,9 +693,9 @@ impl FrameReader {
                 println!(
                     "[iRacing] {} channels; wheel speeds {}, RPM {}",
                     v.len(),
-                    if wheels { "live" } else { "missing" },
+                    if wheels { "present" } else { "missing" },
                     if v.get("RPM").is_some() {
-                        "live"
+                        "present"
                     } else {
                         "missing"
                     },

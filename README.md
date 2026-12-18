@@ -13,8 +13,8 @@ Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so o
 
 ## What's new in 0.4.0
 
-- **Lockups and wheelspin on the overlay.** A thick red band on your brake trace marks a locking wheel, a thick amber band on your throttle trace marks wheelspin. With iRacing's per-wheel speeds the coach compares each wheel with the car; without them it compares engine RPM with road speed in the current gear (driven wheels only). `coach.log` says which source is live when the coach connects.
-- **Smaller overlay.** Delta, next cue, radio call and status share one row; the default size is 480×220.
+- **Lockups and wheelspin on the overlay.** A thick red band on your brake trace marks a locking wheel, a thick amber band on your throttle trace marks wheelspin. With iRacing's per-wheel speeds the coach compares each wheel with the car; without them it compares engine RPM with road speed in the current gear (driven wheels only). `coach.log` says `[SLIP] using live wheel speeds` when it has them.
+- **Smaller overlay.** Delta, next cue and status share one row, and a radio call replaces the status for 12 s; the default size is 480×220.
 - **60 fps overlay** by default, matching iRacing's 60 Hz telemetry. **Settings → Redraw at 60 fps** switches an older config to it.
 
 ## What's new in 0.3.0

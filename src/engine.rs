@@ -314,6 +314,9 @@ pub struct EngineOptions {
     pub headless: bool,
 }
 
+/// Seconds a delivered radio call stays on the overlay.
+const RADIO_SHOW_S: f64 = 12.0;
+
 pub struct CoachEngine {
     cfg: Config,
     opts: EngineOptions,
@@ -325,6 +328,8 @@ pub struct CoachEngine {
     radio_tx: Sender<RadioCall>,
     radio_rx: Receiver<RadioCall>,
     pending_radio: Option<String>,
+    /// Session time the radio call on the overlay was delivered.
+    radio_at: Option<f64>,
     slip: SlipDetector,
     /// Bumped on every session/reference change or disconnect.
     session_gen: u64,
@@ -360,6 +365,7 @@ impl CoachEngine {
             radio_tx,
             radio_rx,
             pending_radio: None,
+            radio_at: None,
             slip: SlipDetector::default(),
             session_gen: 0,
             lap_seq: 0,
@@ -436,7 +442,6 @@ impl CoachEngine {
         self.last_time = None;
         self.wraps = 0;
         self.last_comparison = None;
-        self.slip = SlipDetector::default();
         let mut st = lock(&self.state);
         st.delta_s = None;
         st.last_lap_delta_s = None;
@@ -460,6 +465,8 @@ impl CoachEngine {
     }
 
     fn reset_lap_tracking(&mut self) {
+        // The garage can change the gear ratios.
+        self.slip = SlipDetector::default();
         if self.last_pct.is_some() || self.lap_start.is_some() {
             self.new_lap_seq();
         }
@@ -646,11 +653,19 @@ impl CoachEngine {
             st.next_cue = next_cue;
             if let Some(msg) = delivered {
                 st.radio = Some(msg);
+                self.radio_at = Some(s.session_time);
+            } else if self
+                .radio_at
+                .is_some_and(|t| s.session_time - t > RADIO_SHOW_S)
+            {
+                st.radio = None;
+                self.radio_at = None;
             }
             if let Some(ev) = &cue {
                 st.last_cue = Some(ev.tone.label().to_string());
             }
             let pos = self.wraps as f64 + f64::from(pct);
+            let had_wheels = self.slip.wheels_live();
             let slip = self.slip.update(&SlipInput {
                 t: s.session_time,
                 speed: s.speed,
@@ -661,6 +676,9 @@ impl CoachEngine {
                 clutch: s.clutch,
                 wheels: s.wheel_speeds,
             });
+            if !had_wheels && self.slip.wheels_live() {
+                println!("[SLIP] using live wheel speeds");
+            }
             st.push_trace(TracePoint {
                 pos,
                 t: s.session_time,
@@ -1248,6 +1266,11 @@ mod tests {
         towed.lap_dist_pct = 0.9;
         e.tick(&towed);
         assert!(e.pending_radio.is_none());
+
+        // The delivered call leaves the overlay, giving its room back to the status.
+        towed.session_time += RADIO_SHOW_S;
+        e.tick(&towed);
+        assert!(lock(&state).radio.is_none());
     }
 
     /// Lime Rock style: Turn 1 brakes ~2 s after S/F. A call queued at the line must NOT

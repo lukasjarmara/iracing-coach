@@ -65,13 +65,17 @@ pub struct SlipDetector {
 }
 
 impl SlipDetector {
+    pub fn wheels_live(&self) -> bool {
+        self.wheels_live
+    }
+
     pub fn update(&mut self, s: &SlipInput) -> Slip {
         if s.gear != self.gear {
             self.gear = s.gear;
             self.gear_since = s.t;
         }
         self.wheels_live |= s.wheels.is_some_and(|w| w.iter().any(|v| *v > 1.0));
-        let (lock, spin) = if s.speed < MIN_SPEED {
+        let (lock, spin) = if !s.speed.is_finite() || s.speed < MIN_SPEED {
             (false, false)
         } else if let Some(w) = s.wheels.filter(|_| self.wheels_live) {
             let slowest = w.iter().copied().fold(f32::INFINITY, f32::min);
@@ -100,7 +104,7 @@ impl SlipDetector {
     }
 
     fn by_rpm(&mut self, s: &SlipInput) -> (bool, bool) {
-        let Some(rpm) = s.rpm.filter(|r| *r > 500.0) else {
+        let Some(rpm) = s.rpm.filter(|r| r.is_finite() && *r > 500.0) else {
             return (false, false);
         };
         // A slipping clutch moves RPM without the wheels.

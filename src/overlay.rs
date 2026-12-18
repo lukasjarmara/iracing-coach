@@ -499,22 +499,20 @@ fn draw_hud(ui: &mut egui::Ui, s: &LiveState) {
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // The radio call needs the room more than "LIVE track · car".
-            let status = if s.radio.is_some() { "" } else { &s.status };
-            let right = match s.last_lap_delta_s {
-                Some(d) => format!("last {d:+.2}s  {status}"),
-                None => status.to_string(),
-            };
-            ui.add(
-                egui::Label::new(RichText::new(right.trim_end()).small().color(grey())).truncate(),
-            );
+            // A radio call takes the rest of the row while it is shown.
             if let Some(radio) = s.radio.as_deref() {
                 ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                     ui.add(
                         egui::Label::new(RichText::new(radio).size(13.0).color(amber())).truncate(),
                     );
                 });
+                return;
             }
+            let right = match s.last_lap_delta_s {
+                Some(d) => format!("last {d:+.2}s  {}", s.status),
+                None => s.status.clone(),
+            };
+            ui.add(egui::Label::new(RichText::new(right).small().color(grey())).truncate());
         });
     });
 }
