@@ -411,6 +411,34 @@ pub fn extract_lap_id(input: &str) -> Result<String, String> {
     ))
 }
 
+/// Whether a Garage 61 lap was driven in the car with this iRacing `CarID`. `g61_car` is
+/// Garage 61's own ID of the lap's car, when a lap list already gave it.
+pub fn lap_is_from_car(
+    lap_id: &str,
+    g61_car: Option<i64>,
+    iracing_car: i32,
+    bearer_token: &str,
+) -> Result<bool, String> {
+    let get = |path: &str| -> Result<serde_json::Value, String> {
+        ureq::get(&format!("https://garage61.net/api/v1{path}"))
+            .set("Authorization", &format!("Bearer {}", bearer_token.trim()))
+            .set("Accept", "application/json")
+            .call()
+            .map_err(|e| e.to_string())?
+            .into_json()
+            .map_err(|e| e.to_string())
+    };
+    let g61_car = match g61_car {
+        Some(id) => id,
+        None => get(&format!("/laps/{lap_id}"))?["car"]["id"]
+            .as_i64()
+            .ok_or("the lap names no car")?,
+    };
+    let expected = crate::garage61::match_platform_id(&get("/cars")?, iracing_car, "car")
+        .map_err(|e| format!("{e:#}"))?;
+    Ok(expected == g61_car.to_string())
+}
+
 /// Fetches raw telemetry CSV for a lap from the Garage 61 API.
 pub fn fetch_g61_lap_csv(
     lap_id_or_url: &str,
@@ -978,6 +1006,20 @@ pub fn analyze_g61_csv_laps(
     Ok(analyze_ibt(&synthetic))
 }
 
+/// Laps of one track layout are at most 20 m apart at the same part of the lap.
+const OTHER_TRACK_M: f64 = 100.0;
+
+/// Median distance between two laps' positions at the same part of the lap.
+fn typical_distance_m(a: &[[f64; 2]], b: &[[f64; 2]]) -> f64 {
+    let east = 111_320.0 * a[0][0].to_radians().cos();
+    let apart: Vec<f64> = a
+        .iter()
+        .zip(b)
+        .map(|(p, q)| ((q[1] - p[1]) * east).hypot((q[0] - p[0]) * 110_574.0))
+        .collect();
+    super::ibt::analyzer::median(&apart)
+}
+
 /// Resamples a single Garage 61 CSV lap and overlays it as Lap `0` (G61 Reference)
 /// onto an existing `DebriefAnalysis`, recalculating all corner losses against it.
 pub fn overlay_g61_reference_lap(
@@ -1080,6 +1122,16 @@ pub fn overlay_g61_reference_lap(
     }
 
     let pos = resample_positions(parsed.lat.as_deref(), parsed.lon.as_deref(), &dists, &idxs);
+    let own_pos = analysis
+        .resampled_laps
+        .iter()
+        .filter(|(n, _)| **n != G61_LAP)
+        .find_map(|(_, l)| l.pos.as_deref());
+    if let (Some(a), Some(b)) = (own_pos, pos.as_deref()) {
+        if typical_distance_m(a, b) > OTHER_TRACK_M {
+            return Err("This lap is from another track or layout.".to_string());
+        }
+    }
     let at = |k: usize| (dists[k], parsed.session_time[idxs[k]]);
     fit_to_line(
         &mut elapsed_time,

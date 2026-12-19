@@ -29,8 +29,8 @@ pub const MAX_CSV_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_DOWNLOAD_ATTEMPTS: usize = 3;
 /// Maximum page size documented for `GET /laps`.
 const MAX_LAP_QUERY_RESULTS: usize = 1000;
-/// Give rolling age filters a chance to pick up new laps without querying every session.
-const FILTERED_CACHE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Pick up new laps, or those of another account, without querying every session.
+const CACHE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Default wait after HTTP 429 without a usable `Retry-After`.
 const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(60);
 
@@ -91,7 +91,7 @@ fn cache_is_recent(path: &Path) -> bool {
         .and_then(|metadata| metadata.modified())
         .ok()
         .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age < FILTERED_CACHE_MAX_AGE)
+        .is_some_and(|age| age < CACHE_MAX_AGE)
 }
 
 fn items(v: &Value) -> Vec<&Value> {
@@ -371,7 +371,7 @@ impl Garage61Client {
         let age = max_age.filter(|age| *age != 0);
         let destination = selection_cache_path(&self.cache_dir, car_id, track_id, rank, age);
         let has_cached_lap = Self::read_cached(&destination, hz);
-        if has_cached_lap && (!self.has_token() || age.is_none() || cache_is_recent(&destination)) {
+        if has_cached_lap && (!self.has_token() || cache_is_recent(&destination)) {
             return Ok(destination);
         }
 
@@ -385,7 +385,7 @@ impl Garage61Client {
         }
 
         match self.fetch_reference(&combo, (car_id, track_id), rank, age, &destination, hz) {
-            Err(error) if has_cached_lap => {
+            Err(error) if has_cached_lap && destination.is_file() => {
                 eprintln!(
                     "[G61] could not refresh reference for {combo}: {error:#}; using cached lap"
                 );
@@ -458,6 +458,8 @@ impl Garage61Client {
             }
         }
         Err(last_error.unwrap_or_else(|| {
+            // Nothing to see for this account, so the cached lap isn't its either.
+            let _ = std::fs::remove_file(destination);
             anyhow!("no clean laps with telemetry visible to this Garage 61 token for {combo}")
         }))
     }
@@ -694,7 +696,7 @@ mod tests {
             .write(true)
             .open(&reference)
             .unwrap()
-            .set_modified(SystemTime::now() - FILTERED_CACHE_MAX_AGE - Duration::from_secs(60))
+            .set_modified(SystemTime::now() - CACHE_MAX_AGE - Duration::from_secs(60))
             .unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -746,6 +748,42 @@ mod tests {
             client.get_reference_csv(1, 2, 2, Some(30), 60.0).unwrap(),
             reference
         );
+    }
+
+    #[test]
+    fn expired_lap_of_another_account_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = selection_cache_path(dir.path(), 1, 2, 5, None);
+        let lap = lap_csv(&synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0));
+        write_atomic(&reference, lap.as_bytes()).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&reference)
+            .unwrap()
+            .set_modified(SystemTime::now() - CACHE_MAX_AGE - Duration::from_secs(60))
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = Garage61Client::new("other-account", dir.path());
+        client.api_base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (path, body) in [
+                (
+                    "/cars",
+                    r#"{"items":[{"id":"car","platform":"iracing","platform_id":1}]}"#,
+                ),
+                (
+                    "/tracks",
+                    r#"{"items":[{"id":"track","platform":"iracing","platform_id":2}]}"#,
+                ),
+                ("/laps?", r#"{"items":[]}"#),
+            ] {
+                let (stream, _) = listener.accept().unwrap();
+                serve_response(stream, path, &[], "application/json", body);
+            }
+        });
+        assert!(client.get_reference_csv(1, 2, 5, None, 60.0).is_err());
+        server.join().unwrap();
+        assert!(!reference.exists());
     }
 
     #[test]

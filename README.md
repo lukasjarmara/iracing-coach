@@ -11,6 +11,16 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.14.0
+
+- **A Garage 61 lap from another track or car can't become your reference.** A lap from another track or layout is refused, judged by its position. A lap from another car can still be compared, but **Use lap A** stays off.
+- **An imported Garage 61 lap stays when you switch session.** It used to disappear between practice, qualifying and race. Importing another one after swapping A and B no longer compares the lap with itself.
+- **No double beep after a reset.** Jumping to a spot just before a braking point could play the same beep twice.
+- **Lifts over the start/finish line count as one.** Such a lift was missed, or got a LIFT cue although the reference brakes after the line.
+- **The overlay clears when you leave the car.** It kept the last speed, delta and cue in the garage.
+- **Garage 61 laps refresh daily with the all-time filter too.** The first one was kept forever, even after a change of account.
+- **Two settings windows no longer undo each other.** Saving writes only what you changed in that window.
+
 ## What's new in 0.13.0
 
 - **Brake bias, TC, ABS and anti-roll bars in "B vs A".** When you changed a setting between the two laps, the debrief shows both values, e.g. `Brake bias  A 57.5 · B 56.0 %`.
@@ -160,7 +170,7 @@ Setup saves entered keys locally in this file. `GARAGE61_TOKEN` and `NVIDIA_NIM_
 | `g61_target_rank` | `5` | Rank among returned clean driver bests with visible telemetry. If the selected lap is unavailable, the coach tries nearby ranks. |
 | `g61_max_age` | `-1` | Current season (`-1`), last two seasons (`-2`), last N days (positive), or all time (`null`). The search widens if the date filter finds no usable laps. |
 | `reference_csv` | `null` | Always use this local CSV, except for a car and track where a lap was picked with **Use lap A** (`cache/chosen_car_<CarID>__track_<TrackID>.csv`) |
-| `cache_dir` | `cache` | Stores your own best laps (`own_car_<CarID>__track_<TrackID>.csv`, wet ones end in `__wet.csv`; delete one to start over) and downloads by car, track, rank, and age filter. With a Garage 61 token, age-filtered entries are refreshed when a combo loads after 24 hours. Old car/track-only files are available offline. |
+| `cache_dir` | `cache` | Stores your own best laps (`own_car_<CarID>__track_<TrackID>.csv`, wet ones end in `__wet.csv`; delete one to start over) and downloads by car, track, rank, and age filter. With a Garage 61 token, downloads are refreshed when a combo loads after 24 hours. Old car/track-only files are available offline. |
 | `overlay.*` | | `x`, `y`, `width`, `height` (default 480×220), `fps` (repaint rate while on track, default 60; ~4 Hz while disconnected), `trace_seconds`, `background_alpha` (whole-window opacity on Windows, default `215`, clamped to `120..255` so it can never become invisible), `show_reference` (reference lap and beep marks, default `true`) |
 
 ## How it works

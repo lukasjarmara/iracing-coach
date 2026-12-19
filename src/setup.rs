@@ -6,20 +6,7 @@ use serde_json::json;
 use std::path::{Path, PathBuf};
 
 pub fn run(config_path: PathBuf) -> Result<()> {
-    let config = Config::load_file(&config_path)?;
-    let editing_existing = config.is_some();
-    let config = config.unwrap_or_default();
-    let app = Setup {
-        config_path,
-        editing_existing,
-        garage61_token: config.garage61_token,
-        reference_csv: config.reference_csv.unwrap_or_default(),
-        nvidia_key: config.nvidia_nim_api_key,
-        show_reference: config.overlay.show_reference,
-        enable_beeps: config.enable_beeps,
-        smooth: config.overlay.fps >= 60,
-        error: None,
-    };
+    let app = Setup::open(config_path)?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([520.0, 600.0])
@@ -49,6 +36,8 @@ pub fn run(config_path: PathBuf) -> Result<()> {
 }
 
 struct Setup {
+    /// The settings as this window found them.
+    opened: Config,
     config_path: PathBuf,
     editing_existing: bool,
     garage61_token: String,
@@ -61,8 +50,28 @@ struct Setup {
 }
 
 impl Setup {
+    fn open(config_path: PathBuf) -> Result<Self> {
+        let config = Config::load_file(&config_path)?;
+        let editing_existing = config.is_some();
+        let config = config.unwrap_or_default();
+        Ok(Setup {
+            config_path,
+            editing_existing,
+            garage61_token: config.garage61_token.clone(),
+            reference_csv: config.reference_csv.clone().unwrap_or_default(),
+            nvidia_key: config.nvidia_nim_api_key.clone(),
+            show_reference: config.overlay.show_reference,
+            enable_beeps: config.enable_beeps,
+            smooth: config.overlay.fps >= 60,
+            opened: config,
+            error: None,
+        })
+    }
+
     fn save_settings(&self) -> Result<()> {
+        // Take over only what was changed here: another window may have saved the rest since.
         let mut config = Config::load_file(&self.config_path)?.unwrap_or_default();
+        let opened = &self.opened;
         let csv = self.reference_csv.trim();
         // Explorer's Copy as path command may include quotation marks.
         let csv = csv
@@ -70,18 +79,26 @@ impl Setup {
             .and_then(|path| path.strip_suffix('"'))
             .unwrap_or(csv);
         let reference_csv = (!csv.is_empty()).then(|| csv.to_owned());
-        if reference_csv != config.reference_csv {
+        if reference_csv != opened.reference_csv {
             if let Some(path) = &reference_csv {
                 Reference::load(Path::new(path), None, &config, None)
                     .context("Could not use that reference CSV")?;
             }
+            config.reference_csv = reference_csv;
         }
-        config.reference_csv = reference_csv;
-        config.garage61_token = self.garage61_token.trim().to_owned();
-        config.nvidia_nim_api_key = self.nvidia_key.trim().to_owned();
-        config.overlay.show_reference = self.show_reference;
-        config.enable_beeps = self.enable_beeps;
-        if self.smooth != (config.overlay.fps >= 60) {
+        if self.garage61_token != opened.garage61_token {
+            config.garage61_token = self.garage61_token.trim().to_owned();
+        }
+        if self.nvidia_key != opened.nvidia_nim_api_key {
+            config.nvidia_nim_api_key = self.nvidia_key.trim().to_owned();
+        }
+        if self.show_reference != opened.overlay.show_reference {
+            config.overlay.show_reference = self.show_reference;
+        }
+        if self.enable_beeps != opened.enable_beeps {
+            config.enable_beeps = self.enable_beeps;
+        }
+        if self.smooth != (opened.overlay.fps >= 60) {
             config.overlay.fps = if self.smooth { 60 } else { 30 };
         }
         if self.editing_existing {
@@ -208,5 +225,26 @@ impl eframe::App for Setup {
                     }
                 });
             });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saving_keeps_what_another_window_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        Config::default().save_new(&path).unwrap();
+        let mut older = Setup::open(path.clone()).unwrap();
+        let mut newer = Setup::open(path.clone()).unwrap();
+        newer.garage61_token = "new".into();
+        newer.save_settings().unwrap();
+        older.enable_beeps = false;
+        older.save_settings().unwrap();
+        let saved = Config::load_file(&path).unwrap().unwrap();
+        assert_eq!(saved.garage61_token, "new");
+        assert!(!saved.enable_beeps);
     }
 }
