@@ -1832,10 +1832,7 @@ impl StintDebriefApp {
         ));
 
         let found = analysis.lockups.as_deref().unwrap_or(&[]);
-        let below = match &analysis.lockups {
-            Err(_) => 18.0,
-            Ok(_) => found.len().min(3) as f32 * ROW_H,
-        };
+        let below = found.len().min(3) as f32 * ROW_H;
         egui::ScrollArea::vertical()
             .id_salt("corner_losses")
             .max_height((ui.available_height() - below - 6.0).max(60.0))
@@ -1867,11 +1864,6 @@ impl StintDebriefApp {
                 }
             });
 
-        if let Err(why) = &analysis.lockups {
-            ui.add_space(4.0);
-            let text = format!("Lockups not checked: {why}");
-            ui.add(egui::Label::new(RichText::new(text).size(12.0).color(INK_MUTED)).truncate());
-        }
         ui.add_space(4.0);
         egui::ScrollArea::vertical()
             .id_salt("lockups")

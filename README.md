@@ -21,6 +21,7 @@ Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so o
 - **Garage 61 laps open in a popup.** It lists your recent laps right away, instead of pushing the charts down. The fields for a lap ID and a second token are gone.
 - **Connecting to Garage 61 works.** The sign-in button always ended in *Mismatch in protocol scheme*. **Garage 61** now takes your personal access token instead, checks it with Garage 61 and saves it for the coach too. **Get a token** opens the page that shows it.
 - **Overlay.** Radio calls no longer squeeze the other numbers, cue names stay readable over the marks, and without a reference lap it says so. What the lines mean is explained in **Settings**.
+- **Lockups are only mentioned when one cost you time.**
 - **Clearer messages.** Loading, a broken file and a recording without a complete lap each have their own screen or message, with what to do next.
 
 ## What's new in 0.16.0
