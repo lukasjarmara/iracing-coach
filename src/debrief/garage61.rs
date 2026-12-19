@@ -20,7 +20,8 @@ use sha2::{Digest, Sha256};
 
 use crate::debrief::ibt::analyzer::{
     analyze_ibt, balance, comparable_laps, compute_dynamics_channels,
-    compute_segments_and_envelope, estimate_steer_force_nm, fit_steering, RESAMPLE_BINS,
+    compute_segments_and_envelope, estimate_steer_force_nm, fit_steering, resample_positions,
+    RESAMPLE_BINS,
 };
 use crate::debrief::ibt::types::{
     DebriefAnalysis, IbtDiskSubHeader, IbtHeader, LapSummary, ParsedIbt, RawTelemetryChannels,
@@ -966,6 +967,7 @@ pub fn analyze_g61_csv_laps(
                 .map(|l| l.abs_active.clone())
                 .collect::<Option<Vec<_>>>()
                 .map(|laps| laps.concat()),
+            caution: None,
             slide_deg: None,
             lat,
             lon,
@@ -1076,6 +1078,7 @@ pub fn overlay_g61_reference_lap(
         }
     }
 
+    let pos = resample_positions(parsed.lat.as_deref(), parsed.lon.as_deref(), &dists, &idxs);
     let at = |k: usize| (dists[k], parsed.session_time[idxs[k]]);
     fit_to_line(
         &mut elapsed_time,
@@ -1116,6 +1119,7 @@ pub fn overlay_g61_reference_lap(
         gear,
         wind_along_ms: None,
         abs_active: resampled_abs,
+        pos,
     };
     let stint_has_fit = analysis
         .resampled_laps

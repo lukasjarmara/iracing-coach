@@ -11,6 +11,12 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.9.0
+
+- **Your line against lap A.** Open a corner to see how many meters wider or tighter lap B was on entry, at the apex and on exit, e.g. `Line: entry same · apex 3.9 m wider · exit same`. The *Line (B − A)* chart shows it for the whole lap. Both laps need GPS position.
+- **Gears.** The corner panel says when the two laps were in different gears at the slowest point.
+- **Caution laps are left out.** Laps under a full-course caution carry the badge `FCY` and no longer count as clean. Local yellow flags on road courses don't exclude a lap.
+
 ## What's new in 0.8.0
 
 - **Balance is measured against your own car.** The chart used one steering ratio for every car, so most cars looked like they understeered nearly everywhere. It now learns from your laps how much steering your car needs, and shows in degrees how far you were from that: plus is oversteer, minus understeer. The track trace colors the largest tenth. In 13 recordings from 9 cars it picked out the biggest rear slides better than before every time. Recordings without a measured yaw rate and lateral g no longer get a made-up balance.

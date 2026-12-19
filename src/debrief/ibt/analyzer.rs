@@ -416,6 +416,7 @@ fn resample_lap(parsed: &ParsedIbt, slice: RawLapSlice, lap_time_sec: f64) -> Re
             gear,
             wind_along_ms: None,
             abs_active: None,
+            pos: None,
         };
     }
 
@@ -512,7 +513,47 @@ fn resample_lap(parsed: &ParsedIbt, slice: RawLapSlice, lap_time_sec: f64) -> Re
         gear,
         wind_along_ms,
         abs_active,
+        pos: resample_positions(ch.lat.as_deref(), ch.lon.as_deref(), &dists, &idxs),
     }
+}
+
+/// Where the car was at each of the evenly spaced points. `dists` rises; `idxs` are its samples.
+pub fn resample_positions(
+    lat: Option<&[f64]>,
+    lon: Option<&[f64]>,
+    dists: &[f32],
+    idxs: &[usize],
+) -> Option<Vec<[f64; 2]>> {
+    let (lat, lon) = (lat?, lon?);
+    // A gap in the position reads as 0, 0.
+    if idxs.iter().any(|&i| lat[i] == 0.0 && lon[i] == 0.0) {
+        return None;
+    }
+    let mut k = 0;
+    let at = |b: usize| {
+        let target = b as f32 / (RESAMPLE_BINS - 1) as f32;
+        while k + 2 < dists.len() && dists[k + 1] < target {
+            k += 1;
+        }
+        let f = ((target - dists[k]) / (dists[k + 1] - dists[k])).clamp(0.0, 1.0);
+        let mix = |v: &[f64]| v[idxs[k]] + (v[idxs[k + 1]] - v[idxs[k]]) * f64::from(f);
+        [mix(lat), mix(lon)]
+    };
+    Some((0..RESAMPLE_BINS).map(at).collect())
+}
+
+/// Meters between the two laps' lines at each point: above 0 `b` is to the left of `a`.
+pub fn line_offset(a: &ResampledLap, b: &ResampledLap) -> Option<Vec<f64>> {
+    let (pa, pb) = (a.pos.as_ref()?, b.pos.as_ref()?);
+    let east = 111_320.0 * pa[0][0].to_radians().cos();
+    let meters = |p: [f64; 2], q: [f64; 2]| ((q[1] - p[1]) * east, (q[0] - p[0]) * 110_574.0);
+    let last = pa.len().min(pb.len()) - 1;
+    let left = |i: usize| {
+        let (dx, dy) = meters(pa[i.saturating_sub(2)], pa[(i + 2).min(last)]);
+        let (x, y) = meters(pa[i], pb[i]);
+        (dx * y - dy * x) / dx.hypot(dy).max(0.01)
+    };
+    Some((0..=last).map(left).collect())
 }
 
 fn build_track_outline(parsed: &ParsedIbt, slice: RawLapSlice) -> Option<Vec<TrackPoint2D>> {
@@ -1006,6 +1047,10 @@ pub struct CornerCompare {
     pub brake_m: Option<f64>,
     pub throttle_m: Option<f64>,
     pub min_speed_kph: f64,
+    /// Gear at the slowest point, A then B.
+    pub gear: (i8, i8),
+    /// Meters B is wider (nearer the outside) than A on entry, at the apex and on exit.
+    pub wider_m: Option<[f64; 3]>,
     /// Seconds with ABS working, A then B, when both laps have the channel.
     pub abs_sec: Option<(f64, f64)>,
 }
@@ -1063,6 +1108,18 @@ pub fn compare_corner(
             rises_through(&b.throttle_pct, slow_b, end, 55.0),
         ),
         min_speed_kph: f64::from(b.speed_kph[slow_b] - a.speed_kph[slow_a]),
+        gear: (a.gear[slow_a], b.gear[slow_b]),
+        wider_m: line_offset(a, b).zip(a.pos.as_ref()).map(|(left, p)| {
+            let chord = |i: usize, j: usize| {
+                let east = p[i][0].to_radians().cos();
+                ((p[j][1] - p[i][1]) * east, p[j][0] - p[i][0])
+            };
+            let (x0, y0) = chord(apex.saturating_sub(10), apex);
+            let (x1, y1) = chord(apex, (apex + 10).min(a.bins - 1));
+            // The outside of a left-hander is on the right.
+            let turn = (x0 * y1 - y0 * x1).signum();
+            [start, apex, end].map(|i| -left[i] * turn)
+        }),
     }
 }
 
@@ -1169,6 +1226,13 @@ pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
             && !exclude_reasons.contains(&LapExcludeReason::Inlap)
         {
             exclude_reasons.push(LapExcludeReason::Pit);
+        }
+        if ch
+            .caution
+            .as_ref()
+            .is_some_and(|c| c[slice.start_idx..=slice.end_idx].contains(&true))
+        {
+            exclude_reasons.push(LapExcludeReason::Caution);
         }
         let off_track_sec = off_track_samples as f64 / parsed.meta.tick_rate.max(1) as f64;
         if (has_inc && end_inc > start_inc) || off_track_sec > 0.35 {
@@ -1557,8 +1621,32 @@ pub fn detect_slipstream(laps: &BTreeMap<i32, ResampledLap>, nums: &[i32]) -> Ve
 
 #[cfg(test)]
 mod tests {
-    use super::{balance, brake_point, fit_steering};
+    use super::{balance, brake_point, compare_corner, fit_steering, line_offset};
     use crate::debrief::ibt::{parser::parse_ibt_bytes, sample::generate_sample_ibt_bytes};
+
+    #[test]
+    fn line_offset_is_in_meters_and_knows_the_outside_of_the_corner() {
+        let p = parse_ibt_bytes(&generate_sample_ibt_bytes(5)).unwrap();
+        let an = super::analyze_ibt(&p);
+        let mut a = an.resampled_laps[&2].clone();
+        // A left-handed circle of 100 m radius, and the same circle 2 m further out.
+        let circle = |r: f64| {
+            let at = |b: usize| {
+                let w = b as f64 / 999.0 * std::f64::consts::TAU;
+                let (n, e) = (r * w.sin() / 110_574.0, r * w.cos() / 111_320.0);
+                [50.0 + n, 14.0 + e / 50f64.to_radians().cos()]
+            };
+            Some((0..a.bins).map(at).collect::<Vec<_>>())
+        };
+        let (inner, outer) = (circle(100.0), circle(102.0));
+        a.pos = inner;
+        let mut b = a.clone();
+        b.pos = outer;
+        let off = line_offset(&a, &b).unwrap();
+        assert!(off.iter().all(|m| (m + 2.0).abs() < 0.05), "right of A");
+        let wider = compare_corner(&a, &b, &an.segments, &an.segments[0], 628.0).wider_m;
+        assert!(wider.unwrap().iter().all(|m| (m - 2.0).abs() < 0.05));
+    }
 
     #[test]
     fn balance_is_measured_against_the_cars_own_steering() {

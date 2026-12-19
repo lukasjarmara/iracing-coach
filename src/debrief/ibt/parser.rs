@@ -329,6 +329,7 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
         _ => None,
     };
     let vh_abs = get_vh("BrakeABSactive");
+    let vh_flags = get_vh("SessionFlags");
     let vh_velocity = get_vh("VelocityX").zip(get_vh("VelocityY"));
 
     let mut session_time = Vec::with_capacity(record_count);
@@ -352,6 +353,7 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
     let mut yaw_rate = vh_yaw_rate.map(|_| Vec::with_capacity(record_count));
     let mut wind_along_ms = vh_wind.map(|_| Vec::with_capacity(record_count));
     let mut wheel_speeds = vh_wheels.map(|_| Vec::with_capacity(record_count));
+    let mut caution = vh_flags.map(|_| Vec::with_capacity(record_count));
     let mut abs_active = vh_abs.map(|_| Vec::with_capacity(record_count));
     let mut slide_deg = vh_velocity.map(|_| Vec::with_capacity(record_count));
     let mut max_ffb_nm = 0.0f32;
@@ -401,6 +403,10 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
         }
         if let (Some(out), Some(v)) = (abs_active.as_mut(), vh_abs) {
             out.push(read_var_f64(row, v) != 0.0);
+        }
+        if let (Some(out), Some(v)) = (caution.as_mut(), vh_flags) {
+            // irsdk_caution | irsdk_cautionWaving
+            out.push(read_var_f64(row, v) as i64 & 0xC000 != 0);
         }
         if let (Some(out), Some((x, y))) = (slide_deg.as_mut(), vh_velocity) {
             let angle = read_var_f64(row, y).atan2(read_var_f64(row, x));
@@ -508,6 +514,7 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
         wind_along_ms,
         wheel_speeds,
         abs_active,
+        caution,
         slide_deg,
         lat,
         lon,
