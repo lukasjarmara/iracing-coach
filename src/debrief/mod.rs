@@ -148,6 +148,16 @@ pub fn print_cli_debrief(args: &[String]) -> Result<(), String> {
             s.apex_speed_spread_kph,
         );
     }
+    println!();
+    match &d.lockups {
+        Err(why) => println!("Lockups not checked: {why}"),
+        Ok(found) if found.is_empty() => println!("No lockups with clear time loss"),
+        Ok(found) => {
+            for l in found {
+                println!("{}", ui::lockup_text(l, &d.segments));
+            }
+        }
+    }
     Ok(())
 }
 

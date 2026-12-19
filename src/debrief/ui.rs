@@ -12,6 +12,7 @@ use crate::debrief::garage61::{
 use crate::debrief::ibt::analyzer::{
     analyze_ibt, analyze_sessions, compute_segments_and_envelope, sector_times_4,
 };
+use crate::debrief::ibt::lockups::Lockup;
 use crate::debrief::ibt::parser::{parse_ibt_bytes, parse_ibt_file};
 use crate::debrief::ibt::sample::generate_sample_ibt_bytes;
 use crate::debrief::ibt::types::{
@@ -1468,6 +1469,7 @@ impl StintDebriefApp {
 
                     // Top row: Telemetry-colored 2D Track Map + Corner Losses Table side-by-side
                     let mut toggle_segment: Option<CornerSegment> = None;
+                    let mut open_lockup: Option<Lockup> = None;
                     let playing_mut = &mut self.playing;
                     let playback_spd_mut = &mut self.playback_speed;
                     let sort_mode_mut = &mut self.sort_mode;
@@ -1631,9 +1633,58 @@ impl StintDebriefApp {
                                             }
                                         });
                                 });
+
+                            ui.separator();
+                            match &analysis.lockups {
+                                Err(why) => {
+                                    ui.label(
+                                        RichText::new(format!("Lockups not checked: {why}"))
+                                            .size(11.0)
+                                            .color(INK_MUTED),
+                                    );
+                                }
+                                Ok(found) if found.is_empty() => {
+                                    ui.label(
+                                        RichText::new("No lockups with clear time loss")
+                                            .size(11.0)
+                                            .color(INK_MUTED),
+                                    );
+                                }
+                                Ok(found) => {
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("lockups")
+                                        .max_height(66.0)
+                                        .show(ui, |ui| {
+                                            for l in found {
+                                                let text =
+                                                    RichText::new(lockup_text(l, cached_segs))
+                                                        .monospace()
+                                                        .size(11.5);
+                                                if ui
+                                                    .selectable_label(false, text)
+                                                    .on_hover_text(
+                                                        "Time against the median of your other \
+                                                         laps, from just before the lockup to \
+                                                         just after it",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    open_lockup = Some(l.clone());
+                                                }
+                                            }
+                                        });
+                                }
+                            }
                         });
                     });
 
+                    if let Some(l) = open_lockup {
+                        self.comp_lap = Some(l.lap_number);
+                        self.active_segment_id = None;
+                        self.pending_x_bounds =
+                            Some([l.window.0, l.window.1].map(|p| f64::from(p) * track_len));
+                        self.cursor_meters = Some(f64::from(l.pct) * track_len);
+                    }
                     if let Some(seg) = toggle_segment {
                         if self.active_segment_id.as_deref() == Some(seg.id.as_str()) {
                             self.active_segment_id = None;
@@ -2331,6 +2382,25 @@ fn lap_label_text(analysis: &DebriefAnalysis, lap_num: i32) -> String {
     } else {
         tag
     }
+}
+
+/// "Lap 7 · T3 · +0.60s · FL locked 0.97s". Braking often starts before the corner's
+/// window, so a lockup outside all of them belongs to the next corner.
+pub(super) fn lockup_text(l: &Lockup, segments: &[CornerSegment]) -> String {
+    let pct = f64::from(l.pct);
+    let corner = segments
+        .iter()
+        .filter(|s| s.end_pct >= pct)
+        .min_by(|a, b| a.end_pct.total_cmp(&b.end_pct))
+        .or_else(|| segments.iter().min_by_key(|s| s.index))
+        .map_or("?", |s| s.label.as_str());
+    format!(
+        "Lap {} · {corner} · {} · {} locked {:.2}s",
+        l.lap_number,
+        format_delta(Some(l.loss_sec), 2),
+        l.wheels,
+        l.lock_sec
+    )
 }
 
 fn badge_box(ui: &mut egui::Ui, label: &str, bg: Color32) {

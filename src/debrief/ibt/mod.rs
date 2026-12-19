@@ -1,4 +1,5 @@
 pub mod analyzer;
+pub mod lockups;
 pub mod parser;
 pub mod sample;
 pub mod types;

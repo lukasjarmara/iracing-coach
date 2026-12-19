@@ -920,6 +920,8 @@ pub fn analyze_g61_csv_laps(
             lat_accel,
             yaw_rate,
             wind_along_ms: None,
+            wheel_speeds: None,
+            slide_deg: None,
             lat,
             lon,
         },

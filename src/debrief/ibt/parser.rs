@@ -378,6 +378,12 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
         _ => None,
     };
 
+    let vh_wheels = match ["LFspeed", "RFspeed", "LRspeed", "RRspeed"].map(get_vh) {
+        [Some(a), Some(b), Some(c), Some(d)] => Some([a, b, c, d]),
+        _ => None,
+    };
+    let vh_velocity = get_vh("VelocityX").zip(get_vh("VelocityY"));
+
     let mut session_time = Vec::with_capacity(record_count);
     let mut lap = Vec::with_capacity(record_count);
     let mut lap_dist_pct = Vec::with_capacity(record_count);
@@ -397,6 +403,8 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
     let mut lat_accel = vh_lat_accel.map(|_| Vec::with_capacity(record_count));
     let mut yaw_rate = vh_yaw_rate.map(|_| Vec::with_capacity(record_count));
     let mut wind_along_ms = vh_wind.map(|_| Vec::with_capacity(record_count));
+    let mut wheel_speeds = vh_wheels.map(|_| Vec::with_capacity(record_count));
+    let mut slide_deg = vh_velocity.map(|_| Vec::with_capacity(record_count));
     let mut max_ffb_nm = 0.0f32;
 
     let has_gps = vh_lat.is_some() && vh_lon.is_some();
@@ -434,6 +442,14 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
         if let (Some(out), Some((v, d, y))) = (wind_along_ms.as_mut(), vh_wind) {
             let along = read_var_f64(row, v) * (read_var_f64(row, d) - read_var_f64(row, y)).cos();
             out.push(along as f32);
+        }
+
+        if let (Some(out), Some(vhs)) = (wheel_speeds.as_mut(), vh_wheels) {
+            out.push(vhs.map(|v| read_var_f64(row, v) as f32));
+        }
+        if let (Some(out), Some((x, y))) = (slide_deg.as_mut(), vh_velocity) {
+            let angle = read_var_f64(row, y).atan2(read_var_f64(row, x));
+            out.push(angle.to_degrees() as f32);
         }
 
         if let (Some(st_v), Some(vh_st)) = (steer_torque_nm.as_mut(), vh_steer_torque) {
@@ -530,6 +546,8 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
         lat_accel,
         yaw_rate,
         wind_along_ms,
+        wheel_speeds,
+        slide_deg,
         lat,
         lon,
     };

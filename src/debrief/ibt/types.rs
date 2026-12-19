@@ -111,6 +111,10 @@ pub struct RawTelemetryChannels {
     /// Headwind along the car's heading (m/s): `WindVel · cos(WindDir − YawNorth)`, with
     /// `WindDir` the direction the wind comes from. iRacing measures it at start/finish.
     pub wind_along_ms: Option<Vec<f32>>,
+    /// LF, RF, LR, RR wheel speeds (m/s). Some cars' recordings don't have them.
+    pub wheel_speeds: Option<Vec<[f32; 4]>>,
+    /// Angle between where the car points and where it is going (degrees).
+    pub slide_deg: Option<Vec<f32>>,
     pub lat: Option<Vec<f64>>,
     pub lon: Option<Vec<f64>>,
 }
@@ -244,6 +248,8 @@ pub struct DebriefAnalysis {
     pub track_outline: Option<Vec<TrackPoint2D>>,
     pub envelope: Option<StintEnvelope>,
     pub warnings: Vec<String>,
+    /// Big lockups that came with lost time, or why they could not be checked.
+    pub lockups: Result<Vec<super::lockups::Lockup>, &'static str>,
 }
 
 impl RawTelemetryChannels {
@@ -271,6 +277,8 @@ impl RawTelemetryChannels {
             lat_accel: self.lat_accel.as_ref().map(v),
             yaw_rate: self.yaw_rate.as_ref().map(v),
             wind_along_ms: self.wind_along_ms.as_ref().map(v),
+            wheel_speeds: self.wheel_speeds.as_ref().map(|x| x[r.clone()].to_vec()),
+            slide_deg: self.slide_deg.as_ref().map(v),
             lat: self.lat.as_ref().map(|x| x[r.clone()].to_vec()),
             lon: self.lon.as_ref().map(|x| x[r.clone()].to_vec()),
         }

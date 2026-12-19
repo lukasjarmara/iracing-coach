@@ -11,9 +11,13 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.5.0
+
+- **Lockups that cost you time, in the debrief.** Under the corner losses, e.g. `Lap 7 · T3 · +0.60s · FL locked 0.97s`. Click one to open that lap there. Most big lockups cost nothing, so one is listed only when the lap was also at least 0.15 s, and twice your usual spread, slower through that stretch than the median of your other laps. It needs an `.ibt` with wheel speeds (some cars' files have none) and five full laps; otherwise the debrief says why lockups were not checked.
+- **The live lockup and wheelspin marks are gone.** They marked too many harmless lockups, and without wheel speeds they missed most real ones.
+
 ## What's new in 0.4.0
 
-- **Lockups and wheelspin on the overlay.** A thick red band on your brake trace marks a locking wheel, a thick amber band on your throttle trace marks wheelspin. With iRacing's per-wheel speeds the coach compares each wheel with the car; without them it compares engine RPM with road speed in the current gear (driven wheels only). `coach.log` says `[SLIP] using live wheel speeds` when it has them.
 - **Smaller overlay.** Delta, next cue and status share one row, and a radio call replaces the status for 12 s; the default size is 480×220.
 - **60 fps overlay** by default, matching iRacing's 60 Hz telemetry. **Settings → Redraw at 60 fps** switches an older config to it.
 

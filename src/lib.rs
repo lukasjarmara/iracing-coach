@@ -10,7 +10,6 @@ pub mod garage61;
 pub mod irsdk;
 pub mod nim;
 pub mod overlay;
-pub mod slip;
 pub mod supervisor;
 pub mod telemetry;
 pub mod update;
