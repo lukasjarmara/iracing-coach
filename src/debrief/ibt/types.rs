@@ -193,7 +193,8 @@ pub struct ResampledLap {
     pub steer_force_pct: Vec<f32>,
     pub yaw_rate_deg_s: Vec<f32>,
     pub lat_g: Vec<f32>,
-    pub balance_index: Vec<f32>,
+    /// Degrees of steering, + oversteer, - understeer. `None` without a steering fit.
+    pub balance_deg: Option<Vec<f32>>,
     pub rotation_deg_s2: Vec<f32>,
     pub rpm: Vec<f32>,
     pub gear: Vec<i8>,
@@ -263,6 +264,7 @@ pub struct DebriefAnalysis {
     pub warnings: Vec<String>,
     /// Big lockups that came with lost time, or why they could not be checked.
     pub lockups: Result<Vec<super::lockups::Lockup>, &'static str>,
+    pub steer_fit: Option<super::analyzer::SteerFit>,
 }
 
 impl RawTelemetryChannels {

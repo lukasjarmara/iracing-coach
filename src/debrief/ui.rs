@@ -1370,6 +1370,14 @@ impl StintDebriefApp {
                         ui.add_space(8.0);
                     }
 
+                    let lap_a = self.ref_lap.and_then(|n| analysis.resampled_laps.get(&n));
+                    let lap_b = self.comp_lap.and_then(|n| analysis.resampled_laps.get(&n));
+                    // The track trace shows lap B when there is one.
+                    let traced_balance = has_balance(lap_b.or(lap_a));
+                    if !traced_balance && self.track_trace == TrackTraceMode::Balance {
+                        self.track_trace = TrackTraceMode::Pedals;
+                    }
+
                     // 3. Track Trace Mode
                     panel_frame().show(ui, |ui| {
                         ui.label(RichText::new("Track trace").strong().color(INK_COLOR));
@@ -1380,11 +1388,14 @@ impl StintDebriefApp {
                                 TrackTraceMode::Pedals,
                                 "Pedals",
                             );
-                            ui.selectable_value(
-                                &mut self.track_trace,
-                                TrackTraceMode::Balance,
-                                "Balance",
-                            );
+                            ui.add_enabled_ui(traced_balance, |ui| {
+                                ui.selectable_value(
+                                    &mut self.track_trace,
+                                    TrackTraceMode::Balance,
+                                    "Balance",
+                                )
+                                .on_disabled_hover_text(NO_BALANCE);
+                            });
                             ui.selectable_value(&mut self.track_trace, TrackTraceMode::Rpm, "RPM");
                             ui.selectable_value(
                                 &mut self.track_trace,
@@ -1421,7 +1432,15 @@ impl StintDebriefApp {
                                 ui.checkbox(&mut self.charts.steer_force, "Steering force");
                                 ui.end_row();
                                 ui.checkbox(&mut self.charts.gear, "Gear");
-                                ui.checkbox(&mut self.charts.balance, "Balance");
+                                ui.add_enabled(
+                                    has_balance(lap_a) || has_balance(lap_b),
+                                    egui::Checkbox::new(&mut self.charts.balance, "Balance"),
+                                )
+                                .on_hover_text(
+                                    "Steering compared with what this car needs there, in degrees.\n\
+                                     + less lock (oversteer), − more lock (understeer)",
+                                )
+                                .on_disabled_hover_text(NO_BALANCE);
                                 ui.end_row();
                                 ui.checkbox(&mut self.charts.yaw_rate, "Yaw rate");
                                 ui.checkbox(&mut self.charts.lat_g, "Lateral g");
@@ -1614,6 +1633,7 @@ impl StintDebriefApp {
                                     outline,
                                     comp_lap.or(ref_lap),
                                     track_trace,
+                                    analysis.steer_fit.map_or(f32::MAX, |f| f.notable_deg),
                                     thr_col,
                                     brk_col,
                                     active_seg,
@@ -1918,8 +1938,12 @@ impl StintDebriefApp {
                                     ui.separator();
                                     ui.label(
                                         RichText::new(format!(
-                                            "Lat {:.2}G · Bal {:+.1}",
-                                            comp_r.lat_g[bin], comp_r.balance_index[bin]
+                                            "Lat {:.2}G{}",
+                                            comp_r.lat_g[bin],
+                                            comp_r.balance_deg.as_ref().map_or(
+                                                String::new(),
+                                                |v| format!(" · Bal {:+.0}°", v[bin])
+                                            )
                                         ))
                                         .monospace()
                                         .size(11.5)
@@ -2281,20 +2305,22 @@ impl StintDebriefApp {
                                     });
                             }
 
-                            if self.charts.balance {
+                            if self.charts.balance
+                                && (has_balance(ref_lap) || has_balance(comp_lap))
+                            {
                                 plot_dual_channel(
                                     ui,
                                     "p_balance",
-                                    "Balance (+Over / -Under)",
+                                    "Balance (° of steering)",
                                     90.0,
                                     link_group,
                                     set_bounds,
                                     [-15.0, 15.0],
-                                    false,
+                                    true,
                                     ref_l,
                                     comp_lap,
                                     track_len,
-                                    |l| &l.balance_index,
+                                    |l| l.balance_deg.as_deref().unwrap_or(&[]),
                                     REF_BLUE,
                                     COMP_ORANGE,
                                     &mut hovered_x,
@@ -2619,6 +2645,13 @@ fn plot_abs(plot_ui: &mut egui_plot::PlotUi, lap: &ResampledLap, name: &str, tra
     }
 }
 
+const NO_BALANCE: &str =
+    "Needs a measured yaw rate, lateral g and enough cornering in the recording";
+
+fn has_balance(lap: Option<&ResampledLap>) -> bool {
+    lap.is_some_and(|l| l.balance_deg.is_some())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn plot_dual_channel(
     ui: &mut egui::Ui,
@@ -2676,9 +2709,11 @@ fn plot_dual_channel(
             if y_bounds[0] < 0.0 && y_bounds[1] > 0.0 {
                 plot_ui.hline(HLine::new(0.0).color(BORDER_COLOR));
             }
-            let va = get_vec(ref_l);
-            let pa: PlotPoints = (0..ref_l.bins)
-                .map(|b| [x_m(b, ref_l.bins), va[b] as f64])
+            // Empty when the lap doesn't have this channel.
+            let pa: PlotPoints = get_vec(ref_l)
+                .iter()
+                .enumerate()
+                .map(|(b, v)| [x_m(b, ref_l.bins), f64::from(*v)])
                 .collect();
             plot_ui.line(
                 Line::new(pa)
@@ -2687,9 +2722,10 @@ fn plot_dual_channel(
                     .width(1.5),
             );
             if let Some(cl) = comp_lap {
-                let vb = get_vec(cl);
-                let pb: PlotPoints = (0..cl.bins)
-                    .map(|b| [x_m(b, cl.bins), vb[b] as f64])
+                let pb: PlotPoints = get_vec(cl)
+                    .iter()
+                    .enumerate()
+                    .map(|(b, v)| [x_m(b, cl.bins), f64::from(*v)])
                     .collect();
                 plot_ui.line(
                     Line::new(pb)
@@ -2829,6 +2865,7 @@ fn draw_telemetry_track_map(
     outline: &[TrackPoint2D],
     lap: Option<&ResampledLap>,
     mode: TrackTraceMode,
+    notable_balance: f32,
     thr_col: Color32,
     brk_col: Color32,
     active_seg: Option<&CornerSegment>,
@@ -2861,10 +2898,10 @@ fn draw_telemetry_track_map(
                         }
                     }
                     TrackTraceMode::Balance => {
-                        let bal = l.balance_index[bin];
-                        if bal > 1.5 {
+                        let bal = l.balance_deg.as_ref().map_or(0.0, |v| v[bin]);
+                        if bal > notable_balance {
                             COMP_ORANGE
-                        } else if bal < -1.5 {
+                        } else if bal < -notable_balance {
                             REF_BLUE
                         } else {
                             Color32::from_rgb(0x47, 0x52, 0x5E)

@@ -219,11 +219,82 @@ fn segment_laps(parsed: &ParsedIbt) -> Vec<RawLapSlice> {
     best.into_values().collect()
 }
 
-/// Computes derived vehicle dynamics channels (`yaw_rate_deg_s`, `lat_g`, `balance_index`, `rotation_deg_s2`)
+/// How much steering a car needs: `per_yaw` degrees for each rad/m of path curvature (its
+/// steering ratio and wheelbase) and `per_g` more for each g of cornering (its usual understeer).
+#[derive(Debug, Clone, Copy)]
+pub struct SteerFit {
+    per_yaw: f64,
+    per_g: f64,
+    /// Only a tenth of the cornering is further than this from what the car needs.
+    pub notable_deg: f32,
+}
+
+/// Least squares over the cornering parts of `laps`. They need a measured yaw rate and lateral g.
+pub fn fit_steering<'a>(laps: impl Iterator<Item = &'a ResampledLap> + Clone) -> Option<SteerFit> {
+    let cornering = |l: &ResampledLap, b: usize| l.speed_kph[b] >= 43.0 && l.lat_g[b].abs() >= 0.2;
+    let (mut cc, mut cg, mut gg, mut cs, mut gs) = (0.0, 0.0, 0.0, 0.0, 0.0);
+    let mut n = 0;
+    for l in laps.clone() {
+        for b in (0..l.bins).filter(|&b| cornering(l, b)) {
+            let (c, g, s) = (
+                curvature(l, b),
+                f64::from(l.lat_g[b]),
+                f64::from(l.steering_deg[b]),
+            );
+            n += 1;
+            cc += c * c;
+            cg += c * g;
+            gg += g * g;
+            cs += c * s;
+            gs += g * s;
+        }
+    }
+    let det = cc * gg - cg * cg;
+    // At one constant speed the two can't be told apart.
+    if det <= 1e-6 * cc * gg {
+        return None;
+    }
+    let mut fit = SteerFit {
+        per_yaw: (cs * gg - gs * cg) / det,
+        per_g: (gs * cc - cs * cg) / det,
+        notable_deg: 0.0,
+    };
+    if n < 100 || !fit.per_yaw.is_finite() || !fit.per_g.is_finite() || fit.per_yaw <= 0.0 {
+        return None;
+    }
+    let mut off: Vec<f32> = laps
+        .flat_map(|l| {
+            let deg = balance(l, fit);
+            (0..l.bins)
+                .filter(|&b| cornering(l, b))
+                .map(|b| deg[b].abs())
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    off.sort_by(f32::total_cmp);
+    fit.notable_deg = off[off.len() * 9 / 10];
+    Some(fit)
+}
+
+fn curvature(l: &ResampledLap, b: usize) -> f64 {
+    f64::from(l.yaw_rate_deg_s[b].to_radians()) / f64::from(l.speed_kph[b] / 3.6).max(6.0)
+}
+
+/// Degrees of steering short of what the car needs for the corner it is driving: above 0 the
+/// rear is sliding (oversteer), below 0 the front (understeer).
+pub fn balance(l: &ResampledLap, fit: SteerFit) -> Vec<f32> {
+    (0..l.bins)
+        .map(|b| {
+            let g = f64::from(l.lat_g[b]);
+            let needed = fit.per_yaw * curvature(l, b) + fit.per_g * g;
+            (g.signum() * (needed - f64::from(l.steering_deg[b]))) as f32
+        })
+        .collect()
+}
+
+/// Computes derived vehicle dynamics channels (`yaw_rate_deg_s`, `lat_g`, `rotation_deg_s2`)
 /// cleanly for both `.ibt` and Garage 61 CSV laps, using measured channels when available and
 /// physics estimation when absent.
-/// - `balance_index > 0`: oversteer (car rotating more than steering angle predicts)
-/// - `balance_index < 0`: understeer (front axle pushing wide of steering input)
 pub fn compute_dynamics_channels(
     elapsed_time: &[f32],
     speed_kph: &[f32],
@@ -232,11 +303,10 @@ pub fn compute_dynamics_channels(
     throttle_pct: &[f32],
     raw_lat_accel_ms2: Option<&[f32]>,
     raw_yaw_rate_rad_s: Option<&[f32]>,
-) -> (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) {
+) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let n = elapsed_time.len();
     let mut yaw_deg_s = vec![0.0f32; n];
     let mut lat_g = vec![0.0f32; n];
-    let mut balance = vec![0.0f32; n];
     let mut rotation = vec![0.0f32; n];
 
     const WHEELBASE_M: f32 = 2.65;
@@ -267,15 +337,6 @@ pub fn compute_dynamics_channels(
 
         yaw_deg_s[i] = actual_yaw_rad.to_degrees();
         lat_g[i] = actual_lat_g;
-
-        // Balance: signed excess yaw relative to steering direction (+ oversteer, - understeer)
-        let dir = if steer_rad.abs() > 0.015 {
-            steer_rad.signum()
-        } else {
-            0.0
-        };
-        let bal = dir * (actual_yaw_rad - expected_yaw_rad).to_degrees() * 1.8;
-        balance[i] = bal.clamp(-25.0, 25.0);
     }
 
     // Rotation = smoothed d(yaw_rate)/dt in deg/s²
@@ -284,7 +345,7 @@ pub fn compute_dynamics_channels(
         rotation[i] = ((yaw_deg_s[i + 1] - yaw_deg_s[i - 1]) / dt).clamp(-180.0, 180.0);
     }
 
-    (yaw_deg_s, lat_g, balance, rotation)
+    (yaw_deg_s, lat_g, rotation)
 }
 
 pub fn sector_times_4(lap: &ResampledLap) -> [f64; 4] {
@@ -349,7 +410,7 @@ fn resample_lap(parsed: &ParsedIbt, slice: RawLapSlice, lap_time_sec: f64) -> Re
             steer_force_pct,
             yaw_rate_deg_s: vec![0.0; bins],
             lat_g: vec![0.0; bins],
-            balance_index: vec![0.0; bins],
+            balance_deg: None,
             rotation_deg_s2: vec![0.0; bins],
             rpm,
             gear,
@@ -423,7 +484,7 @@ fn resample_lap(parsed: &ParsedIbt, slice: RawLapSlice, lap_time_sec: f64) -> Re
     let at = |k: usize| (dists[k], ch.session_time[idxs[k]] - t0);
     fit_to_line(&mut elapsed_time, at(0), at(dists.len() - 1), lap_time_sec);
 
-    let (yaw_rate_deg_s, lat_g, balance_index, rotation_deg_s2) = compute_dynamics_channels(
+    let (yaw_rate_deg_s, lat_g, rotation_deg_s2) = compute_dynamics_channels(
         &elapsed_time,
         &speed_kph,
         &steering_deg,
@@ -445,7 +506,7 @@ fn resample_lap(parsed: &ParsedIbt, slice: RawLapSlice, lap_time_sec: f64) -> Re
         steer_force_pct,
         yaw_rate_deg_s,
         lat_g,
-        balance_index,
+        balance_deg: None,
         rotation_deg_s2,
         rpm,
         gear,
@@ -1187,6 +1248,15 @@ pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
         .count();
     let fallback_numbers = comparable_laps(&laps, &resampled_laps);
 
+    let steer_fit = (ch.yaw_rate.is_some() && ch.lat_accel.is_some())
+        .then(|| fit_steering(fallback_numbers.iter().map(|n| &resampled_laps[n])))
+        .flatten();
+    if let Some(fit) = steer_fit {
+        for l in resampled_laps.values_mut() {
+            l.balance_deg = Some(balance(l, fit));
+        }
+    }
+
     let best_lap = fallback_numbers
         .iter()
         .filter_map(|&num| laps.iter().find(|l| l.lap_number == num))
@@ -1295,6 +1365,7 @@ pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
         envelope,
         warnings,
         lockups,
+        steer_fit,
     }
 }
 
@@ -1486,7 +1557,31 @@ pub fn detect_slipstream(laps: &BTreeMap<i32, ResampledLap>, nums: &[i32]) -> Ve
 
 #[cfg(test)]
 mod tests {
-    use super::brake_point;
+    use super::{balance, brake_point, fit_steering};
+    use crate::debrief::ibt::{parser::parse_ibt_bytes, sample::generate_sample_ibt_bytes};
+
+    #[test]
+    fn balance_is_measured_against_the_cars_own_steering() {
+        let p = parse_ibt_bytes(&generate_sample_ibt_bytes(5)).unwrap();
+        let mut l = super::analyze_ibt(&p).resampled_laps[&2].clone();
+        // A car with an 8:1 rack that needs 3° more per g, driven cleanly.
+        for b in 0..l.bins {
+            let g = (b as f32 / 40.0).sin() * 1.5;
+            let v = 40.0 + (b as f32 / 90.0).cos() * 15.0;
+            let yaw = g * 9.81 / v;
+            l.speed_kph[b] = v * 3.6;
+            l.lat_g[b] = g;
+            l.yaw_rate_deg_s[b] = yaw.to_degrees();
+            l.steering_deg[b] = (yaw / v * 2.6 * 8.0).to_degrees() + 3.0 * g;
+        }
+        let fit = fit_steering(std::iter::once(&l)).unwrap();
+        assert!(balance(&l, fit).iter().all(|d| d.abs() < 0.1));
+        let turn = (0..l.bins).find(|&b| l.lat_g[b] < -1.0).unwrap();
+        l.steering_deg[turn] += 20.0; // catching a slide in a right-hander
+        assert!(balance(&l, fit)[turn] > 19.0);
+        l.steering_deg[turn] -= 40.0; // winding on lock against a washed-out front
+        assert!(balance(&l, fit)[turn] < -19.0);
+    }
 
     #[test]
     fn a_dab_on_the_straight_is_not_the_braking_point() {
