@@ -152,7 +152,7 @@ impl Charts<'_> {
                     }
                     drag_select_zoom(plot_ui);
                     let drawn = draw(self, plot_ui);
-                    if let Some(x) = self.hovered_m.or(self.cursor_m) {
+                    if let Some(x) = self.cursor_m {
                         plot_ui.vline(VLine::new(x).color(INK_MUTED).width(1.0));
                     }
                     (drawn, painter, focus)

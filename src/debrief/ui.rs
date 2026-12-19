@@ -579,8 +579,9 @@ impl StintDebriefApp {
 
     fn spawn_list_g61_laps(&mut self, ctx: egui::Context) {
         let token = self.g61_token.clone();
-        // If this fails, the old list may be another account's.
+        // If this fails, the old lists may be another account's.
         self.g61_laps.clear();
+        self.g61_fast_laps.clear();
         self.loading = true;
         self.error = None;
         let (tx, rx) = mpsc::channel();
@@ -2084,7 +2085,8 @@ impl StintDebriefApp {
                 let varies: Vec<String> = [
                     seg.brake_point_spread_meters
                         .map(|m| format!("braking ±{m:.0} m")),
-                    (seg.clean_lap_count > 1)
+                    // 0 when fewer than two laps count.
+                    (seg.apex_speed_spread_kph > 0.0)
                         .then(|| format!("min speed range {:.0} km/h", seg.apex_speed_spread_kph)),
                 ]
                 .into_iter()
@@ -2192,10 +2194,7 @@ impl StintDebriefApp {
                 // A pointer left on a chart must not hold playback in place.
                 follow_pointer: !self.playing
                     || ui.input(|i| i.pointer.delta() != Vec2::ZERO || i.pointer.any_down()),
-                focus: shown
-                    .as_ref()
-                    .filter(|s| self.active_segment_id.as_ref() != Some(&s.id))
-                    .map(|s| [s.start_meters, s.end_meters]),
+                focus: shown.as_ref().map(|s| [s.start_meters, s.end_meters]),
                 view: None,
                 turns: self
                     .cached_segments
