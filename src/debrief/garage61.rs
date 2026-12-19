@@ -19,8 +19,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::debrief::ibt::analyzer::{
-    analyze_ibt, comparable_laps, compute_dynamics_channels, compute_segments_and_envelope,
-    estimate_steer_force_nm, RESAMPLE_BINS,
+    analyze_ibt, balance, comparable_laps, compute_dynamics_channels,
+    compute_segments_and_envelope, estimate_steer_force_nm, fit_steering, RESAMPLE_BINS,
 };
 use crate::debrief::ibt::types::{
     DebriefAnalysis, IbtDiskSubHeader, IbtHeader, LapSummary, ParsedIbt, RawTelemetryChannels,
@@ -1084,7 +1084,7 @@ pub fn overlay_g61_reference_lap(
         parsed.lap_time_sec,
     );
 
-    let (yaw_rate_deg_s, lat_g, balance_index, rotation_deg_s2) = compute_dynamics_channels(
+    let (yaw_rate_deg_s, lat_g, rotation_deg_s2) = compute_dynamics_channels(
         &elapsed_time,
         &speed_kph,
         &steering_deg,
@@ -1098,28 +1098,40 @@ pub fn overlay_g61_reference_lap(
     let min_spd = speed_kph.iter().copied().fold(f32::INFINITY, f32::min);
 
     let ref_lap_num = G61_LAP;
-    analysis.resampled_laps.insert(
-        ref_lap_num,
-        ResampledLap {
-            lap_number: ref_lap_num,
-            bins,
-            elapsed_time,
-            speed_kph,
-            throttle_pct,
-            brake_pct,
-            steering_deg,
-            steer_force_nm,
-            steer_force_pct,
-            yaw_rate_deg_s,
-            lat_g,
-            balance_index,
-            rotation_deg_s2,
-            rpm,
-            gear,
-            wind_along_ms: None,
-            abs_active: resampled_abs,
-        },
-    );
+    let mut lap = ResampledLap {
+        lap_number: ref_lap_num,
+        bins,
+        elapsed_time,
+        speed_kph,
+        throttle_pct,
+        brake_pct,
+        steering_deg,
+        steer_force_nm,
+        steer_force_pct,
+        yaw_rate_deg_s,
+        lat_g,
+        balance_deg: None,
+        rotation_deg_s2,
+        rpm,
+        gear,
+        wind_along_ms: None,
+        abs_active: resampled_abs,
+    };
+    let stint_has_fit = analysis
+        .resampled_laps
+        .iter()
+        .any(|(n, l)| *n != G61_LAP && l.balance_deg.is_some());
+    if !stint_has_fit {
+        analysis.steer_fit = None; // left by the Garage 61 lap this one replaces
+    }
+    if parsed.yaw_rate.is_some() && parsed.lat_accel.is_some() {
+        // The stint's own car model, so both laps are judged alike.
+        analysis.steer_fit = analysis
+            .steer_fit
+            .or_else(|| fit_steering(std::iter::once(&lap)));
+        lap.balance_deg = analysis.steer_fit.map(|f| balance(&lap, f));
+    }
+    analysis.resampled_laps.insert(ref_lap_num, lap);
 
     // Replace an earlier import
     analysis.laps.retain(|l| l.lap_number != ref_lap_num);

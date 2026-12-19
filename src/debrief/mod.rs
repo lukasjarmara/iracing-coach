@@ -616,7 +616,7 @@ mod tests {
                     steer_force_pct: z.clone(),
                     yaw_rate_deg_s: z.clone(),
                     lat_g: z.clone(),
-                    balance_index: z.clone(),
+                    balance_deg: None,
                     rotation_deg_s2: z.clone(),
                     rpm: z,
                     gear: vec![4; bins],
