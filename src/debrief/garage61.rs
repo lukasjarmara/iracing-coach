@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -20,6 +21,7 @@ use crate::debrief::ibt::types::{
     DebriefAnalysis, IbtDiskSubHeader, IbtHeader, LapSummary, ParsedIbt, RawTelemetryChannels,
     ResampledLap, SessionMeta, G61_LAP,
 };
+use crate::garage61::token_is_sendable;
 use crate::telemetry::{fit_to_line, lap_bounds, time_to_line};
 
 /// Where a personal access token is requested and shown.
@@ -102,15 +104,32 @@ struct ApiTrackInfo {
     variant: String,
 }
 
+/// A request to Garage 61 that gives up instead of waiting forever.
+fn g61_get(url: &str, token: &str) -> Result<ureq::Request, String> {
+    let token = token.trim();
+    if !token_is_sendable(token) {
+        return Err(
+            "The Garage 61 token has a character that can't be in a token. \
+                    Copy it again from your application's page."
+                .to_string(),
+        );
+    }
+    Ok(ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(8))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .get(url)
+        .set("Authorization", &format!("Bearer {}", token))
+        .set("Accept", "application/json"))
+}
+
 /// Asks Garage 61 whether it accepts this personal access token.
 pub fn check_g61_token(token: &str) -> Result<(), String> {
     check_token_at(G61_ME_URL, token)
 }
 
 fn check_token_at(url: &str, token: &str) -> Result<(), String> {
-    ureq::get(url)
-        .set("Authorization", &format!("Bearer {}", token))
-        .set("Accept", "application/json")
+    g61_get(url, token)?
         .call()
         .map(|_| ())
         .map_err(|e| match e {
@@ -176,9 +195,7 @@ pub fn list_g61_laps(bearer_token: &str, limit: usize) -> Result<Vec<G61LapSumma
     }
 
     // 1. Discover recently driven track(s) because /api/v1/laps requires `tracks`
-    let stats_resp = ureq::get("https://garage61.net/api/v1/me/statistics?limit=10")
-        .set("Authorization", &format!("Bearer {}", token))
-        .set("Accept", "application/json")
+    let stats_resp = g61_get("https://garage61.net/api/v1/me/statistics?limit=10", token)?
         .call()
         .map_err(|e| match e {
             ureq::Error::Status(401, _) | ureq::Error::Status(403, _) => {
@@ -215,9 +232,7 @@ pub fn list_g61_laps(bearer_token: &str, limit: usize) -> Result<Vec<G61LapSumma
         tracks_param,
         limit.clamp(1, 50)
     );
-    let resp = ureq::get(&url)
-        .set("Authorization", &format!("Bearer {}", token))
-        .set("Accept", "application/json")
+    let resp = g61_get(&url, token)?
         .call()
         .map_err(|e| format!("Failed listing Garage 61 laps: {}", e))?;
     let body = resp
@@ -243,9 +258,7 @@ pub fn list_g61_fast_laps(
         "https://garage61.net/api/v1/laps?tracks={}&cars={}&group=driver&limit=200",
         track_id, car_id
     );
-    let resp = ureq::get(&url)
-        .set("Authorization", &format!("Bearer {}", token))
-        .set("Accept", "application/json")
+    let resp = g61_get(&url, token)?
         .call()
         .map_err(|e| format!("Failed listing Garage 61 fast laps: {}", e))?;
     let body = resp
@@ -295,9 +308,7 @@ pub fn lap_is_from_car(
     bearer_token: &str,
 ) -> Result<bool, String> {
     let get = |path: &str| -> Result<serde_json::Value, String> {
-        ureq::get(&format!("https://garage61.net/api/v1{path}"))
-            .set("Authorization", &format!("Bearer {}", bearer_token.trim()))
-            .set("Accept", "application/json")
+        g61_get(&format!("https://garage61.net/api/v1{path}"), bearer_token)?
             .call()
             .map_err(|e| e.to_string())?
             .into_json()
@@ -329,8 +340,7 @@ pub fn fetch_g61_lap_csv(
     }
 
     let url = format!("https://garage61.net/api/v1/laps/{}/csv", lap_id);
-    let resp = ureq::get(&url)
-        .set("Authorization", &format!("Bearer {}", token))
+    let resp = g61_get(&url, token)?
         .set("Accept", "text/csv, text/plain, */*")
         .call()
         .map_err(|e| match e {
@@ -1156,5 +1166,8 @@ mod tests {
         assert!(check("200 OK").is_ok());
         let error = check("401 Unauthorized").unwrap_err();
         assert!(error.contains("rejected that token"), "{error}");
+        // ureq's own error would show the header, and with it the token.
+        let error = check_token_at("http://127.0.0.1:1/me", "abc\ndef").unwrap_err();
+        assert!(!error.contains("abc"), "{error}");
     }
 }

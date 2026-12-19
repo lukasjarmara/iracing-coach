@@ -791,9 +791,12 @@ impl StintDebriefApp {
                     }
                     LoadResult::G61Connected(token) => {
                         self.g61_token_input.clear();
-                        self.g61_token = token.clone();
-                        self.settings_token = token.clone();
-                        self.g61_token_to_save = Some(token);
+                        // Settings may have given a newer one meanwhile.
+                        if self.g61_token.trim().is_empty() {
+                            self.g61_token = token.clone();
+                            self.settings_token = token.clone();
+                            self.g61_token_to_save = Some(token);
+                        }
                         self.spawn_list_g61_laps(ctx.clone());
                     }
                     LoadResult::G61LapList(laps) => {
@@ -888,7 +891,7 @@ impl StintDebriefApp {
 
         // Drag-and-drop .ibt or Garage 61 .csv
         let dropped = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
-        if let Some(path) = dropped {
+        if let Some(path) = dropped.filter(|_| !self.loading) {
             self.spawn_load_file(path, ctx.clone());
         }
 

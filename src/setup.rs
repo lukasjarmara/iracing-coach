@@ -61,7 +61,9 @@ impl Setup {
 
     fn save_settings(&self) -> Result<()> {
         // Take over only what was changed here: another window may have saved the rest since.
-        let mut config = Config::load_file(&self.config_path)?.unwrap_or_default();
+        let current = Config::load_file(&self.config_path)?;
+        let exists = self.editing_existing || current.is_some();
+        let mut config = current.unwrap_or_default();
         let opened = &self.opened;
         let csv = self.reference_csv.trim();
         // Explorer's Copy as path command may include quotation marks.
@@ -92,7 +94,7 @@ impl Setup {
         if self.smooth != (opened.overlay.fps >= 60) {
             config.overlay.fps = if self.smooth { 60 } else { 30 };
         }
-        if self.editing_existing {
+        if exists {
             Config::edit_file(&self.config_path, false, |fields| {
                 fields.insert("enable_beeps".into(), json!(config.enable_beeps));
                 fields
@@ -249,6 +251,9 @@ mod tests {
     fn saving_keeps_what_another_window_changed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
+        // Opened before the first settings were saved.
+        let mut first = Setup::open(path.clone()).unwrap();
+        first.smooth = !first.smooth;
         Config::default().save_new(&path).unwrap();
         let mut older = Setup::open(path.clone()).unwrap();
         let mut newer = Setup::open(path.clone()).unwrap();
@@ -259,5 +264,9 @@ mod tests {
         let saved = Config::load_file(&path).unwrap().unwrap();
         assert_eq!(saved.garage61_token, "new");
         assert!(!saved.enable_beeps);
+        first.save_settings().unwrap();
+        let saved = Config::load_file(&path).unwrap().unwrap();
+        assert_eq!(saved.garage61_token, "new");
+        assert_eq!(saved.overlay.fps >= 60, first.smooth);
     }
 }
