@@ -486,7 +486,8 @@ fn draw_overlay(ui: &mut egui::Ui, s: &LiveState, show_reference: bool) {
         ui.label(job);
     }
     ui.add_space(2.0);
-    draw_trace(ui, s, show_reference);
+    // Without a reference lap there are no beeps to leave room for.
+    draw_trace(ui, s, show_reference && s.reference.is_some());
 }
 
 fn draw_hud(ui: &mut egui::Ui, s: &LiveState) {

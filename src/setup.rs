@@ -201,13 +201,23 @@ impl Setup {
         hint(ui, "Downloads reference laps for your car and track.");
         ui.add_space(10.0);
         let label = ui.label("Your own CSV");
-        theme::text_field(
-            ui,
-            egui::TextEdit::singleline(&mut self.reference_csv)
-                .hint_text("Path to a lap exported from Garage 61")
-                .desired_width(f32::INFINITY),
-        )
-        .labelled_by(label.id);
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Browse…").clicked() {
+                    let csv = rfd::FileDialog::new().add_filter("Garage 61 CSV", &["csv"]);
+                    if let Some(path) = csv.pick_file() {
+                        self.reference_csv = path.display().to_string();
+                    }
+                }
+                theme::text_field(
+                    ui,
+                    egui::TextEdit::singleline(&mut self.reference_csv)
+                        .hint_text("Path to a lap exported from Garage 61")
+                        .desired_width(f32::INFINITY),
+                )
+                .labelled_by(label.id);
+            });
+        });
         hint(ui, "Used instead of the downloaded laps.");
         ui.add_space(18.0);
 

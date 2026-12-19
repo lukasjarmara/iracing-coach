@@ -189,6 +189,8 @@ pub struct StintDebriefApp {
     overlay_cache: Option<PathBuf>,
     /// Label of the lap picked for this session's car and track.
     overlay_choice: Option<String>,
+    /// File name of the CSV from the settings, which comes before the Garage 61 laps.
+    overlay_csv: Option<String>,
     overlay_error: Option<String>,
     overlay_changed: bool,
 }
@@ -247,6 +249,7 @@ impl StintDebriefApp {
             g61_fast_laps: Vec::new(),
             overlay_cache: None,
             overlay_choice: None,
+            overlay_csv: None,
             overlay_error: None,
             overlay_changed: false,
         }
@@ -721,6 +724,14 @@ impl StintDebriefApp {
     pub fn set_overlay_cache(&mut self, cache_dir: PathBuf) {
         self.overlay_cache = Some(cache_dir);
         self.refresh_overlay_choice();
+    }
+
+    /// The reference CSV from the settings, which the overlay uses unless a lap is picked here.
+    pub fn set_overlay_csv(&mut self, path: Option<&str>) {
+        self.overlay_csv = path.filter(|p| !p.trim().is_empty()).map(|p| {
+            let name = std::path::Path::new(p).file_name();
+            name.map_or_else(|| p.to_owned(), |n| n.to_string_lossy().into_owned())
+        });
     }
 
     /// True once after the overlay's reference lap was picked or cleared.
@@ -1487,7 +1498,8 @@ impl StintDebriefApp {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("In-car overlay").color(INK_MUTED));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let shown = self.overlay_choice.as_deref().unwrap_or("Garage 61 lap");
+                    let shown = self.overlay_choice.as_ref().or(self.overlay_csv.as_ref());
+                    let shown = shown.map_or("Garage 61 lap", |s| s);
                     ui.add(egui::Label::new(shown).truncate());
                 });
             });
@@ -1509,7 +1521,11 @@ impl StintDebriefApp {
                         asked.overlay = Some(OverlayAction::Use(a));
                     }
                 }
-                if self.overlay_choice.is_some() && ui.button("Use Garage 61 lap").clicked() {
+                let reset = match self.overlay_csv {
+                    Some(_) => "Use CSV",
+                    None => "Use Garage 61 lap",
+                };
+                if self.overlay_choice.is_some() && ui.button(reset).clicked() {
                     asked.overlay = Some(OverlayAction::Clear);
                 }
             });
@@ -1573,10 +1589,17 @@ impl StintDebriefApp {
             .num_columns(2)
             .spacing(Vec2::new(10.0, 2.0))
             .show(ui, |ui| {
+                ui.add_enabled(lap_b.is_some(), theme::checkbox(&mut c.gap, "Gap (B − A)"))
+                    .on_disabled_hover_text("Needs two laps");
                 ui.add(theme::checkbox(&mut c.speed, "Speed"));
-                ui.add(theme::checkbox(&mut c.pedals, "Pedals"));
                 ui.end_row();
+                ui.add(theme::checkbox(&mut c.pedals, "Pedals"));
                 ui.add(theme::checkbox(&mut c.steering, "Steering"));
+                ui.end_row();
+                let mut split = !c.pedals_combined;
+                ui.add_enabled(c.pedals, theme::checkbox(&mut split, "Split pedals"))
+                    .on_hover_text("Throttle and brake in separate charts");
+                c.pedals_combined = !split;
                 ui.add(theme::checkbox(&mut c.steer_force, "Steering force"));
                 ui.end_row();
                 ui.add(theme::checkbox(&mut c.gear, "Gear"));
@@ -1594,9 +1617,6 @@ impl StintDebriefApp {
                 ui.add(theme::checkbox(&mut c.lat_g, "Lateral g"));
                 ui.end_row();
                 ui.add(theme::checkbox(&mut c.rotation, "Rotation"));
-                ui.add_enabled(lap_b.is_some(), theme::checkbox(&mut c.gap, "Gap (B − A)"))
-                    .on_disabled_hover_text("Needs two laps");
-                ui.end_row();
                 ui.add_enabled(
                     lap_b.is_some_and(|l| l.pos.is_some()) && lap_a.pos.is_some(),
                     theme::checkbox(&mut c.line, "Line (B − A)"),
@@ -1606,10 +1626,6 @@ impl StintDebriefApp {
                      + B is to the left of A, − to the right",
                 )
                 .on_disabled_hover_text("Needs two laps with GPS position");
-                let mut split = !c.pedals_combined;
-                ui.add_enabled(c.pedals, theme::checkbox(&mut split, "Split pedals"))
-                    .on_hover_text("Throttle and brake in separate charts");
-                c.pedals_combined = !split;
                 ui.end_row();
             });
     }
@@ -2066,9 +2082,9 @@ impl StintDebriefApp {
                 let mut facts = corner_facts(&c);
                 let varies: Vec<String> = [
                     seg.brake_point_spread_meters
-                        .map(|m| format!("braking ± {m:.0} m")),
+                        .map(|m| format!("braking ±{m:.0} m")),
                     (seg.clean_lap_count > 1)
-                        .then(|| format!("slowest point by {:.0} km/h", seg.apex_speed_spread_kph)),
+                        .then(|| format!("min speed range {:.0} km/h", seg.apex_speed_spread_kph)),
                 ]
                 .into_iter()
                 .flatten()
