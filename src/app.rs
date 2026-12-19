@@ -182,7 +182,7 @@ impl Shell {
         let dot = match state {
             CoachState::Running => GAIN_GREEN,
             CoachState::Exited(_) | CoachState::NeedsSetup => BRAKE_RED,
-            CoachState::WaitingForSim | CoachState::Off => INK_MUTED,
+            CoachState::WaitingForSim | CoachState::Elsewhere | CoachState::Off => INK_MUTED,
         };
         ui.menu_button(RichText::new(state.label()).color(INK_COLOR), |ui| {
             if let CoachState::Exited(why) = &state {

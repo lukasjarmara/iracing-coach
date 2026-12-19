@@ -728,7 +728,6 @@ impl CoachEngine {
         // 2) Lap boundaries.
         let mut corner_done = None;
         let len = self.track_len();
-        let speed = f64::from(s.speed.max(1.0));
         match self.last_pct {
             Some(last) if last > 0.9 && pct < 0.1 => {
                 // Interpolate the S/F crossing between the previous and this sample.
@@ -769,7 +768,7 @@ impl CoachEngine {
             }
             // Not from a standstill: the time since the line is unknown there.
             None if pct < 0.02 && s.speed > 5.0 => {
-                self.start_lap(s.session_time - f64::from(pct) * len / speed)
+                self.start_lap(s.session_time - f64::from(pct) * len / f64::from(s.speed))
             }
             _ => {}
         }

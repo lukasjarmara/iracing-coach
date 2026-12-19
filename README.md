@@ -14,9 +14,10 @@ Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so o
 ## What's new in 0.13.0
 
 - **Brake bias, TC, ABS and anti-roll bars in "B vs A".** When you changed a setting between the two laps, the debrief shows both values, e.g. `Brake bias  A 57.5 · B 56.0 %`.
-- **Updating starts the app once.** The **Update** button could open the new version twice.
+- **Updating starts the app once.** The **Update** button opened the new version twice. Updating from 0.5.0 or older still does; close one of them.
+- **One coach, however many windows.** A second app window used to start a second coach, and every beep sounded twice. Now it says `Coach in another window`.
 - **The coach recovers after you fix its settings.** After three failed starts it stayed stopped even when you saved working settings.
-- **Beeps from a picked lap match the lap.** Very short touches of the brake are now judged by time, so a debrief lap and the original recording give the same braking points.
+- **Beeps from a picked lap match the recording more closely.** Very short touches of the brake are now judged by time, not by the number of points in the lap.
 - **No made-up delta when you join just past the line.** Standing there used to count as time lost for the whole lap.
 - **More Garage 61 laps load.** A lap whose position was a hair outside 0–100% at the line was refused.
 - **The overlay finds its own window** when another iRacing Coach window is open.

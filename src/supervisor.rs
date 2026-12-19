@@ -2,6 +2,7 @@
 //! running, so the main window can stay minimized all session without costing anything.
 
 use crate::irsdk;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,8 @@ pub enum CoachState {
     NeedsSetup,
     WaitingForSim,
     Running,
+    /// Another window of this app has the coach; two would play every beep twice.
+    Elsewhere,
     /// The coach exited on its own (overlay closed or an error); not restarted until
     /// iRacing restarts or the user asks.
     Exited(String),
@@ -31,6 +34,7 @@ impl CoachState {
             CoachState::NeedsSetup => "Coach needs setup",
             CoachState::WaitingForSim => "Coach waiting for iRacing",
             CoachState::Running => "Coach running",
+            CoachState::Elsewhere => "Coach in another window",
             CoachState::Exited(_) => "Coach stopped",
         }
     }
@@ -39,6 +43,8 @@ impl CoachState {
 struct Inner {
     enabled: bool,
     child: Option<Child>,
+    /// Held from the first start of the coach until iRacing closes.
+    claim: Option<File>,
     state: CoachState,
     /// Set when the overlay is closed or the coach keeps failing; cleared when iRacing
     /// disconnects.
@@ -63,6 +69,7 @@ impl Supervisor {
             inner: Arc::new(Mutex::new(Inner {
                 enabled: true,
                 child: None,
+                claim: None,
                 state: CoachState::WaitingForSim,
                 hold: false,
                 failures: 0,
@@ -185,6 +192,7 @@ impl Supervisor {
             if let Ok(Some(status)) = child.try_wait() {
                 g.child = None;
                 if status.success() {
+                    g.failures = 0;
                     g.hold = true;
                     g.state = CoachState::Exited("Overlay closed".into());
                 } else {
@@ -220,10 +228,22 @@ impl Supervisor {
 
         if !sim_recent {
             kill(&mut g.child);
+            g.claim = None;
             g.hold = false;
             g.failures = 0;
             g.state = CoachState::WaitingForSim;
         } else if g.child.is_none() && sim && !g.hold {
+            if g.claim.is_none() {
+                match claim(&self.config.with_file_name("coach.lock")) {
+                    Ok(file) => g.claim = Some(file),
+                    // ERROR_SHARING_VIOLATION
+                    Err(e) if cfg!(windows) && e.raw_os_error() == Some(32) => {
+                        g.state = CoachState::Elsewhere;
+                        return true;
+                    }
+                    Err(e) => eprintln!("[coach] could not lock: {e}"),
+                }
+            }
             match self.spawn_coach() {
                 Ok(child) => {
                     g.child = Some(child);
@@ -240,7 +260,7 @@ impl Supervisor {
     }
 
     fn spawn_coach(&self) -> std::io::Result<Child> {
-        let log = std::fs::File::create(self.log_path())?;
+        let log = File::create(self.log_path())?;
         let mut cmd = Command::new(&self.exe);
         cmd.arg("--live").arg("--config").arg(&self.config);
         prepare(&mut cmd, &self.exe);
@@ -263,6 +283,18 @@ fn kill(child: &mut Option<Child>) {
     }
 }
 
+/// Opens `path` so that no other process can until the file is dropped, or this process ends.
+fn claim(path: &Path) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.share_mode(0);
+    }
+    options.open(path)
+}
+
 fn prepare(cmd: &mut Command, exe: &Path) {
     cmd.current_dir(exe.parent().unwrap_or(Path::new(".")))
         .stdin(Stdio::null());
@@ -271,5 +303,20 @@ fn prepare(cmd: &mut Command, exe: &Path) {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_one_window_gets_the_coach() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("coach.lock");
+        let first = claim(&path).unwrap();
+        assert_eq!(claim(&path).unwrap_err().raw_os_error(), Some(32));
+        drop(first);
+        claim(&path).unwrap();
     }
 }

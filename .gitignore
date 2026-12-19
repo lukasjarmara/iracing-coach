@@ -3,3 +3,4 @@
 /cache
 config.json
 coach.log
+coach.lock
