@@ -189,7 +189,7 @@ pub struct StintDebriefApp {
     overlay_cache: Option<PathBuf>,
     /// Label of the lap picked for this session's car and track.
     overlay_choice: Option<String>,
-    /// File name of the CSV from the settings, which comes before the Garage 61 laps.
+    /// Name shown for the CSV from the settings, which comes before the Garage 61 laps.
     overlay_csv: Option<String>,
     overlay_error: Option<String>,
     overlay_changed: bool,
@@ -730,7 +730,8 @@ impl StintDebriefApp {
     pub fn set_overlay_csv(&mut self, path: Option<&str>) {
         self.overlay_csv = path.filter(|p| !p.trim().is_empty()).map(|p| {
             let name = std::path::Path::new(p).file_name();
-            name.map_or_else(|| p.to_owned(), |n| n.to_string_lossy().into_owned())
+            // Garage 61 names its exports "Garage 61 - …", so say that this one is a file.
+            format!("CSV: {}", name.map_or(p.into(), |n| n.to_string_lossy()))
         });
     }
 
