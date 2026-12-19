@@ -6,9 +6,8 @@ use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke, Vec2};
 
 use crate::debrief::charts::{self, plot_turn_labels, Charts, DRAG_ZOOM_REQ, Y};
 use crate::debrief::garage61::{
-    analyze_g61_csv_laps, check_g61_token, extract_lap_id, fetch_g61_lap_csv, lap_is_from_car,
-    list_g61_fast_laps, list_g61_laps, overlay_g61_reference_lap, parse_g61_csv_files,
-    G61LapSummary, G61_TOKEN_PAGE,
+    analyze_g61_csv_laps, check_g61_token, fetch_g61_lap_csv, lap_is_from_car, list_g61_fast_laps,
+    list_g61_laps, overlay_g61_reference_lap, parse_g61_csv_files, G61LapSummary, G61_TOKEN_PAGE,
 };
 use crate::debrief::ibt::analyzer::{
     analyze_ibt, analyze_sessions, comparable_laps, compare_corner, compute_segments_and_envelope,
@@ -161,7 +160,6 @@ pub struct StintDebriefApp {
     race_minutes: u32,
 
     g61_open: bool,
-    g61_lap_input: String,
     g61_token: String,
     /// The token last taken from the settings file.
     settings_token: String,
@@ -225,7 +223,6 @@ impl StintDebriefApp {
             playback_speed: 1.0,
             race_minutes: 45,
             g61_open: false,
-            g61_lap_input: String::new(),
             g61_token: std::env::var("GARAGE61_TOKEN").unwrap_or_default(),
             settings_token: String::new(),
             g61_token_input: String::new(),
@@ -474,21 +471,14 @@ impl StintDebriefApp {
         });
     }
 
-    fn spawn_fetch_g61_api(
-        &mut self,
-        lap_override: Option<String>,
-        overlay: bool,
-        ctx: egui::Context,
-    ) {
-        let lap_input = lap_override.unwrap_or_else(|| self.g61_lap_input.clone());
+    fn spawn_fetch_g61_api(&mut self, lap_id: String, overlay: bool, ctx: egui::Context) {
         let token = self.g61_token.clone();
         // The CSV itself has neither.
-        let lap_id = extract_lap_id(&lap_input).ok();
         let listed = self
             .g61_laps
             .iter()
             .chain(&self.g61_fast_laps)
-            .find(|l| Some(&l.id) == lap_id.as_ref());
+            .find(|l| l.id == lap_id);
         let conditions = listed.map_or((None, None), |l| (l.track_temp_c, l.fuel_liters));
         let g61_car = listed.map(|l| l.car_id).filter(|id| *id > 0);
         let combo = self.session.as_ref().and_then(|s| s.analysis.meta.combo);
@@ -498,7 +488,7 @@ impl StintDebriefApp {
         self.pending_rx = Some(rx);
 
         thread::spawn(move || {
-            let res = match fetch_g61_lap_csv(&lap_input, &token) {
+            let res = match fetch_g61_lap_csv(&lap_id, &token) {
                 Ok((lap_id, csv)) => {
                     if overlay {
                         let other_car = combo.is_some_and(|(car, _)| {
@@ -1215,7 +1205,7 @@ impl StintDebriefApp {
     }
 
     fn garage61_popup(&mut self, ctx: &egui::Context) {
-        let mut fetch: Option<(Option<String>, bool)> = None;
+        let mut fetch: Option<(String, bool)> = None;
         let mut fast_combo: Option<(i64, i64)> = None;
         let mut close = false;
         let can_set_a = self.session.is_some();
@@ -1309,21 +1299,6 @@ impl StintDebriefApp {
                 ui.separator();
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.g61_lap_input)
-                            .hint_text("Lap link or ID")
-                            .desired_width(230.0),
-                    );
-                    let has_lap = !self.g61_lap_input.trim().is_empty();
-                    ui.add_enabled_ui(has_lap, |ui| {
-                        if ui.button("Open lap").clicked() {
-                            fetch = Some((None, false));
-                        }
-                        if can_set_a && ui.button("Use as lap A").clicked() {
-                            fetch = Some((None, true));
-                        }
-                    });
-                    ui.separator();
                     let csv = || rfd::FileDialog::new().add_filter("Garage 61 CSV", &["csv"]);
                     if ui.button("Open CSV files…").clicked() {
                         if let Some(paths) = csv().pick_files() {
@@ -2345,7 +2320,7 @@ fn g61_lap_row(
     lap: &G61LapSummary,
     fastest: bool,
     can_set_a: bool,
-    fetch: &mut Option<(Option<String>, bool)>,
+    fetch: &mut Option<(String, bool)>,
     fast_combo: &mut Option<(i64, i64)>,
 ) {
     ui.label(RichText::new(format_lap_time(Some(lap.lap_time_sec))).monospace());
@@ -2364,13 +2339,13 @@ fn g61_lap_row(
     ui.label(RichText::new(lap_conditions(lap)).color(INK_MUTED));
     ui.horizontal(|ui| {
         if can_set_a && ui.button("Use as lap A").clicked() {
-            *fetch = Some((Some(lap.id.clone()), true));
+            *fetch = Some((lap.id.clone(), true));
         }
         if fastest {
             return;
         }
         if ui.button("Open lap").clicked() {
-            *fetch = Some((Some(lap.id.clone()), false));
+            *fetch = Some((lap.id.clone(), false));
         }
         if lap.track_id > 0 && lap.car_id > 0 && ui.button("Fastest laps").clicked() {
             *fast_combo = Some((lap.track_id, lap.car_id));
