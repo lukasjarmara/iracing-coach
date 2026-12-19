@@ -546,6 +546,8 @@ impl StintDebriefApp {
 
     fn spawn_list_g61_laps(&mut self, ctx: egui::Context) {
         let token = self.g61_token.clone();
+        // If this fails, the old list may be another account's.
+        self.g61_laps.clear();
         self.loading = true;
         self.error = None;
         let (tx, rx) = mpsc::channel();
@@ -813,7 +815,8 @@ impl StintDebriefApp {
             }
         }
 
-        if !self.loading {
+        // A new recording waits until the Garage 61 popup is closed.
+        if !self.loading && !self.g61_open {
             if let Some(ref watcher) = self.watcher {
                 if let Some(path) = watcher.try_recv_ready() {
                     self.spawn_load_file(path, ctx.clone());
