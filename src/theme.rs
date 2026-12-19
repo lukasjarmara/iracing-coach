@@ -166,8 +166,6 @@ pub fn apply(ctx: &egui::Context) {
         widget.corner_radius = CornerRadius::same(6);
         widget.expansion = 0.0;
     }
-    // Also what has the keyboard focus.
-    w.active.bg_stroke = Stroke::new(1.0, INK_MUTED);
     w.noninteractive.corner_radius = CornerRadius::same(6);
     ctx.set_style(style);
     ctx.on_end_pass("hand_cursor", std::sync::Arc::new(show_hand_on_clickable));
