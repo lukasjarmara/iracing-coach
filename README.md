@@ -16,7 +16,8 @@ Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so o
 - **The corner that costs you most is open from the start.** In a wide enough window the map, corner losses and the corner's details sit side by side: where lap B loses the time, and what you did differently there. Click another turn to zoom in to it.
 - **Charts you can read.** Every chart has its name, unit and scale. The charts over distance mark the turns and show the values at the cursor. The speed chart shades the range of your clean laps. Corner losses count the corner itself; the straight after it is a figure of its own. The charts grow with the window.
 - **Lap times of the stint** are a chart with times and lap numbers, next to your theoretical best.
-- **Fewer buttons.** Recordings, the sample and the watched folder are under **Open**. The Garage 61 token is entered only in **Settings**; signing in stays in the **Garage 61** panel.
+- **Fewer buttons.** Recordings, the sample and the watched folder are under **Open**.
+- **Connecting to Garage 61 works.** The sign-in button always ended in *Mismatch in protocol scheme*. The **Garage 61** panel now takes your personal access token instead, checks it with Garage 61 and saves it for the coach too. **Get a token** opens the page that shows it.
 - **Overlay.** Radio calls no longer squeeze the other numbers, cue names stay readable over the marks, and without a reference lap it says so. What the lines mean is explained in **Settings**.
 - **Clearer messages.** Loading, a broken file and a recording without a complete lap each have their own screen or message, with what to do next.
 
@@ -207,7 +208,7 @@ Setup saves entered keys locally in this file. `GARAGE61_TOKEN` and `NVIDIA_NIM_
 | `src/nim.rs` | NVIDIA NIM chat completions on a background thread, the feet-and-hands local fallback, the radio-rule filter, the delivery gate (incl. the 4.5 s cue quiet zone) and Windows TTS. |
 | `src/app.rs`, `src/supervisor.rs` | The main window. The supervisor probes the iRacing header every 2 s and runs `--live` as a child process while the sim is connected (stopped 20 s after it disconnects, not restarted after the overlay is closed until iRacing restarts). |
 | `src/update.rs` | Reads `releases/latest` from GitHub at start and every 6 h, offers only a newer non-draft release whose `iracing-coach.exe` asset has a `sha256` digest, verifies size and digest after download and swaps the exe with `self-replace`. |
-| `src/debrief/` | The debrief: `.ibt` parser, lap segmentation and corner analysis, Garage 61 OAuth and lap import, the debrief UI. |
+| `src/debrief/` | The debrief: `.ibt` parser, lap segmentation and corner analysis, Garage 61 token check and lap import, the debrief UI. |
 | `src/engine.rs` | The 60 Hz loop shared by live and replay modes. On each tick it plays any due cue first, then updates lap recording, delta and radio, then publishes `LiveState`. Closing the overlay sets a shared shutdown flag; the worker stops within ~50 ms and is joined before exit. |
 
 ## Build

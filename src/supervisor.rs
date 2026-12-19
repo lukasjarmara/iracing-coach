@@ -162,15 +162,8 @@ impl Supervisor {
                 let _ = child.wait();
                 let changed = std::fs::read(&sup.config).ok() != before;
                 if changed {
-                    let retry = {
-                        let mut g = sup.lock();
-                        g.settings_changed = true;
-                        // Failed starts may be down to the old settings.
-                        g.enabled && (g.state == CoachState::Running || g.failures > 0)
-                    };
-                    if retry {
-                        sup.restart();
-                    }
+                    sup.lock().settings_changed = true;
+                    sup.use_new_settings();
                     on_change();
                 }
             });
@@ -178,6 +171,17 @@ impl Supervisor {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Restarts a coach that runs on the old settings, or failed to start with them.
+    pub fn use_new_settings(&self) {
+        let retry = {
+            let g = self.lock();
+            g.enabled && (g.state == CoachState::Running || g.failures > 0)
+        };
+        if retry {
+            self.restart();
+        }
     }
 
     /// One poll; false once shut down.

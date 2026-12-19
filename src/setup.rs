@@ -192,7 +192,7 @@ impl Setup {
             "Garage 61 token",
             (
                 "Get a token",
-                "https://garage61.net/developer/getting-started",
+                iracing_coach::debrief::garage61::G61_TOKEN_PAGE,
             ),
             &mut self.garage61_token,
         );

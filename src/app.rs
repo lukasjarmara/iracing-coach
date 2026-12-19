@@ -101,6 +101,13 @@ fn apply_settings(debrief: &mut StintDebriefApp, config: &Path) {
     debrief.set_overlay_cache(base.join(cfg.cache_dir));
 }
 
+fn save_token(config: &Path, token: &str) -> anyhow::Result<()> {
+    Config::edit_file(config, true, |fields| {
+        fields.insert("garage61_token".into(), token.into());
+        Ok(())
+    })
+}
+
 impl Shell {
     fn update_state(&self) -> UpdateState {
         self.update
@@ -245,6 +252,14 @@ impl eframe::App for MainApp {
         }
         self.debrief
             .render_ui_with(ctx, &mut |ui: &mut egui::Ui| shell.app_bar(ui));
+        if let Some(token) = self.debrief.take_g61_token_to_save() {
+            match save_token(shell.coach.config_path(), &token) {
+                Ok(()) => shell.coach.use_new_settings(),
+                Err(e) => self
+                    .debrief
+                    .show_error(format!("Could not save the Garage 61 token: {e:#}")),
+            }
+        }
         if self.debrief.take_overlay_changed() && shell.coach.state() == CoachState::Running {
             shell.coach.restart();
         }

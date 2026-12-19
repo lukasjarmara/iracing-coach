@@ -6,9 +6,9 @@ use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke, Vec2};
 
 use crate::debrief::charts::{self, plot_turn_labels, Charts, DRAG_ZOOM_REQ, Y};
 use crate::debrief::garage61::{
-    analyze_g61_csv_laps, extract_lap_id, fetch_g61_lap_csv, g61_client_id, lap_is_from_car,
+    analyze_g61_csv_laps, check_g61_token, extract_lap_id, fetch_g61_lap_csv, lap_is_from_car,
     list_g61_fast_laps, list_g61_laps, overlay_g61_reference_lap, parse_g61_csv_files,
-    run_g61_oauth_pkce, G61LapSummary,
+    G61LapSummary, G61_TOKEN_PAGE,
 };
 use crate::debrief::ibt::analyzer::{
     analyze_ibt, analyze_sessions, comparable_laps, compare_corner, compute_segments_and_envelope,
@@ -47,7 +47,7 @@ enum LoadResult {
         conditions: Conditions,
         other_car: bool,
     },
-    G61OAuthToken(String),
+    G61Connected(String),
     G61LapList(Vec<G61LapSummary>),
     G61FastLaps(Vec<G61LapSummary>),
     Err(String),
@@ -160,6 +160,10 @@ pub struct StintDebriefApp {
     g61_token: String,
     /// The token last taken from the settings file.
     settings_token: String,
+    /// What is typed in the panel's token field.
+    g61_token_input: String,
+    /// A token entered here, for the app to save to the settings.
+    g61_token_to_save: Option<String>,
     g61_laps: Vec<G61LapSummary>,
     g61_fast_laps: Vec<G61LapSummary>,
 
@@ -217,6 +221,8 @@ impl StintDebriefApp {
             g61_lap_input: String::new(),
             g61_token: std::env::var("GARAGE61_TOKEN").unwrap_or_default(),
             settings_token: String::new(),
+            g61_token_input: String::new(),
+            g61_token_to_save: None,
             g61_laps: Vec::new(),
             g61_fast_laps: Vec::new(),
             overlay_cache: None,
@@ -524,16 +530,16 @@ impl StintDebriefApp {
         });
     }
 
-    fn spawn_g61_oauth_login(&mut self, ctx: egui::Context) {
-        let cid = g61_client_id();
+    fn spawn_g61_connect(&mut self, ctx: egui::Context) {
+        let token = self.g61_token_input.trim().to_string();
         self.loading = true;
         self.error = None;
         let (tx, rx) = mpsc::channel();
         self.pending_rx = Some(rx);
 
         thread::spawn(move || {
-            let res = match run_g61_oauth_pkce(&cid) {
-                Ok(token) => LoadResult::G61OAuthToken(token),
+            let res = match check_g61_token(&token) {
+                Ok(()) => LoadResult::G61Connected(token),
                 Err(msg) => LoadResult::Err(msg),
             };
             let _ = tx.send(res);
@@ -783,8 +789,11 @@ impl StintDebriefApp {
                             }
                         }
                     }
-                    LoadResult::G61OAuthToken(token) => {
-                        self.g61_token = token;
+                    LoadResult::G61Connected(token) => {
+                        self.g61_token_input.clear();
+                        self.g61_token = token.clone();
+                        self.settings_token = token.clone();
+                        self.g61_token_to_save = Some(token);
                         self.spawn_list_g61_laps(ctx.clone());
                     }
                     LoadResult::G61LapList(laps) => {
@@ -841,8 +850,16 @@ impl StintDebriefApp {
         self.render_ui_with(ctx, &mut |_| {});
     }
 
-    /// Uses the Garage 61 token from the settings, unless `GARAGE61_TOKEN`, a login or the
-    /// token field gave another one.
+    /// A token that was entered here and accepted by Garage 61, once.
+    pub fn take_g61_token_to_save(&mut self) -> Option<String> {
+        self.g61_token_to_save.take()
+    }
+
+    pub fn show_error(&mut self, message: String) {
+        self.error = Some(message);
+    }
+
+    /// Uses the Garage 61 token from the settings, unless `GARAGE61_TOKEN` gave another one.
     pub fn set_settings_token(&mut self, token: &str) {
         let token = token.trim();
         if self.g61_token.trim().is_empty() || self.g61_token == self.settings_token {
@@ -1130,21 +1147,24 @@ impl StintDebriefApp {
                 ui.add_enabled_ui(idle, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         if self.g61_token.trim().is_empty() {
-                            if ui
-                                .add(theme::primary_button("Sign in to Garage 61"))
-                                .clicked()
-                            {
-                                self.spawn_g61_oauth_login(ctx.clone());
+                            let field = ui.add(
+                                egui::TextEdit::singleline(&mut self.g61_token_input)
+                                    .password(true)
+                                    .hint_text("Personal access token")
+                                    .desired_width(180.0),
+                            );
+                            let entered =
+                                field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let typed = !self.g61_token_input.trim().is_empty();
+                            let connect = ui
+                                .add_enabled(typed, theme::primary_button("Connect"))
+                                .clicked();
+                            if typed && (connect || entered) {
+                                self.spawn_g61_connect(ctx.clone());
                             }
-                            let or = "or add a token in Settings";
-                            ui.label(RichText::new(or).color(INK_MUTED));
-                        } else {
-                            if ui.button("My recent laps").clicked() {
-                                self.spawn_list_g61_laps(ctx.clone());
-                            }
-                            if ui.button("Sign in again").clicked() {
-                                self.spawn_g61_oauth_login(ctx.clone());
-                            }
+                            ui.hyperlink_to("Get a token", G61_TOKEN_PAGE);
+                        } else if ui.button("My recent laps").clicked() {
+                            self.spawn_list_g61_laps(ctx.clone());
                         }
                         ui.separator();
                         ui.add(

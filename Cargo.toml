@@ -24,10 +24,8 @@ ureq = { version = "2.10", features = ["json"] }
 # Native windows. Only the OpenGL (glow) backend and default fonts: no wgpu.
 eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
 egui_plot = "0.31"
-base64 = "0.22"
 memmap2 = "0.9"
 notify = "8"
-rand = "0.9"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 self-replace = "1"
 sha2 = "0.10"
