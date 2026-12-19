@@ -146,7 +146,11 @@ fn turns_path(cache_dir: &Path, (car_id, track_id): (i32, i32)) -> PathBuf {
 pub fn load_turns(cache_dir: &Path, combo: (i32, i32)) -> Option<Vec<Corner>> {
     let text = std::fs::read_to_string(turns_path(cache_dir, combo)).ok()?;
     let turns: Vec<Corner> = serde_json::from_str(&text).ok()?;
-    (!turns.is_empty()).then_some(turns)
+    let on_track = turns
+        .iter()
+        .flat_map(|c| [c.start_pct, c.apex_pct, c.end_pct])
+        .all(|pct| (0.0..=1.0).contains(&pct));
+    (on_track && !turns.is_empty()).then_some(turns)
 }
 
 pub fn save_turns(cache_dir: &Path, combo: (i32, i32), turns: &[Corner]) {
@@ -505,6 +509,10 @@ impl CoachEngine {
             return;
         }
         let samples = std::mem::take(&mut self.lap_buf);
+        if self.turns.is_none() {
+            // The debrief may have saved them since the session started.
+            self.turns = self.saved_turns();
+        }
         match Reference::from_samples(
             samples,
             self.session_track_m,
@@ -527,10 +535,20 @@ impl CoachEngine {
                         }
                     });
                 }
-                self.turns.get_or_insert_with(|| r.corners.clone());
+                self.keep_turns(&r);
                 self.set_own_lap(r, lap_time_s);
             }
             Err(e) => eprintln!("[REF] own lap not usable: {e:#}"),
+        }
+    }
+
+    fn saved_turns(&self) -> Option<Vec<Corner>> {
+        load_turns(Path::new(&self.cfg.cache_dir), self.combo?)
+    }
+
+    fn keep_turns(&mut self, r: &Reference) {
+        if self.turns.is_none() && !r.corners.is_empty() {
+            self.turns = Some(r.corners.clone());
         }
     }
 
@@ -552,14 +570,16 @@ impl CoachEngine {
 
     /// Coach from the best lap saved earlier, until another reference is found.
     fn load_own_lap(&mut self) {
-        self.turns = self
-            .combo
-            .and_then(|c| load_turns(Path::new(&self.cfg.cache_dir), c));
+        self.turns = self.saved_turns();
         let Some(path) = self.own_lap_path().filter(|p| p.is_file()) else {
             return;
         };
         match Reference::load(&path, self.session_track_m, &self.cfg, self.turns.clone()) {
             Ok(r) => {
+                if let (None, Some(combo)) = (&self.turns, self.combo) {
+                    save_turns(Path::new(&self.cfg.cache_dir), combo, &r.corners);
+                }
+                self.keep_turns(&r);
                 let lap_time_s = r.lookup.lap_time_s;
                 self.set_own_lap(r, lap_time_s);
             }
@@ -1488,13 +1508,18 @@ mod tests {
                 first.tick(&live(s, n as f64 * lap_s + s.elapsed_s));
             }
         }
-        let saved = own_lap_path(dir.path(), (1, 2), false);
+        // Written after the lap itself.
+        let turns = turns_path(dir.path(), (1, 2));
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !saved.is_file() && Instant::now() < deadline {
+        while !turns.is_file() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
 
+        // A lap saved before the turns were kept.
+        std::fs::remove_file(&turns).unwrap();
         let mut next = engine();
+        assert_eq!(load_turns(dir.path(), (1, 2)), next.turns);
+        assert!(next.turns.is_some());
         let dry = next.own_best_s.expect("the saved lap");
         assert!((dry - first.own_best_s.unwrap()).abs() < 0.05);
         let mut frame = live(&lap[0], 0.0);
