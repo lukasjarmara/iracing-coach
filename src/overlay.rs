@@ -513,11 +513,10 @@ fn draw_hud(ui: &mut egui::Ui, s: &LiveState) {
 
         if let Some(nc) = &s.next_cue {
             // Filled from the first beat of the countdown.
-            let color = cue_color(nc.kind);
             let (fill, text) = if nc.time_s <= steps_for(nc.kind)[0].0 {
-                (color, Color32::BLACK)
+                (cue_color(nc.kind), Color32::BLACK)
             } else {
-                (Color32::from_rgb(0x24, 0x2B, 0x34), color)
+                (Color32::from_rgb(0x24, 0x2B, 0x34), Color32::from_gray(235))
             };
             egui::Frame::NONE
                 .fill(fill)

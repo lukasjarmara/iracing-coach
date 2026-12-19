@@ -55,8 +55,9 @@ enum LoadResult {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SortMode {
-    BiggestLoss,
     TrackOrder,
+    Median,
+    LapB,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -229,7 +230,7 @@ impl StintDebriefApp {
             zoomed: [0.0, f64::MAX],
             zoom_history: Vec::new(),
             wheel_zoomed_at: f64::NEG_INFINITY,
-            sort_mode: SortMode::BiggestLoss,
+            sort_mode: SortMode::Median,
             track_trace: TrackTraceMode::Pedals,
             charts: ChartSelection::default(),
             cursor_meters: None,
@@ -293,14 +294,14 @@ impl StintDebriefApp {
                 let mut gap: Vec<f32> = std::iter::zip(&b.elapsed_time, &c.a.elapsed_time)
                     .map(|(b, a)| b - a)
                     .collect();
-                let mut title = "Gap (s), above 0: B is behind".to_string();
+                let mut title = ("Gap (s)".to_string(), "above 0: B is behind");
                 // With a corner open the gap starts from zero there.
                 if let Some((pct, turn)) = gap_from.filter(|_| !gap.is_empty()) {
                     let zero = gap[(pct * (gap.len() - 1) as f64).round() as usize];
                     gap.iter_mut().for_each(|g| *g -= zero);
-                    title = format!("Gap from {turn} (s), above 0: B is slower");
+                    title = (format!("Gap from {turn} (s)"), "above 0: B is slower");
                 }
-                c.difference(ui, "p_gap", &title, 3, "s", 0.1, &gap);
+                c.difference(ui, "p_gap", (&title.0, title.1), 3, "s", 0.1, &gap);
             }
         }
         if show.speed {
@@ -316,22 +317,27 @@ impl StintDebriefApp {
         }
         if show.steering {
             let y = Y::AroundZero(45.0);
-            c.channel(ui, "p_steer", "Steering (°)", 104.0, 0, y, None, |l| {
-                &l.steering_deg
-            });
+            c.channel(
+                ui,
+                "p_steer",
+                ("Steering (°)", ""),
+                104.0,
+                0,
+                y,
+                None,
+                |l| &l.steering_deg,
+            );
         }
         if show.steer_force {
             let max = f64::from(analysis.meta.max_ffb_nm);
-            let (title, limit) = if analysis.meta.steer_force_estimated {
-                ("Steering force (N·m), estimated".to_string(), None)
+            let (note, limit) = if analysis.meta.steer_force_estimated {
+                ("estimated".to_string(), None)
             } else {
-                (
-                    format!("Steering force (N·m), dashed: max force {max:.0}"),
-                    Some(max),
-                )
+                (format!("dashed: max force {max:.0}"), Some(max))
             };
+            let title = ("Steering force (N·m)", note.as_str());
             let y = Y::AroundZero(10.0);
-            c.channel(ui, "p_force", &title, 104.0, 1, y, limit, |l| {
+            c.channel(ui, "p_force", title, 104.0, 1, y, limit, |l| {
                 &l.steer_force_nm
             });
         }
@@ -339,7 +345,7 @@ impl StintDebriefApp {
             c.gear(ui);
         }
         if show.balance && (has_balance(Some(c.a)) || has_balance(c.b)) {
-            let title = "Balance (°), + oversteer, − understeer";
+            let title = ("Balance (°)", "+ oversteer, − understeer");
             let y = Y::AroundZero(15.0);
             c.channel(ui, "p_balance", title, 90.0, 0, y, None, |l| {
                 l.balance_deg.as_deref().unwrap_or(&[])
@@ -347,20 +353,29 @@ impl StintDebriefApp {
         }
         if show.yaw_rate {
             let y = Y::AroundZero(20.0);
-            c.channel(ui, "p_yaw", "Yaw rate (°/s)", 86.0, 0, y, None, |l| {
-                &l.yaw_rate_deg_s
-            });
+            c.channel(
+                ui,
+                "p_yaw",
+                ("Yaw rate (°/s)", ""),
+                86.0,
+                0,
+                y,
+                None,
+                |l| &l.yaw_rate_deg_s,
+            );
         }
         if show.lat_g {
             let y = Y::AroundZero(1.0);
-            c.channel(ui, "p_latg", "Lateral g", 86.0, 2, y, None, |l| &l.lat_g);
+            c.channel(ui, "p_latg", ("Lateral g", ""), 86.0, 2, y, None, |l| {
+                &l.lat_g
+            });
         }
         if show.rotation {
             let y = Y::AroundZero(45.0);
             c.channel(
                 ui,
                 "p_rotation",
-                "Rotation (°/s²)",
+                ("Rotation (°/s²)", ""),
                 86.0,
                 0,
                 y,
@@ -371,7 +386,7 @@ impl StintDebriefApp {
         if show.line {
             if let Some(off) = c.b.and_then(|b| line_offset(c.a, b)) {
                 let off: Vec<f32> = off.iter().map(|m| *m as f32).collect();
-                let title = "Line (m), above 0: B is left of A";
+                let title = ("Line (m)", "above 0: B is left of A");
                 c.difference(ui, "p_line", title, 1, "m", 1.0, &off);
             }
         }
@@ -1247,13 +1262,12 @@ impl StintDebriefApp {
         let modal = popup.show(ctx, |ui| {
             ui.set_width((screen.x - 60.0).min(640.0));
             ui.horizontal(|ui| {
-                let title = match self.g61_fast_laps.first() {
-                    _ if !connected => "Connect to Garage 61".to_string(),
-                    Some(lap) => format!(
-                        "Each driver's fastest lap: {}, {}",
-                        lap.track_name, lap.car_name
-                    ),
-                    None => "My recent laps".to_string(),
+                let title = if !connected {
+                    "Connect to Garage 61"
+                } else if self.g61_fast_laps.is_empty() {
+                    "My recent laps"
+                } else {
+                    "Each driver's fastest lap"
                 };
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = ui.button("Close").clicked();
@@ -1294,10 +1308,9 @@ impl StintDebriefApp {
                                 fastest || (a.track_id, a.car_id) == (b.track_id, b.car_id)
                             };
                             for (i, group) in laps.chunk_by(same).enumerate() {
-                                if !fastest {
-                                    ui.add_space(if i > 0 { 12.0 } else { 0.0 });
-                                    g61_group_heading(ui, &group[0], &mut fast_combo);
-                                }
+                                ui.add_space(if i > 0 { 12.0 } else { 0.0 });
+                                let others = (!fastest).then_some(&mut fast_combo);
+                                g61_group_heading(ui, &group[0], others);
                                 for lap in group {
                                     g61_lap_row(ui, lap, fastest, can_set_a, &mut fetch);
                                 }
@@ -1710,9 +1723,9 @@ impl StintDebriefApp {
         let map_w = (w * 0.27).clamp(230.0, 360.0);
         let side_by_side = w >= SIDE_BY_SIDE;
         let h = if fill {
-            (ui.available_height() * 0.28).clamp(226.0, 270.0)
+            (ui.available_height() * 0.28).clamp(242.0, 270.0)
         } else if side_by_side {
-            226.0
+            242.0
         } else {
             205.0
         };
@@ -1837,38 +1850,85 @@ impl StintDebriefApp {
         let laps = compared_laps(analysis);
         let b = b.filter(|b| b.lap_number != a.lap_number);
         ui.horizontal(|ui| {
+            // As high as the buttons beside it, so the panels' first rows line up.
+            ui.set_height(ui.spacing().interact_size.y);
             ui.label(RichText::new("Corner losses").size(15.0).strong())
                 .on_hover_text(format!("Your {laps} laps against lap A"));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.selectable_value(&mut self.sort_mode, SortMode::TrackOrder, "Track order");
-                ui.selectable_value(&mut self.sort_mode, SortMode::BiggestLoss, "Biggest");
-            });
         });
 
-        let mut sorted = self.cached_segments.clone();
+        // Each corner with what lap B loses there.
+        let mut sorted: Vec<(CornerSegment, f64)> = self
+            .cached_segments
+            .iter()
+            .map(|seg| {
+                let lost = b.map_or(0.0, |b| {
+                    let c = compare_corner(a, b, &self.cached_segments, seg, track_len);
+                    c.entry_sec + c.exit_sec
+                });
+                (seg.clone(), lost)
+            })
+            .collect();
+        if b.is_none() && self.sort_mode == SortMode::LapB {
+            self.sort_mode = SortMode::Median;
+        }
         match self.sort_mode {
-            SortMode::BiggestLoss => {
-                sorted.sort_by(|a, b| b.median_loss_sec.total_cmp(&a.median_loss_sec))
+            SortMode::TrackOrder => sorted.sort_by_key(|(s, _)| s.index),
+            SortMode::Median => {
+                sorted.sort_by(|(a, _), (b, _)| b.median_loss_sec.total_cmp(&a.median_loss_sec))
             }
-            SortMode::TrackOrder => sorted.sort_by_key(|s| s.index),
+            SortMode::LapB => sorted.sort_by(|(_, a), (_, b)| b.total_cmp(a)),
         }
 
         let w = ui.available_width();
         let cols = [0.46, 0.7].map(|f| w * f);
         let last = w - 6.0;
-        let mut head = vec![
-            Cell::head(6.0, "Turn", INK_MUTED),
-            Cell::head(cols[0], "Median vs A", INK_MUTED).right(),
-            Cell::head(last, "Laps slower", INK_MUTED).right(),
-        ];
-        if b.is_some() {
-            head.push(Cell::head(cols[1], "Lap B", COMP_ORANGE).right());
+        let slower = [Cell::head(last, "Laps slower", INK_MUTED).right()];
+        let head = table_row(ui, None, &slower)
+            .on_hover_text(format!(
+                "How many {laps} laps lose more than 0.04 s to lap A"
+            ))
+            .rect;
+        let median = format!("Time lost to lap A in a typical {laps} lap");
+        for (mode, name, from, to, hint) in [
+            (SortMode::TrackOrder, "Turn", 0.0, 60.0, "In track order"),
+            (SortMode::Median, "Median vs A", 70.0, cols[0], &median),
+            (
+                SortMode::LapB,
+                "Lap B",
+                cols[0] + 12.0,
+                cols[1],
+                "Time lap B loses to lap A",
+            ),
+        ] {
+            if mode == SortMode::LapB && b.is_none() {
+                continue;
+            }
+            let x = head.left();
+            let area = egui::Rect::from_x_y_ranges(x + from..=x + to, head.y_range());
+            let resp = ui.interact(area, ui.id().with(name), egui::Sense::click());
+            let sorted_by = self.sort_mode == mode;
+            resp.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Button, true, sorted_by, name)
+            });
+            let color = if sorted_by || resp.hovered() || resp.has_focus() {
+                INK_COLOR
+            } else {
+                INK_MUTED
+            };
+            let arrow = if sorted_by { "⏷" } else { "" };
+            let (at, align, text) = if mode == SortMode::TrackOrder {
+                let at = area.left_center() + Vec2::new(6.0, 0.0);
+                (at, egui::Align2::LEFT_CENTER, format!("{name} {arrow}"))
+            } else {
+                let at = area.right_center();
+                (at, egui::Align2::RIGHT_CENTER, format!("{arrow} {name}"))
+            };
+            let font = FontId::proportional(12.0);
+            ui.painter().text(at, align, text, font, color);
+            if resp.on_hover_text(hint).clicked() {
+                self.sort_mode = mode;
+            }
         }
-        table_row(ui, None, &head).on_hover_text(format!(
-            "Median vs A: time lost to lap A in a typical {laps} lap\n\
-             Lap B: what lap B loses there\n\
-             Laps slower: how many {laps} laps lose more than 0.04 s there"
-        ));
 
         let found = analysis.lockups.as_deref().unwrap_or(&[]);
         let below = found.len().min(3) as f32 * ROW_H;
@@ -1876,7 +1936,7 @@ impl StintDebriefApp {
             .id_salt("corner_losses")
             .max_height((ui.available_height() - below - 6.0).max(60.0))
             .show(ui, |ui| {
-                for seg in &sorted {
+                for (seg, lost) in &sorted {
                     let laps = format!("{}/{}", seg.recurrence_count, seg.clean_lap_count);
                     let mut row = vec![
                         Cell::text(6.0, &seg.label),
@@ -1887,11 +1947,9 @@ impl StintDebriefApp {
                         ),
                         Cell::number(last, &laps, INK_COLOR),
                     ];
-                    if let Some(b) = b {
-                        let c = compare_corner(a, b, &self.cached_segments, seg, track_len);
-                        let lost = c.entry_sec + c.exit_sec;
-                        let text = format_delta(Some(lost), 3);
-                        row.push(Cell::number(cols[1], &text, loss_color(lost, 0.04)));
+                    if b.is_some() {
+                        let text = format_delta(Some(*lost), 3);
+                        row.push(Cell::number(cols[1], &text, loss_color(*lost, 0.04)));
                     }
                     let is_shown = shown.is_some_and(|s| s.id == seg.id);
                     if table_row(ui, Some((&seg.label, is_shown)), &row).clicked() {
@@ -1973,7 +2031,11 @@ impl StintDebriefApp {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let open = self.active_segment_id.as_ref() == Some(&seg.id);
-                let text = if open { "Full lap" } else { "Zoom in" };
+                let text = if open {
+                    "Full lap".to_string()
+                } else {
+                    format!("Zoom to {}", seg.label)
+                };
                 if ui.button(text).clicked() {
                     self.toggle_corner(seg, track_len);
                 }
@@ -2004,9 +2066,9 @@ impl StintDebriefApp {
                 let mut facts = corner_facts(&c);
                 let varies: Vec<String> = [
                     seg.brake_point_spread_meters
-                        .map(|m| format!("braking ± {m:.1} m")),
+                        .map(|m| format!("braking ± {m:.0} m")),
                     (seg.clean_lap_count > 1)
-                        .then(|| format!("slowest point by {:.1} km/h", seg.apex_speed_spread_kph)),
+                        .then(|| format!("slowest point by {:.0} km/h", seg.apex_speed_spread_kph)),
                 ]
                 .into_iter()
                 .flatten()
@@ -2017,7 +2079,7 @@ impl StintDebriefApp {
                 let row = |ui: &mut egui::Ui, what: &str, value: &mut dyn FnMut(&mut egui::Ui)| {
                     ui.horizontal_top(|ui| {
                         let name = ui.label(RichText::new(what).color(INK_MUTED));
-                        ui.add_space(112.0 - name.rect.width());
+                        ui.add_space(104.0 - name.rect.width());
                         value(ui);
                     });
                 };
@@ -2374,18 +2436,21 @@ fn table_row(ui: &mut egui::Ui, pick: Option<(&str, bool)>, cells: &[Cell]) -> e
     resp
 }
 
-/// The track and car of the laps below it.
-fn g61_group_heading(ui: &mut egui::Ui, lap: &G61LapSummary, fast_combo: &mut Option<(i64, i64)>) {
+/// The track and car of the laps below it, with a button for other drivers' laps there.
+fn g61_group_heading(
+    ui: &mut egui::Ui,
+    lap: &G61LapSummary,
+    others: Option<&mut Option<(i64, i64)>>,
+) {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if lap.track_id > 0
-                && lap.car_id > 0
-                && ui
+            if let Some(combo) = others.filter(|_| lap.track_id > 0 && lap.car_id > 0) {
+                let button = ui
                     .button("Fastest laps")
-                    .on_hover_text("Each driver's fastest lap with this car and track")
-                    .clicked()
-            {
-                *fast_combo = Some((lap.track_id, lap.car_id));
+                    .on_hover_text("Each driver's fastest lap with this car and track");
+                if button.clicked() {
+                    *combo = Some((lap.track_id, lap.car_id));
+                }
             }
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 let track = format!("{} {}", lap.track_name, lap.track_variant);
