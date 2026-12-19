@@ -16,7 +16,7 @@ Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so o
 - **Values sit next to each chart's name**, A and B always in the same place, and one line marks the cursor through all the charts. The part of the lap that belongs to the open corner is highlighted.
 - **Gap is on from the start** and uses the whole height of its chart. **Default** brings back gap, speed, pedals and steering.
 - **Sort the corner losses** by track order, by your median against lap A, or by lap B: click the column's header.
-- **Corners open from the map too.** **Zoom to T7** and **Full lap** say what they do. The corner panel also shows how much your braking point and minimum speed vary from lap to lap, and links to your fastest lap there when it beat both A and B.
+- **Corners open from the map too.** **Zoom to T7** and **Full lap** say what they do. The corner panel also shows how much your braking point and minimum speed vary from lap to lap, and links to your fastest clean lap there when it beat A and isn't already B.
 - **Lap times.** Point at a lap for its exact time. The line breaks where a lap is missing.
 - **Garage 61.** The popup is smaller, with your laps and the fastest ones in groups. When Garage 61 does not let your token open a lap, it says so instead of asking for a new token.
 - **The debrief says which lap the in-car overlay uses**, also when it is the CSV from **Settings**. You can now browse for that CSV.
