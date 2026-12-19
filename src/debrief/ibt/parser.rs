@@ -314,6 +314,7 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
     let vh_inc = get_vh("PlayerCarMyIncidentCount");
     let vh_surface = get_vh("PlayerTrackSurface");
     let vh_fuel = get_vh("FuelLevel");
+    let vh_track_temp = get_vh("TrackTempCrew").or(get_vh("TrackTemp"));
     let vh_lat = get_vh("Lat");
     let vh_lon = get_vh("Lon");
     let vh_session_num = get_vh("SessionNum");
@@ -343,6 +344,7 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
     let mut incident_count = Vec::with_capacity(record_count);
     let mut track_surface = Vec::with_capacity(record_count);
     let mut fuel_level = Vec::with_capacity(record_count);
+    let mut track_temp_c = vh_track_temp.map(|_| Vec::with_capacity(record_count));
     let mut session_num = Vec::with_capacity(record_count);
     let mut tow_time = Vec::with_capacity(record_count);
     let mut steer_torque_nm = vh_steer_torque.map(|_| Vec::with_capacity(record_count));
@@ -383,6 +385,9 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
         on_pit_road.push(vh_pit.map_or(0, |v| u8::from(read_var_f64(row, v) != 0.0)));
         incident_count.push(vh_inc.map_or(0, |v| read_var_f64(row, v) as i32));
         track_surface.push(vh_surface.map_or(3, |v| read_var_f64(row, v) as i32));
+        if let (Some(out), Some(v)) = (track_temp_c.as_mut(), vh_track_temp) {
+            out.push(read_var_f64(row, v) as f32);
+        }
         fuel_level.push(vh_fuel.map_or(0.0, |v| read_var_f64(row, v) as f32));
         session_num.push(vh_session_num.map_or(0, |v| read_var_f64(row, v) as i32));
         tow_time.push(vh_tow.map_or(0.0, |v| read_var_f64(row, v) as f32));
@@ -494,6 +499,7 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
         incident_count,
         track_surface,
         fuel_level,
+        track_temp_c,
         session_num,
         tow_time,
         steer_torque_nm,

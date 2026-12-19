@@ -11,6 +11,14 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.7.0
+
+- **Track temperature and fuel for both laps** under *B vs A*, and next to each lap in the Garage 61 list, so you see when a gap is partly the conditions.
+- **ABS on the brake trace.** The parts where ABS was working are amber in the debrief too.
+- **The gap chart fits what you zoomed into** and has a scale. The steering chart has one as well.
+- **Braking points belong to the right corner.** A brake dab earlier on the straight could count as the braking point, so the corner panel sometimes said you braked hundreds of meters earlier or later. *Brake ±m* showed ±0.0 when you were already braking where the corner began; it now measures the real spread.
+- **Fixes.** A Garage 61 file that starts just before the line or runs past it can be opened and overlaid. A damaged file shows an error instead of loading forever.
+
 ## What's new in 0.6.0
 
 - **Time won or lost in each corner, live.** After every corner the overlay shows e.g. `T4 +0.12s` for 4 s. Your brake trace turns amber while ABS is working.

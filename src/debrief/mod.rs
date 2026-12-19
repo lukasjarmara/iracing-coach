@@ -328,6 +328,18 @@ mod tests {
         let ref_num = overlay_g61_reference_lap(&mut debrief, &lap3_csv)
             .expect("G61 reference overlay should succeed");
         assert_eq!(ref_num, G61_LAP);
+        // One row before the line and one after the next: the same lap.
+        let lines: Vec<&str> = lap3_csv.lines().collect();
+        let mut over = vec![lines[0], lines[lines.len() - 2], lines[1]];
+        over.extend(&lines[2..]);
+        over.push(lines[2]);
+        let time = |d: &crate::debrief::ibt::types::DebriefAnalysis| {
+            let l = d.laps.iter().find(|l| l.lap_number == G61_LAP).unwrap();
+            l.lap_time_sec
+        };
+        let expected = time(&debrief);
+        overlay_g61_reference_lap(&mut debrief, &over.join("\n")).unwrap();
+        assert!((time(&debrief) - expected).abs() < 0.05);
         let cut = lap3_csv.lines().count() * 96 / 100;
         let cut: Vec<&str> = lap3_csv.lines().take(cut).collect();
         assert!(overlay_g61_reference_lap(&mut debrief, &cut.join("\n")).is_err());
@@ -688,6 +700,8 @@ mod tests {
             car_id: 1,
             driver_name: String::new(),
             can_view_telemetry: vis,
+            track_temp_c: None,
+            fuel_liters: None,
         };
         let fast = fastest_with_telemetry(
             vec![
