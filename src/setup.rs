@@ -138,10 +138,7 @@ impl eframe::App for Setup {
                 }
                 ui.horizontal(|ui| {
                     let size = egui::vec2(90.0, 30.0);
-                    if ui
-                        .add(theme::primary_button("Save").min_size(size))
-                        .clicked()
-                    {
+                    if ui.add(theme::primary_button("Save", size)).clicked() {
                         match self.save_settings() {
                             Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
                             Err(error) => self.error = Some(format!("{error:#}")),
@@ -174,8 +171,11 @@ impl Setup {
         };
 
         title(ui, "Beeps and overlay");
-        ui.checkbox(&mut self.enable_beeps, "Countdown beeps");
-        ui.checkbox(&mut self.show_reference, "Show the reference lap");
+        ui.add(theme::checkbox(&mut self.enable_beeps, "Countdown beeps"));
+        ui.add(theme::checkbox(
+            &mut self.show_reference,
+            "Show the reference lap",
+        ));
         ui.indent("reference", |ui| {
             hint(
                 ui,
@@ -184,7 +184,7 @@ impl Setup {
                  heard them.",
             );
         });
-        ui.checkbox(&mut self.smooth, "Redraw at 60 fps")
+        ui.add(theme::checkbox(&mut self.smooth, "Redraw at 60 fps"))
             .on_hover_text("Matches iRacing's 60 Hz telemetry. Off redraws at 30 fps.");
         ui.add_space(18.0);
 
@@ -201,10 +201,10 @@ impl Setup {
         hint(ui, "Downloads reference laps for your car and track.");
         ui.add_space(10.0);
         let label = ui.label("Your own CSV");
-        ui.add(
+        theme::text_field(
+            ui,
             egui::TextEdit::singleline(&mut self.reference_csv)
                 .hint_text("Path to a lap exported from Garage 61")
-                .margin(FIELD_MARGIN)
                 .desired_width(f32::INFINITY),
         )
         .labelled_by(label.id);
@@ -224,8 +224,6 @@ impl Setup {
     }
 }
 
-const FIELD_MARGIN: egui::Margin = egui::Margin::symmetric(8, 6);
-
 fn secret_field(ui: &mut egui::Ui, name: &str, (link, url): (&str, &str), value: &mut String) {
     let label = ui.horizontal(|ui| {
         let label = ui.label(name);
@@ -234,10 +232,10 @@ fn secret_field(ui: &mut egui::Ui, name: &str, (link, url): (&str, &str), value:
         });
         label.id
     });
-    ui.add(
+    theme::text_field(
+        ui,
         egui::TextEdit::singleline(value)
             .password(true)
-            .margin(FIELD_MARGIN)
             .desired_width(f32::INFINITY),
     )
     .labelled_by(label.inner);

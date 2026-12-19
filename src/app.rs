@@ -4,7 +4,7 @@
 use crate::config::Config;
 use crate::debrief::ui::StintDebriefApp;
 use crate::supervisor::{CoachState, Supervisor};
-use crate::theme::{BRAKE_RED, GAIN_GREEN, INK_MUTED};
+use crate::theme::{self, BRAKE_RED, GAIN_GREEN, INK_MUTED};
 use crate::update::{self, Release};
 use eframe::egui::{self, RichText};
 use std::path::{Path, PathBuf};
@@ -192,7 +192,10 @@ impl Shell {
                 ui.separator();
             }
             let mut on = self.coach.enabled();
-            if ui.checkbox(&mut on, "Run with iRacing").changed() {
+            if ui
+                .add(theme::checkbox(&mut on, "Run with iRacing"))
+                .changed()
+            {
                 self.coach.set_enabled(on);
             }
             if matches!(state, CoachState::Running | CoachState::Exited(_))

@@ -1020,6 +1020,7 @@ impl StintDebriefApp {
             .show(ctx, |ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.set_height(28.0);
+                    theme::quiet_buttons(ui);
                     app_bar(ui);
                     // Without a recording the start screen has these.
                     if self.session.is_some() {
@@ -1137,21 +1138,24 @@ impl StintDebriefApp {
             ui.label(RichText::new("Open a recording").size(24.0).strong());
             ui.add_space(14.0);
             if ui
-                .add(theme::primary_button("Choose .ibt or .csv").min_size(Vec2::new(220.0, 36.0)))
+                .add(theme::primary_button(
+                    "Choose .ibt or .csv",
+                    Vec2::new(220.0, 36.0),
+                ))
                 .clicked()
             {
                 self.pick_recording(ctx);
             }
             ui.add_space(6.0);
             if ui
-                .add(egui::Button::new("Garage 61 laps").min_size(Vec2::new(220.0, 30.0)))
+                .add(egui::Button::new("Garage 61 laps").min_size(Vec2::new(220.0, 36.0)))
                 .clicked()
             {
                 self.open_g61(ctx);
             }
             ui.add_space(6.0);
             if ui
-                .add(egui::Button::new("Sample recording").min_size(Vec2::new(220.0, 30.0)))
+                .add(egui::Button::new("Sample recording").min_size(Vec2::new(220.0, 36.0)))
                 .clicked()
             {
                 self.spawn_load_sample(ctx.clone());
@@ -1188,8 +1192,7 @@ impl StintDebriefApp {
             if ui
                 .add_enabled(
                     !self.loading,
-                    theme::primary_button("Choose another recording")
-                        .min_size(Vec2::new(220.0, 36.0)),
+                    theme::primary_button("Choose another recording", Vec2::new(220.0, 36.0)),
                 )
                 .clicked()
             {
@@ -1280,7 +1283,8 @@ impl StintDebriefApp {
                         });
                 } else {
                     ui.horizontal(|ui| {
-                        let field = ui.add(
+                        let field = theme::text_field(
+                            ui,
                             egui::TextEdit::singleline(&mut self.g61_token_input)
                                 .password(true)
                                 .hint_text("Personal access token")
@@ -1290,7 +1294,7 @@ impl StintDebriefApp {
                             field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let typed = !self.g61_token_input.trim().is_empty();
                         let connect = ui
-                            .add_enabled(typed, theme::primary_button("Connect"))
+                            .add_enabled(typed, theme::primary_button("Connect", Vec2::ZERO))
                             .clicked();
                         if typed && (connect || entered) {
                             self.spawn_g61_connect(ctx.clone());
@@ -1530,16 +1534,16 @@ impl StintDebriefApp {
             .num_columns(2)
             .spacing(Vec2::new(10.0, 2.0))
             .show(ui, |ui| {
-                ui.checkbox(&mut c.speed, "Speed");
-                ui.checkbox(&mut c.pedals, "Pedals");
+                ui.add(theme::checkbox(&mut c.speed, "Speed"));
+                ui.add(theme::checkbox(&mut c.pedals, "Pedals"));
                 ui.end_row();
-                ui.checkbox(&mut c.steering, "Steering");
-                ui.checkbox(&mut c.steer_force, "Steering force");
+                ui.add(theme::checkbox(&mut c.steering, "Steering"));
+                ui.add(theme::checkbox(&mut c.steer_force, "Steering force"));
                 ui.end_row();
-                ui.checkbox(&mut c.gear, "Gear");
+                ui.add(theme::checkbox(&mut c.gear, "Gear"));
                 ui.add_enabled(
                     has_balance(Some(lap_a)) || has_balance(lap_b),
-                    egui::Checkbox::new(&mut c.balance, "Balance"),
+                    theme::checkbox(&mut c.balance, "Balance"),
                 )
                 .on_hover_text(
                     "Steering compared with what this car needs there, in degrees.\n\
@@ -1547,19 +1551,16 @@ impl StintDebriefApp {
                 )
                 .on_disabled_hover_text(NO_BALANCE);
                 ui.end_row();
-                ui.checkbox(&mut c.yaw_rate, "Yaw rate");
-                ui.checkbox(&mut c.lat_g, "Lateral g");
+                ui.add(theme::checkbox(&mut c.yaw_rate, "Yaw rate"));
+                ui.add(theme::checkbox(&mut c.lat_g, "Lateral g"));
                 ui.end_row();
-                ui.checkbox(&mut c.rotation, "Rotation");
-                ui.add_enabled(
-                    lap_b.is_some(),
-                    egui::Checkbox::new(&mut c.gap, "Gap (B − A)"),
-                )
-                .on_disabled_hover_text("Needs two laps");
+                ui.add(theme::checkbox(&mut c.rotation, "Rotation"));
+                ui.add_enabled(lap_b.is_some(), theme::checkbox(&mut c.gap, "Gap (B − A)"))
+                    .on_disabled_hover_text("Needs two laps");
                 ui.end_row();
                 ui.add_enabled(
                     lap_b.is_some_and(|l| l.pos.is_some()) && lap_a.pos.is_some(),
-                    egui::Checkbox::new(&mut c.line, "Line (B − A)"),
+                    theme::checkbox(&mut c.line, "Line (B − A)"),
                 )
                 .on_hover_text(
                     "Meters between the two laps' lines.\n\
@@ -1567,7 +1568,7 @@ impl StintDebriefApp {
                 )
                 .on_disabled_hover_text("Needs two laps with GPS position");
                 let mut split = !c.pedals_combined;
-                ui.add_enabled(c.pedals, egui::Checkbox::new(&mut split, "Split pedals"))
+                ui.add_enabled(c.pedals, theme::checkbox(&mut split, "Split pedals"))
                     .on_hover_text("Throttle and brake in separate charts");
                 c.pedals_combined = !split;
                 ui.end_row();
@@ -2293,7 +2294,7 @@ fn table_row(ui: &mut egui::Ui, pick: Option<(&str, bool)>, cells: &[Cell]) -> e
         let fill = if selected {
             Some(ui.visuals().selection.bg_fill)
         } else if resp.hovered() || resp.has_focus() {
-            Some(ui.visuals().widgets.hovered.weak_bg_fill)
+            Some(ui.visuals().widgets.inactive.weak_bg_fill)
         } else {
             None
         };
@@ -2339,9 +2340,14 @@ fn g61_lap_row(
         if fastest {
             return;
         }
+        // One filled button per lap.
+        if can_set_a {
+            theme::quiet_buttons(ui);
+        }
         if ui.button("Open lap").clicked() {
             *fetch = Some((lap.id.clone(), false));
         }
+        theme::quiet_buttons(ui);
         if lap.track_id > 0 && lap.car_id > 0 && ui.button("Fastest laps").clicked() {
             *fast_combo = Some((lap.track_id, lap.car_id));
         }
