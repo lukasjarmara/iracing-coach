@@ -185,7 +185,8 @@ impl Supervisor {
             kill(&mut g.child);
             return false;
         }
-        if !g.enabled {
+        // Switched off, a window still has to notice iRacing closing to let go of the coach.
+        if !g.enabled && g.claim.is_none() {
             return true;
         }
         if let Some(child) = g.child.as_mut() {
@@ -205,7 +206,7 @@ impl Supervisor {
                 }
             }
         }
-        if !self.config.exists() {
+        if g.enabled && !self.config.exists() {
             kill(&mut g.child);
             g.state = CoachState::NeedsSetup;
             return true;
@@ -216,8 +217,8 @@ impl Supervisor {
         drop(g);
         let sim = irsdk::sim_connected();
         let mut g = self.lock();
-        if !g.enabled || g.shutdown {
-            return !g.shutdown;
+        if g.shutdown {
+            return false;
         }
         if sim {
             g.sim_last_seen = Some(now);
@@ -231,20 +232,27 @@ impl Supervisor {
             g.claim = None;
             g.hold = false;
             g.failures = 0;
-            g.state = CoachState::WaitingForSim;
-        } else if g.child.is_none() && sim && !g.hold {
-            if g.claim.is_none() {
-                match claim(&self.config.with_file_name("coach.lock")) {
-                    Ok(file) => g.claim = Some(file),
-                    // ERROR_SHARING_VIOLATION
-                    Err(e) if cfg!(windows) && e.raw_os_error() == Some(32) => {
-                        g.state = CoachState::Elsewhere;
-                        return true;
-                    }
-                    Err(e) => eprintln!("[coach] could not lock: {e}"),
-                }
+            if g.enabled {
+                g.state = CoachState::WaitingForSim;
             }
-            match self.spawn_coach() {
+        } else if g.enabled && g.child.is_none() && sim && !g.hold {
+            let claimed = match g.claim.take() {
+                Some(file) => Ok(file),
+                None => claim(&self.config.with_file_name("coach.lock")),
+            };
+            let started = match claimed {
+                Ok(file) => {
+                    g.claim = Some(file);
+                    self.spawn_coach()
+                }
+                // ERROR_SHARING_VIOLATION
+                Err(e) if cfg!(windows) && e.raw_os_error() == Some(32) => {
+                    g.state = CoachState::Elsewhere;
+                    return true;
+                }
+                Err(e) => Err(e),
+            };
+            match started {
                 Ok(child) => {
                     g.child = Some(child);
                     g.state = CoachState::Running;
