@@ -1047,6 +1047,8 @@ pub struct CornerCompare {
     pub brake_m: Option<f64>,
     pub throttle_m: Option<f64>,
     pub min_speed_kph: f64,
+    /// Where the window ends.
+    pub exit_speed_kph: f64,
     /// Gear at the slowest point, A then B.
     pub gear: (i8, i8),
     /// Meters B is wider (nearer the outside) than A on entry, at the apex and on exit.
@@ -1108,6 +1110,7 @@ pub fn compare_corner(
             rises_through(&b.throttle_pct, slow_b, end, 55.0),
         ),
         min_speed_kph: f64::from(b.speed_kph[slow_b] - a.speed_kph[slow_a]),
+        exit_speed_kph: f64::from(b.speed_kph[end] - a.speed_kph[end]),
         gear: (a.gear[slow_a], b.gear[slow_b]),
         wider_m: line_offset(a, b).zip(a.pos.as_ref()).map(|(left, p)| {
             let chord = |i: usize, j: usize| {

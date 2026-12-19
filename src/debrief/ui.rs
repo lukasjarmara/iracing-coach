@@ -2836,30 +2836,29 @@ fn lap_conditions(lap: &G61LapSummary) -> String {
 /// B against A: where the time went, then what was done differently.
 fn corner_lines(c: &CornerCompare) -> Vec<String> {
     let t = |v: f64| format_delta(Some(v), 2);
-    let shift = |what: &str, m: Option<f64>| match m.map(|m| m.round()) {
-        None => String::new(),
+    let shift = |what: &str, m: Option<f64>| match m?.round() {
         // One chart point is 3-7 m on most tracks; less than that isn't a difference.
-        Some(m) if m.abs() < 5.0 => format!("{what} same point · "),
-        Some(m) => format!(
-            "{what} {:.0} m {} · ",
+        m if m.abs() < 5.0 => Some(format!("{what} same point")),
+        m => Some(format!(
+            "{what} {:.0} m {}",
             m.abs(),
             if m > 0.0 { "later" } else { "earlier" }
-        ),
+        )),
     };
-    let mut lines = vec![
-        format!(
-            "B − A: entry {} · exit {} · straight after {}",
-            t(c.entry_sec),
-            t(c.exit_sec),
-            t(c.straight_sec)
-        ),
-        format!(
-            "{}{}min speed {:+.1} km/h",
-            shift("Brake", c.brake_m),
-            shift("Throttle", c.throttle_m),
-            c.min_speed_kph
-        ),
-    ];
+    let mut lines = vec![format!(
+        "B − A: entry {} · exit {} · straight after {}",
+        t(c.entry_sec),
+        t(c.exit_sec),
+        t(c.straight_sec)
+    )];
+    let pedals = [shift("Brake", c.brake_m), shift("Throttle", c.throttle_m)];
+    if pedals.iter().any(Option::is_some) {
+        lines.push(pedals.into_iter().flatten().collect::<Vec<_>>().join(" · "));
+    }
+    lines.push(format!(
+        "Speed: min {:+.1} · exit {:+.1} km/h",
+        c.min_speed_kph, c.exit_speed_kph
+    ));
     if let Some(wider) = c.wider_m {
         let [entry, apex, exit] = wider.map(|m| match m {
             m if m.abs() < 0.3 => "same".to_string(),

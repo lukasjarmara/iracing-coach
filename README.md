@@ -11,6 +11,10 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.12.0
+
+- **Exit speed in the corner panel.** Next to the minimum speed, e.g. `Speed: min -8.2 · exit -8.6 km/h`. In 44 corners from real stints it said more about the time through the corner and the straight after it than any other number we checked.
+
 ## What's new in 0.11.0
 
 - **Your best lap is kept for next time.** Without a Garage 61 or chosen lap, the coach now starts from your best lap of earlier sessions, so beeps and delta work from the first corner. Dry and wet laps are kept apart, and the coach switches when iRacing declares the track wet or dry.
