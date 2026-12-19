@@ -130,6 +130,8 @@ impl Supervisor {
         let mut g = self.lock();
         g.shutdown = true;
         kill(&mut g.child);
+        // An updated app starts before this one is gone.
+        g.claim = None;
     }
 
     pub fn config_path(&self) -> &Path {
