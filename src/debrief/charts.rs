@@ -692,7 +692,8 @@ fn symmetric_marks(input: egui_plot::GridInput) -> Vec<egui_plot::GridMark> {
         return Vec::new();
     }
     let decade = 10f64.powf(top.log10().floor());
-    let step = [5.0, 2.0, 1.0]
+    // Close enough together that the labels never end up too near zero to be drawn.
+    let step = [8.0, 6.0, 5.0, 4.0, 3.0, 2.0, 1.5, 1.0]
         .into_iter()
         .map(|m| m * decade)
         .find(|s| *s <= top)
