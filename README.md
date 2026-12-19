@@ -11,6 +11,10 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.15.0
+
+- **New recordings are found when OneDrive has your Documents folder.** The app only looked in `Documents` under your user folder, so nothing opened by itself after a stint. It also starts before your first recording now, when iRacing has not made the `telemetry` folder yet.
+
 ## What's new in 0.14.0
 
 - **A Garage 61 lap from another track or car can't become your reference.** A lap from another track or layout is refused, judged by its position. A lap from another car can still be compared, but **Use lap A** stays off.

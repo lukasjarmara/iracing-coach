@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,7 +42,7 @@ impl IbtFolderWatcher {
         .map_err(|e| format!("Failed to initialize OS file watcher: {}", e))?;
 
         watcher
-            .watch(&dir, RecursiveMode::NonRecursive)
+            .watch(&dir, RecursiveMode::Recursive)
             .map_err(|e| format!("Failed to watch {}: {}", dir.display(), e))?;
 
         // Debounce thread: waits until an .ibt file stops growing for 1.5s (iRacing closed/flushed it)
@@ -98,14 +98,60 @@ impl IbtFolderWatcher {
     }
 
     pub fn default_iracing_telemetry_dir() -> Option<PathBuf> {
-        let home = std::env::var_os("USERPROFILE")
-            .or_else(|| std::env::var_os("HOME"))
-            .map(PathBuf::from)?;
-        let candidate = home.join("Documents").join("iRacing").join("telemetry");
-        if Path::new(&candidate).is_dir() {
-            Some(candidate)
-        } else {
-            None
-        }
+        let iracing = documents_dir()?.join("iRacing");
+        // iRacing creates `telemetry` with the first recording.
+        [iracing.join("telemetry"), iracing]
+            .into_iter()
+            .find(|dir| dir.is_dir())
+    }
+}
+
+/// Windows knows where Documents is; OneDrive often moves it out of the user's folder.
+#[cfg(windows)]
+fn documents_dir() -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath};
+    let mut path = std::ptr::null_mut();
+    // SAFETY: on success `path` is a NUL-terminated string. It is freed either way, as documented.
+    unsafe {
+        let result = SHGetKnownFolderPath(&FOLDERID_Documents, 0, std::ptr::null_mut(), &mut path);
+        let dir = (result == 0).then(|| {
+            let len = (0..).take_while(|&i| *path.add(i) != 0).count();
+            std::ffi::OsString::from_wide(std::slice::from_raw_parts(path, len)).into()
+        });
+        CoTaskMemFree(path.cast());
+        dir
+    }
+}
+
+#[cfg(not(windows))]
+fn documents_dir() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("HOME")?).join("Documents"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_a_recording_in_a_folder_created_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let watcher =
+            IbtFolderWatcher::start(dir.path().to_path_buf(), egui::Context::default()).unwrap();
+        let telemetry = dir.path().join("telemetry");
+        std::fs::create_dir(&telemetry).unwrap();
+        // Linux adds its watch on the new folder a moment later; Windows watches the whole tree.
+        thread::sleep(Duration::from_millis(300));
+        let path = telemetry.join("stint.ibt");
+        std::fs::write(&path, [0u8; 200]).unwrap();
+        let found = watcher.rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(found.file_name(), path.file_name());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tells_where_documents_is() {
+        assert!(documents_dir().unwrap().is_absolute());
     }
 }
