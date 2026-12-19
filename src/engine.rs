@@ -1634,7 +1634,7 @@ mod tests {
         let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
         let cue = lap.iter().position(|s| s.brake > 0.5).unwrap();
         for landing in cue - 120..cue {
-            let (mut e, state) = engine_with(&lap, true);
+            let (mut e, _) = engine_with(&lap, true);
             for s in &lap[..200] {
                 e.tick(&live(s, s.elapsed_s));
             }
@@ -1647,13 +1647,18 @@ mod tests {
                 steps.windows(2).all(|w| w[1] < w[0]),
                 "{landing}: {steps:?}"
             );
-
-            let mut garage = live(&lap[cue + 5], lap[cue + 5].elapsed_s + shift);
-            garage.is_on_track = false;
-            e.tick(&garage);
-            let hud = lock(&state);
-            assert!(hud.next_cue.is_none() && hud.speed_kmh == 0.0);
         }
+
+        let (mut e, state) = engine_with(&lap, true);
+        for s in &lap[..200] {
+            e.tick(&live(s, s.elapsed_s));
+        }
+        assert!(lock(&state).next_cue.is_some());
+        let mut garage = live(&lap[200], lap[200].elapsed_s);
+        garage.is_on_track = false;
+        e.tick(&garage);
+        let hud = lock(&state);
+        assert!(hud.next_cue.is_none() && hud.speed_kmh == 0.0);
     }
 
     #[test]

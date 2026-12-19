@@ -641,12 +641,16 @@ impl StintDebriefApp {
                                 }
                                 Ok::<i32, String>(ref_num)
                             };
-                            match import(&mut session.analysis) {
-                                Ok(ref_num) => {
-                                    // Also there after switching to another session.
-                                    for other in &mut session.sessions {
-                                        let _ = import(other);
-                                    }
+                            // Every session gets it, so it stays after switching; or none does.
+                            let sessions = session.sessions.iter().map(|s| {
+                                let mut s = s.clone();
+                                import(&mut s)?;
+                                Ok(s)
+                            });
+                            let sessions = sessions.collect::<Result<Vec<_>, String>>();
+                            match sessions.and_then(|s| Ok((import(&mut session.analysis)?, s))) {
+                                Ok((ref_num, sessions)) => {
+                                    session.sessions = sessions;
                                     session.g61_other_car = other_car;
                                     if self.comp_lap == Some(ref_num) {
                                         self.comp_lap = self

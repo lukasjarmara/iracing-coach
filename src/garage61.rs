@@ -385,7 +385,7 @@ impl Garage61Client {
         }
 
         match self.fetch_reference(&combo, (car_id, track_id), rank, age, &destination, hz) {
-            Err(error) if has_cached_lap => {
+            Err(error) if has_cached_lap && destination.is_file() => {
                 eprintln!(
                     "[G61] could not refresh reference for {combo}: {error:#}; using cached lap"
                 );
@@ -458,6 +458,8 @@ impl Garage61Client {
             }
         }
         Err(last_error.unwrap_or_else(|| {
+            // Nothing to see for this account, so the cached lap isn't its either.
+            let _ = std::fs::remove_file(destination);
             anyhow!("no clean laps with telemetry visible to this Garage 61 token for {combo}")
         }))
     }
@@ -746,6 +748,42 @@ mod tests {
             client.get_reference_csv(1, 2, 2, Some(30), 60.0).unwrap(),
             reference
         );
+    }
+
+    #[test]
+    fn expired_lap_of_another_account_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let reference = selection_cache_path(dir.path(), 1, 2, 5, None);
+        let lap = lap_csv(&synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0));
+        write_atomic(&reference, lap.as_bytes()).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&reference)
+            .unwrap()
+            .set_modified(SystemTime::now() - CACHE_MAX_AGE - Duration::from_secs(60))
+            .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = Garage61Client::new("other-account", dir.path());
+        client.api_base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for (path, body) in [
+                (
+                    "/cars",
+                    r#"{"items":[{"id":"car","platform":"iracing","platform_id":1}]}"#,
+                ),
+                (
+                    "/tracks",
+                    r#"{"items":[{"id":"track","platform":"iracing","platform_id":2}]}"#,
+                ),
+                ("/laps?", r#"{"items":[]}"#),
+            ] {
+                let (stream, _) = listener.accept().unwrap();
+                serve_response(stream, path, &[], "application/json", body);
+            }
+        });
+        assert!(client.get_reference_csv(1, 2, 5, None, 60.0).is_err());
+        server.join().unwrap();
+        assert!(!reference.exists());
     }
 
     #[test]
