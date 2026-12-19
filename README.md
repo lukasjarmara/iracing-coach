@@ -11,6 +11,10 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.10.0
+
+- **Coaching without a reference lap.** When there is no Garage 61 or chosen lap for your car and track, your own best lap becomes the reference. Beeps, live delta and corner times start after your first full lap without an incident, radio calls one lap later. Every faster lap replaces it, it carries over from practice to the race, and a Garage 61 lap takes over once it is found.
+
 ## What's new in 0.9.0
 
 - **Your line against lap A.** Open a corner to see how many meters wider or tighter lap B was on entry, at the apex and on exit, e.g. `Line: entry same · apex 3.9 m wider · exit same`. The *Line (B − A)* chart shows it for the whole lap. Both laps need GPS position.
