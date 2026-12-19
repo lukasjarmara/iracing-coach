@@ -4,8 +4,8 @@ use crate::telemetry::{
 use std::collections::BTreeMap;
 
 use crate::debrief::ibt::types::{
-    CornerSegment, DebriefAnalysis, LapExcludeReason, LapSummary, ParsedIbt, RawTelemetryChannels,
-    ResampledLap, StintEnvelope, TrackPoint2D, G61_LAP,
+    CornerSegment, DebriefAnalysis, FfbStats, FuelStats, LapExcludeReason, LapSummary, ParsedIbt,
+    RawTelemetryChannels, ResampledLap, StintEnvelope, TrackPoint2D, G61_LAP,
 };
 
 pub const RESAMPLE_BINS: usize = 1000;
@@ -1126,6 +1126,71 @@ pub fn compare_corner(
     }
 }
 
+fn fuel_stats(laps: &[LapSummary]) -> Option<FuelStats> {
+    let (burn, times): (Vec<f64>, Vec<f64>) = laps
+        .iter()
+        .filter(|l| l.is_clean && l.lap_time_sec.is_finite() && l.lap_time_sec > 0.0)
+        .filter_map(|l| Some((f64::from(l.fuel_used_liters?), l.lap_time_sec)))
+        .filter(|(fuel, _)| fuel.is_finite() && *fuel > 0.0)
+        .unzip();
+    (!burn.is_empty()).then(|| FuelStats {
+        median_l_per_lap: median(&burn),
+        max_l_per_lap: burn.iter().copied().fold(0.0, f64::max),
+        median_lap_sec: median(&times),
+        lap_count: burn.len(),
+    })
+}
+
+const MIN_FFB_SAMPLES: usize = 100;
+
+fn ffb_stats(parsed: &ParsedIbt) -> Option<FfbStats> {
+    let ch = &parsed.channels;
+    let has = |name: &str| parsed.meta.available_channels.iter().any(|c| c == name);
+    // Without the channel, `max_ffb_nm` is a guess from the peak torque.
+    if parsed.meta.steer_force_estimated || !has("SteeringWheelMaxForceNm") {
+        return None;
+    }
+    let max_ffb_nm = f64::from(parsed.meta.max_ffb_nm);
+    if max_ffb_nm <= 1.0 {
+        return None;
+    }
+    let (torque, lat_accel) = (ch.steer_torque_nm.as_ref()?, ch.lat_accel.as_ref()?);
+    let has_surface = has("PlayerTrackSurface");
+
+    let mut cornering: Vec<f64> = Vec::new();
+    let mut clipped = 0usize;
+    for i in 0..ch.sample_count {
+        let on_track = ch.on_pit_road[i] == 0
+            && (!has_surface || ch.track_surface[i] == 3)
+            && ch.lap_dist_pct[i] >= 0.0;
+        let turning = ch.speed[i] * 3.6 > 36.0 && lat_accel[i].abs() / G > 0.35;
+        if !on_track || !turning || !torque[i].is_finite() {
+            continue;
+        }
+        let nm = f64::from(torque[i]).abs();
+        cornering.push(nm);
+        // With non-linear force feedback the output clips well below Max Force.
+        let at_limit = match &ch.steer_pct_torque_sign {
+            Some(pct) => pct[i].abs() >= 0.99,
+            None => nm >= 0.98 * max_ffb_nm,
+        };
+        clipped += usize::from(at_limit);
+    }
+    if cornering.len() < MIN_FFB_SAMPLES {
+        return None;
+    }
+    cornering.sort_by(f64::total_cmp);
+    let p99_torque_nm = cornering[(cornering.len() * 99).div_ceil(100) - 1];
+    let clip_pct = 100.0 * clipped as f64 / cornering.len() as f64;
+    Some(FfbStats {
+        clip_pct,
+        p99_torque_nm,
+        max_ffb_nm,
+        suggested_max_force_nm: (clip_pct >= 1.0 && p99_torque_nm > max_ffb_nm)
+            .then(|| p99_torque_nm.ceil()),
+    })
+}
+
 pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
     let mut warnings = Vec::new();
     if !parsed.meta.missing_optional_channels.is_empty() {
@@ -1417,6 +1482,8 @@ pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
         .collect();
     let lockups = super::lockups::find_lockups(ch, &paced, &resampled_laps);
 
+    let fuel = fuel_stats(&laps);
+
     let excluded_lap_count = laps.len().saturating_sub(clean_lap_count);
     if clean_lap_count == 0 && !laps.is_empty() {
         warnings.push(
@@ -1444,6 +1511,8 @@ pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
         warnings,
         lockups,
         steer_fit,
+        fuel,
+        ffb: ffb_stats(parsed),
     }
 }
 
@@ -1692,6 +1761,106 @@ mod tests {
         brake[55..80].fill(24.0); // the corner's braking, on before its window opens at 60
         assert_eq!(brake_point(&brake, 10, 60, 90), Some(54.5));
         assert_eq!(brake_point(&brake, 10, 40, 90), Some(54.5));
+    }
+
+    #[test]
+    fn fuel_burn_comes_from_clean_laps_that_used_fuel() {
+        let p = parse_ibt_bytes(&generate_sample_ibt_bytes(5)).unwrap();
+        let template = super::analyze_ibt(&p).laps[0].clone();
+        let lap = |is_clean, lap_time_sec, fuel_used_liters| super::LapSummary {
+            is_clean,
+            lap_time_sec,
+            fuel_used_liters,
+            ..template.clone()
+        };
+        let unusable = [
+            lap(false, 200.0, Some(9.0)),
+            lap(true, 200.0, Some(0.0)),
+            lap(true, 200.0, Some(f32::NAN)),
+            lap(true, 200.0, None),
+            lap(true, 0.0, Some(9.0)),
+        ];
+        assert!(super::fuel_stats(&unusable).is_none());
+
+        let mut laps = unusable.to_vec();
+        laps.extend([
+            lap(true, 100.0, Some(2.5)),
+            lap(true, 101.0, Some(3.0)),
+            lap(true, 99.0, Some(2.0)),
+        ]);
+        let f = super::fuel_stats(&laps).unwrap();
+        assert_eq!((f.median_l_per_lap, f.max_l_per_lap), (2.5, 3.0));
+        assert_eq!((f.median_lap_sec, f.lap_count), (100.0, 3));
+        assert_eq!(f.race_fuel_liters(45, 1), (27, 70.0));
+        // Time left on the clock at the line means one more lap.
+        assert_eq!(f.race_fuel_liters(46, 0), (28, 70.0));
+    }
+
+    /// 200 cornering samples with a Max Force of 10 N·m, the first 20 of them at `peak_nm`.
+    fn ffb_stint(peak_nm: f32) -> super::ParsedIbt {
+        let mut p = parse_ibt_bytes(&generate_sample_ibt_bytes(5)).unwrap();
+        p.channels = p.channels.slice(0..200);
+        p.meta.max_ffb_nm = 10.0;
+        let ch = &mut p.channels;
+        ch.on_pit_road.fill(0);
+        ch.track_surface.fill(3);
+        ch.lap_dist_pct.fill(0.5);
+        ch.speed.fill(40.0);
+        ch.lat_accel = Some(vec![-10.0; 200]);
+        let mut torque = vec![-5.0; 200];
+        torque[..20].fill(-peak_nm);
+        ch.steer_torque_nm = Some(torque);
+        p
+    }
+
+    #[test]
+    fn ffb_clipping_is_read_from_the_output_or_else_from_the_torque() {
+        let mut p = ffb_stint(12.3);
+        let f = super::ffb_stats(&p).unwrap();
+        assert_eq!(f.clip_pct, 10.0);
+        assert!((f.p99_torque_nm - 12.3).abs() < 1e-3);
+        assert_eq!(f.suggested_max_force_nm, Some(13.0));
+
+        // The output channel decides when the recording has it.
+        p.channels.steer_pct_torque_sign = Some(vec![0.5; 200]);
+        let f = super::ffb_stats(&p).unwrap();
+        assert_eq!((f.clip_pct, f.suggested_max_force_nm), (0.0, None));
+
+        // Non-linear force feedback clips below Max Force; raising that is no cure.
+        let mut p = ffb_stint(8.1);
+        assert_eq!(super::ffb_stats(&p).unwrap().clip_pct, 0.0);
+        let mut pct = vec![0.5; 200];
+        pct[..20].fill(-1.0);
+        p.channels.steer_pct_torque_sign = Some(pct);
+        let f = super::ffb_stats(&p).unwrap();
+        assert_eq!((f.clip_pct, f.suggested_max_force_nm), (10.0, None));
+    }
+
+    #[test]
+    fn ffb_clipping_counts_only_cornering_on_track() {
+        let mut p = ffb_stint(12.3);
+        let ch = &mut p.channels;
+        ch.on_pit_road[..4].fill(1);
+        ch.track_surface[4..8].fill(0);
+        ch.lap_dist_pct[8..12].fill(-1.0);
+        ch.speed[12..16].fill(5.0);
+        ch.lat_accel.as_mut().unwrap()[16..20].fill(1.0);
+        let f = super::ffb_stats(&p).unwrap();
+        assert_eq!((f.clip_pct, f.p99_torque_nm), (0.0, 5.0));
+
+        p.channels.on_pit_road[..101].fill(1);
+        assert!(super::ffb_stats(&p).is_none(), "99 samples are too few");
+    }
+
+    #[test]
+    fn ffb_needs_measured_torque_and_max_force() {
+        let mut p = ffb_stint(12.3);
+        p.meta.steer_force_estimated = true;
+        assert!(super::ffb_stats(&p).is_none());
+        p.meta.steer_force_estimated = false;
+        let available = &mut p.meta.available_channels;
+        available.retain(|c| c != "SteeringWheelMaxForceNm");
+        assert!(super::ffb_stats(&p).is_none());
     }
 
     #[test]

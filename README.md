@@ -11,6 +11,11 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.16.0
+
+- **Fuel per lap and for a race, in the debrief.** The panel under the charts list shows the median burn of your clean laps and the fuel for a race of any length plus one spare lap, e.g. `Race 45 min  71.5 L (38+1)`. Hover for your highest burn.
+- **Force feedback clipping.** `FFB clip` is how much of your cornering was at the limit of the force feedback, where you can't feel the front tires any more. When a higher Max Force would help, it says how high, e.g. `23.7% → ≥43 N·m`. Of 18 real recordings with enough cornering, 3 clipped more than 1% of the time. Some cars and settings clip well below Max Force, so it reads iRacing's own output signal when the recording has it.
+
 ## What's new in 0.15.0
 
 - **New recordings are found when OneDrive has your Documents folder.** The app only looked in `Documents` under your user folder, so nothing opened by itself after a stint. It also starts before your first recording now, when iRacing has not made the `telemetry` folder yet, and waits until iRacing closes the file instead of loading a session while you sit in the garage.
