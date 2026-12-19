@@ -60,7 +60,10 @@ pub(crate) fn at_line(pct: f64) -> f64 {
 /// Time left to cover `gap` of a lap when the last telemetry step covered `step` in `dt`.
 /// `None` when the line is more than a step away: the lap was not driven up to it.
 pub(crate) fn time_to_line(gap: f32, step: f32, dt: f64) -> Option<f64> {
-    (gap >= 0.0 && step > 0.0 && gap <= step * 1.5).then(|| f64::from(gap / step) * dt)
+    if gap == 0.0 && step >= 0.0 && dt >= 0.0 {
+        return Some(0.0);
+    }
+    (gap > 0.0 && step > 0.0 && dt >= 0.0 && gap <= step * 1.5).then(|| f64::from(gap / step) * dt)
 }
 
 /// Lap points before the first sample and after the last one: from 0 at the line, and up to
@@ -1819,5 +1822,12 @@ mod tests {
         bad[100].elapsed_s = -1.0;
         assert!(validate_reference_coverage(&bad).is_err());
         assert!(validate_reference_coverage(&lap[..50]).is_err());
+    }
+
+    #[test]
+    fn time_to_line_accepts_clamped_samples_at_the_line() {
+        assert_eq!(time_to_line(0.0, 0.0, 1.0 / 60.0), Some(0.0));
+        assert_eq!(time_to_line(0.0, -0.01, 1.0 / 60.0), None);
+        assert_eq!(time_to_line(0.001, 0.0, 1.0 / 60.0), None);
     }
 }

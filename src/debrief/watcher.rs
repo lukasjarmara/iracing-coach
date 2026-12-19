@@ -70,8 +70,12 @@ impl IbtFolderWatcher {
                                     std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                                 if curr_size > 144 && curr_size == last_size {
                                     if last_change.elapsed() >= Duration::from_millis(1500) {
-                                        let _ = ready_tx.send(path);
-                                        ctx.request_repaint();
+                                        if is_open_for_write(&path) {
+                                            pending = Some((path, curr_size, Instant::now()));
+                                        } else {
+                                            let _ = ready_tx.send(path);
+                                            ctx.request_repaint();
+                                        }
                                     } else {
                                         pending = Some((path, curr_size, last_change));
                                     }
@@ -105,6 +109,29 @@ impl IbtFolderWatcher {
             .into_iter()
             .find(|dir| dir.is_dir())
     }
+}
+
+/// True while iRacing (or another writer) still holds the `.ibt` open for writing.
+#[cfg(windows)]
+fn is_open_for_write(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    // Allow concurrent readers (Garage 61 uploader, antivirus) and deletes,
+    // but refuse with ERROR_SHARING_VIOLATION if any writer still holds the file.
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_DELETE: u32 = 4;
+    matches!(
+        std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(path),
+        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+    )
+}
+
+#[cfg(not(windows))]
+fn is_open_for_write(_path: &std::path::Path) -> bool {
+    false
 }
 
 /// Windows knows where Documents is; OneDrive often moves it out of the user's folder.
@@ -154,5 +181,18 @@ mod tests {
     #[test]
     fn windows_tells_where_documents_is() {
         assert!(documents_dir().unwrap().is_absolute());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_writer_defers_recording_but_reader_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("stint.ibt");
+        let writer = std::fs::File::create(&path).unwrap();
+        assert!(is_open_for_write(&path));
+        drop(writer);
+        assert!(!is_open_for_write(&path));
+        let _reader = std::fs::File::open(&path).unwrap();
+        assert!(!is_open_for_write(&path));
     }
 }

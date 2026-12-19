@@ -240,7 +240,12 @@ impl NimCoach {
 
     /// Blocking: NIM when a key is configured, deterministic fallback otherwise / on error.
     pub fn radio_call(&self, cmp: &LapComparison) -> String {
-        if cmp.worst_turns.is_empty() || !self.has_key() {
+        if cmp
+            .worst_turns
+            .first()
+            .is_none_or(|z| z.time_loss_s <= 0.02)
+            || !self.has_key()
+        {
             return fallback_call(cmp);
         }
         match self.ask_nim(cmp) {
@@ -610,5 +615,20 @@ mod tests {
             "Turn 1: brake 8 meters earlier and hold light brake deeper."
         );
         assert_radio_clean(&call);
+    }
+
+    #[test]
+    fn fast_lap_skips_nim_even_with_key() {
+        let coach = NimCoach::new("nvapi-test-key", "");
+        assert!(coach.has_key());
+        let mut z = delta(1, CueKind::Brake);
+        z.time_loss_s = -0.05;
+        let cmp = LapComparison {
+            driver_lap_s: 59.8,
+            ref_lap_s: 60.0,
+            total_delta_s: -0.2,
+            worst_turns: vec![z],
+        };
+        assert_eq!(coach.radio_call(&cmp), fallback_call(&cmp));
     }
 }

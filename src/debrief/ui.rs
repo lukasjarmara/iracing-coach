@@ -1362,24 +1362,26 @@ impl StintDebriefApp {
                                 );
                             });
                             ui.horizontal(|ui| {
-                                let a_label = lap_label_text(analysis, sel_a);
-                                let same_car = sel_a != G61_LAP || !session.g61_other_car;
-                                if self.overlay_choice.as_deref() != Some(a_label.as_str())
-                                    && ui
-                                        .add_enabled(
-                                            same_car,
-                                            egui::Button::new("Use lap A").small(),
-                                        )
-                                        .on_hover_text(
-                                            "Shows lap A and its beeps on the in-car overlay \
-                                             for this car and track",
-                                        )
-                                        .on_disabled_hover_text(
-                                            "Garage 61 does not confirm that lap A is from this car",
-                                        )
-                                        .clicked()
-                                {
-                                    overlay_action = Some(OverlayAction::Use(sel_a));
+                                if let Some(a) = self.ref_lap {
+                                    let a_label = lap_label_text(analysis, a);
+                                    let same_car = a != G61_LAP || !session.g61_other_car;
+                                    if self.overlay_choice.as_deref() != Some(a_label.as_str())
+                                        && ui
+                                            .add_enabled(
+                                                same_car,
+                                                egui::Button::new("Use lap A").small(),
+                                            )
+                                            .on_hover_text(
+                                                "Shows lap A and its beeps on the in-car overlay \
+                                                 for this car and track",
+                                            )
+                                            .on_disabled_hover_text(
+                                                "Garage 61 does not confirm that lap A is from this car",
+                                            )
+                                            .clicked()
+                                    {
+                                        overlay_action = Some(OverlayAction::Use(a));
+                                    }
                                 }
                                 if self.overlay_choice.is_some()
                                     && ui.small_button("Use Garage 61 lap").clicked()
@@ -2292,9 +2294,16 @@ impl StintDebriefApp {
                                     .show(ui, |plot_ui| {
                                         drag_select_zoom(plot_ui);
                                         if let Some([x0, x1]) = set_bounds {
+                                            let [y0, y1] = speed_y_bounds(
+                                                ref_l,
+                                                comp_lap,
+                                                self.show_envelope
+                                                    .then_some(self.cached_envelope.as_ref())
+                                                    .flatten(),
+                                            );
                                             plot_ui.set_plot_bounds(PlotBounds::from_min_max(
-                                                [x0, 40.0],
-                                                [x1, 280.0],
+                                                [x0, y0],
+                                                [x1, y1],
                                             ));
                                         }
                                         if self.show_envelope {
@@ -2366,9 +2375,19 @@ impl StintDebriefApp {
                                     .show(ui, |plot_ui| {
                                         drag_select_zoom(plot_ui);
                                         if let Some([x0, x1]) = set_bounds {
+                                            let max_gear = ref_l
+                                                .gear
+                                                .iter()
+                                                .chain(
+                                                    comp_lap.iter().flat_map(|cl| cl.gear.iter()),
+                                                )
+                                                .copied()
+                                                .max()
+                                                .unwrap_or(6)
+                                                .max(6);
                                             plot_ui.set_plot_bounds(PlotBounds::from_min_max(
                                                 [x0, 0.5],
-                                                [x1, 6.5],
+                                                [x1, max_gear as f64 + 0.5],
                                             ));
                                         }
                                         let rg: PlotPoints = (0..ref_l.bins)
@@ -2647,6 +2666,41 @@ fn plot_turn_labels(
                 );
             }
         });
+}
+
+/// Fits the speed plot vertically to the visible laps and envelope without clipping fast cars or hairpins.
+fn speed_y_bounds(
+    ref_l: &ResampledLap,
+    comp_lap: Option<&ResampledLap>,
+    envelope: Option<&StintEnvelope>,
+) -> [f64; 2] {
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &v in ref_l
+        .speed_kph
+        .iter()
+        .chain(comp_lap.iter().flat_map(|cl| cl.speed_kph.iter()))
+    {
+        if v.is_finite() {
+            lo = lo.min(v as f64);
+            hi = hi.max(v as f64);
+        }
+    }
+    if let Some(env) = envelope {
+        for (&mn, &mx) in env.speed_min.iter().zip(&env.speed_max) {
+            if mn.is_finite() {
+                lo = lo.min(mn as f64);
+            }
+            if mx.is_finite() {
+                hi = hi.max(mx as f64);
+            }
+        }
+    }
+    if lo.is_finite() && hi.is_finite() && hi > lo {
+        let pad = ((hi - lo) * 0.06).max(5.0);
+        [(lo - pad).max(0.0), hi + pad]
+    } else {
+        [40.0, 280.0]
+    }
 }
 
 /// Keeps y symmetric around zero: at least `floor`, more when `peak` of the visible x needs it.

@@ -13,8 +13,11 @@ Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so o
 
 ## What's new in 0.15.0
 
-- **New recordings are found when OneDrive has your Documents folder.** The app only looked in `Documents` under your user folder, so nothing opened by itself after a stint. It also starts before your first recording now, when iRacing has not made the `telemetry` folder yet.
+- **New recordings are found when OneDrive has your Documents folder.** The app only looked in `Documents` under your user folder, so nothing opened by itself after a stint. It also starts before your first recording now, when iRacing has not made the `telemetry` folder yet, and waits until iRacing closes the file instead of loading a session while you sit in the garage.
 - **Reopening the window loads only the latest recording.** After several stints minimized, it used to load every one of them in turn.
+- **Closing the Garage 61 sign-in tab no longer freezes the window.** The sign-in listener now times out after two minutes instead of waiting forever.
+- **Speed and gear charts fit fast cars and hairpins.** Cars above 280 km/h, hairpins below 40 km/h and 7th or 8th gear are no longer cut off.
+- **Fixes.** A lap spent in the garage or towed no longer shows up as a broken trace. Laps with two samples right on the start/finish line are no longer rejected or marked DNF. **Use lap A** stays hidden when a recording has no complete laps. Leaving the car also clears the live pedal traces and beep dots on the overlay. A lap that beat or matched the reference in every corner no longer asks NVIDIA NIM for a correction.
 
 ## What's new in 0.14.0
 

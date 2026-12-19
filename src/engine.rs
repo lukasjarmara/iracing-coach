@@ -695,6 +695,8 @@ impl CoachEngine {
                 st.next_cue = None;
                 st.corner = None;
                 st.radio = None;
+                st.trace.clear();
+                st.beeps.clear();
             }
             return None;
         }
@@ -1654,11 +1656,17 @@ mod tests {
             e.tick(&live(s, s.elapsed_s));
         }
         assert!(lock(&state).next_cue.is_some());
+        assert!(!lock(&state).trace.is_empty());
         let mut garage = live(&lap[200], lap[200].elapsed_s);
         garage.is_on_track = false;
         e.tick(&garage);
         let hud = lock(&state);
-        assert!(hud.next_cue.is_none() && hud.speed_kmh == 0.0);
+        assert!(
+            hud.next_cue.is_none()
+                && hud.speed_kmh == 0.0
+                && hud.trace.is_empty()
+                && hud.beeps.is_empty()
+        );
     }
 
     #[test]
