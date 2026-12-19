@@ -38,7 +38,7 @@ pub fn choose(cache_dir: &Path, combo: (i32, i32), lap: &ResampledLap, label: &s
     let path = chosen_reference_path(cache_dir, combo.0, combo.1);
     let staged = path.with_extension("new");
     std::fs::write(&staged, lap_csv(lap))?;
-    if let Err(e) = Reference::load(&staged, None, &Config::default()) {
+    if let Err(e) = Reference::load(&staged, None, &Config::default(), None) {
         let _ = std::fs::remove_file(&staged);
         return Err(e.context("This lap cannot be used on the overlay"));
     }

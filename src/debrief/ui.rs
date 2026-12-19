@@ -24,6 +24,7 @@ use crate::debrief::ibt::types::{
 use crate::debrief::ibt::{format_bytes, format_delta, format_lap_time};
 use crate::debrief::overlay_lap;
 use crate::debrief::watcher::IbtFolderWatcher;
+use crate::engine::{load_turns, save_turns};
 
 pub(crate) const BG_COLOR: Color32 = Color32::from_rgb(0x0D, 0x10, 0x13);
 pub(crate) const SURFACE_COLOR: Color32 = Color32::from_rgb(0x14, 0x19, 0x1E);
@@ -464,7 +465,9 @@ impl StintDebriefApp {
             let byte_len = bytes.len() as u64;
             let res = match parse_ibt_bytes(&bytes) {
                 Ok(parsed) => {
-                    let analysis = analyze_ibt(&parsed);
+                    let mut analysis = analyze_ibt(&parsed);
+                    // Invented laps must not coach the real car on the real track.
+                    analysis.meta.combo = None;
                     LoadResult::Ok(LoadedSession {
                         analysis,
                         file_name: "spa_gt3_practice_sample.ibt".to_string(),
@@ -491,7 +494,24 @@ impl StintDebriefApp {
         self.cursor_meters = Some(loaded.analysis.meta.track_length_meters * 0.055);
         self.playing = false;
         self.session = Some(loaded);
+        self.share_turns();
         self.refresh_overlay_choice();
+    }
+
+    /// Number the turns like the live coach does for this car and track.
+    fn share_turns(&mut self) {
+        let combo = self.overlay_combo().map(|(dir, c)| (dir.to_path_buf(), c));
+        let (Some((dir, combo)), Some(session)) = (combo, &mut self.session) else {
+            return;
+        };
+        if let Some(turns) = load_turns(&dir, combo) {
+            session.analysis.turns = turns;
+            if let Some(a) = self.ref_lap {
+                self.recompute_for_ref_lap(a);
+            }
+        } else if session.analysis.clean_lap_count > 0 {
+            save_turns(&dir, combo, &session.analysis.turns);
+        }
     }
 
     fn overlay_combo(&self) -> Option<(&std::path::Path, (i32, i32))> {
@@ -561,6 +581,7 @@ impl StintDebriefApp {
             &session.analysis.resampled_laps,
             new_ref,
             &fallback,
+            &session.analysis.turns,
             session.analysis.meta.track_length_meters,
         );
         self.cached_segments = segs;

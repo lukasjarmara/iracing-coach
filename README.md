@@ -13,6 +13,7 @@ Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so o
 
 ## What's new in 0.12.0
 
+- **Turn numbers stay put.** A slight kink could count as a turn on one lap and not on the next, so T6 became T7 with a new reference lap or another lap A. The turns found first for a car and track are now kept (`cache/turns_car_<CarID>__track_<TrackID>.json`) and the beeps, the radio and the debrief all use them. In 14 real stints, 17% of braking points had a different turn number from lap to lap; now 1%.
 - **Exit speed in the corner panel.** Next to the minimum speed, e.g. `Speed: min -8.2 · exit -8.6 km/h`. In 44 corners from real stints it said more about the time through the corner and the straight after it than any other number we checked.
 
 ## What's new in 0.11.0
@@ -142,7 +143,7 @@ Setup saves entered keys locally in this file. `GARAGE61_TOKEN` and `NVIDIA_NIM_
 | `min_gap_pct` | `0.035` | Merge brake events closer than this fraction of a lap (trail-brake taps) |
 | `include_light_zones` | `true` | Beep for light brake brushes (peak brake under 30%) |
 | `include_lift_zones` | `true` | Beep the 2-beat LIFT cue for corners the reference takes with only a throttle lift |
-| `corner_min_lat_g` | `0.55` | Sustained lateral G that makes a corner (Turn numbering) |
+| `corner_min_lat_g` | `0.55` | Sustained lateral G that makes a corner (Turn numbering). Applies to a car and track you already drove after you delete its `turns_car_*.json` in `cache_dir` |
 | `enable_beeps` | `true` | |
 | `enable_voice_coach` | `true` | Speak radio calls with Windows TTS |
 | `g61_target_rank` | `5` | Rank among returned clean driver bests with visible telemetry. If the selected lap is unavailable, the coach tries nearby ranks. |

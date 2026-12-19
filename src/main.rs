@@ -191,7 +191,8 @@ fn run(cli: Cli) -> Result<()> {
                     .map(PathBuf::from)
             })
             .unwrap_or_else(|| lap_path.clone());
-        let reference = Reference::load(&ref_path, None, &cfg).context("loading reference lap")?;
+        let reference =
+            Reference::load(&ref_path, None, &cfg, None).context("loading reference lap")?;
         print!("{}", reference.describe());
         println!("Replaying {} ({} samples)", lap_path.display(), lap.len());
 

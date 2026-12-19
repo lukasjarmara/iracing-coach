@@ -2,7 +2,7 @@
 //! distance-indexed reference lookup and turn-by-turn feet-and-hands lap comparison.
 
 use anyhow::{anyhow, Context, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufReader, Read};
 use std::path::Path;
@@ -425,7 +425,7 @@ const CUE_TO_APEX_MAX_PCT: f64 = 0.15;
 const LIFT_TO_APEX_MAX_PCT: f64 = 0.08;
 
 /// One corner of the reference lap, numbered in lap order.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Corner {
     pub turn: usize,
     pub start_pct: f64,

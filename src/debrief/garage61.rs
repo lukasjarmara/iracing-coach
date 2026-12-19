@@ -1161,8 +1161,13 @@ pub fn overlay_g61_reference_lap(
     }
 
     let own_laps = comparable_laps(&analysis.laps, &analysis.resampled_laps);
-    let (segs, env, theo) =
-        compute_segments_and_envelope(&analysis.resampled_laps, ref_lap_num, &own_laps, track_len);
+    let (segs, env, theo) = compute_segments_and_envelope(
+        &analysis.resampled_laps,
+        ref_lap_num,
+        &own_laps,
+        &analysis.turns,
+        track_len,
+    );
     analysis.segments = segs;
     analysis.envelope = env;
     analysis.theoretical_best_sec = theo;

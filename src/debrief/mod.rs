@@ -194,7 +194,8 @@ mod tests {
         );
 
         let path = crate::engine::chosen_reference_path(dir.path(), combo.0, combo.1);
-        let r = crate::engine::Reference::load(&path, Some(7000.0), &Default::default()).unwrap();
+        let r =
+            crate::engine::Reference::load(&path, Some(7000.0), &Default::default(), None).unwrap();
         assert!(
             (r.lookup.lap_time_s - lap_time).abs() < 0.1,
             "{} vs {lap_time}",
@@ -266,6 +267,7 @@ mod tests {
             &debrief.resampled_laps,
             alt_ref,
             &clean_nums,
+            &debrief.turns,
             debrief.meta.track_length_meters,
         );
         assert!(segs.len() >= 5);
