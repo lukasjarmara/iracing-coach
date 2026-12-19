@@ -72,7 +72,7 @@ impl Setup {
         let reference_csv = (!csv.is_empty()).then(|| csv.to_owned());
         if reference_csv != config.reference_csv {
             if let Some(path) = &reference_csv {
-                Reference::load(Path::new(path), None, &config)
+                Reference::load(Path::new(path), None, &config, None)
                     .context("Could not use that reference CSV")?;
             }
         }

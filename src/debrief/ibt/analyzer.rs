@@ -859,6 +859,7 @@ pub fn compute_segments_and_envelope(
     resampled_laps: &BTreeMap<i32, ResampledLap>,
     ref_lap_number: i32,
     clean_lap_numbers: &[i32],
+    corners: &[Corner],
     track_length_meters: f64,
 ) -> (Vec<CornerSegment>, Option<StintEnvelope>, Option<f64>) {
     let Some(ref_lap) = resampled_laps.get(&ref_lap_number) else {
@@ -870,9 +871,8 @@ pub fn compute_segments_and_envelope(
         .copied()
         .filter(|&n| n != G61_LAP && resampled_laps.contains_key(&n))
         .collect();
-    let corners = live_corners(ref_lap);
-    let windows = detect_corner_windows(ref_lap, &corners);
-    let labels = turn_labels(&corners, &windows, ref_lap);
+    let windows = detect_corner_windows(ref_lap, corners);
+    let labels = turn_labels(corners, &windows, ref_lap);
     let bins_denom = (ref_lap.bins - 1) as f64;
 
     let segments: Vec<CornerSegment> = windows
@@ -1047,6 +1047,8 @@ pub struct CornerCompare {
     pub brake_m: Option<f64>,
     pub throttle_m: Option<f64>,
     pub min_speed_kph: f64,
+    /// Where the window ends.
+    pub exit_speed_kph: f64,
     /// Gear at the slowest point, A then B.
     pub gear: (i8, i8),
     /// Meters B is wider (nearer the outside) than A on entry, at the apex and on exit.
@@ -1108,6 +1110,7 @@ pub fn compare_corner(
             rises_through(&b.throttle_pct, slow_b, end, 55.0),
         ),
         min_speed_kph: f64::from(b.speed_kph[slow_b] - a.speed_kph[slow_a]),
+        exit_speed_kph: f64::from(b.speed_kph[end] - a.speed_kph[end]),
         gear: (a.gear[slow_a], b.gear[slow_b]),
         wider_m: line_offset(a, b).zip(a.pos.as_ref()).map(|(left, p)| {
             let chord = |i: usize, j: usize| {
@@ -1354,11 +1357,15 @@ pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
             .or(default_ref_lap)
     };
 
+    let turns = default_ref_lap
+        .and_then(|n| resampled_laps.get(&n))
+        .map_or_else(Vec::new, live_corners);
     let (segments, envelope, theoretical_best_sec) = match default_ref_lap {
         Some(ref_num) => compute_segments_and_envelope(
             &resampled_laps,
             ref_num,
             &fallback_numbers,
+            &turns,
             parsed.meta.track_length_meters,
         ),
         None => (Vec::new(), None, None),
@@ -1424,6 +1431,7 @@ pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
         excluded_lap_count,
         lap_time_std_dev_sec,
         pace_drift_sec_per_lap,
+        turns,
         segments,
         track_outline,
         envelope,

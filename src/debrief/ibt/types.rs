@@ -1,3 +1,4 @@
+use crate::telemetry::Corner;
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,6 +265,8 @@ pub struct DebriefAnalysis {
     pub excluded_lap_count: usize,
     pub lap_time_std_dev_sec: Option<f64>,
     pub pace_drift_sec_per_lap: Option<f64>,
+    /// The turns every lap is numbered by.
+    pub turns: Vec<Corner>,
     pub segments: Vec<CornerSegment>,
     pub track_outline: Option<Vec<TrackPoint2D>>,
     pub envelope: Option<StintEnvelope>,

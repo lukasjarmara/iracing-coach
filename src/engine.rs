@@ -53,17 +53,19 @@ pub struct Reference {
 }
 
 impl Reference {
+    /// `turns` are the known turns of this car and track; without them the lap's own are used.
     pub fn from_samples(
         samples: Vec<Sample>,
         track_length_m: Option<f64>,
         cfg: &Config,
         source: &str,
+        turns: Option<Vec<Corner>>,
     ) -> Result<Self> {
         validate_reference_coverage(&samples)?;
         let len = track_length_m
             .filter(|l| l.is_finite() && *l > 100.0)
             .unwrap_or_else(|| estimate_track_length_m(&samples));
-        let corners = detect_corners(&samples, cfg.corner_min_lat_g);
+        let corners = turns.unwrap_or_else(|| detect_corners(&samples, cfg.corner_min_lat_g));
         // Lifts are always detected (they also feed the radio quiet zone and the
         // comparison); `include_lift_zones` only decides whether they beep.
         let cues = build_cues(&samples, &corners, cfg.min_brake_pct, cfg.min_gap_pct, true);
@@ -79,9 +81,20 @@ impl Reference {
         })
     }
 
-    pub fn load(path: &Path, track_length_m: Option<f64>, cfg: &Config) -> Result<Self> {
+    pub fn load(
+        path: &Path,
+        track_length_m: Option<f64>,
+        cfg: &Config,
+        turns: Option<Vec<Corner>>,
+    ) -> Result<Self> {
         let samples = load_g61_csv(path, cfg.sample_hz)?;
-        Self::from_samples(samples, track_length_m, cfg, &path.display().to_string())
+        Self::from_samples(
+            samples,
+            track_length_m,
+            cfg,
+            &path.display().to_string(),
+            turns,
+        )
     }
 
     pub fn describe(&self) -> String {
@@ -121,6 +134,35 @@ pub fn chosen_reference_path(cache_dir: &Path, car_id: i32, track_id: i32) -> Pa
 pub fn own_lap_path(cache_dir: &Path, (car_id, track_id): (i32, i32), wet: bool) -> PathBuf {
     let wet = if wet { "__wet" } else { "" };
     cache_dir.join(format!("own_car_{car_id}__track_{track_id}{wet}.csv"))
+}
+
+fn turns_path(cache_dir: &Path, (car_id, track_id): (i32, i32)) -> PathBuf {
+    cache_dir.join(format!("turns_car_{car_id}__track_{track_id}.json"))
+}
+
+/// The turns found the first time this car was seen on this track. A slight kink counts as a
+/// turn on one lap and not on the next; numbering every lap by one list keeps T6 the same turn
+/// for the beeps, the radio and the debrief.
+pub fn load_turns(cache_dir: &Path, combo: (i32, i32)) -> Option<Vec<Corner>> {
+    let text = std::fs::read_to_string(turns_path(cache_dir, combo)).ok()?;
+    let turns: Vec<Corner> = serde_json::from_str(&text).ok()?;
+    let on_track = turns
+        .iter()
+        .flat_map(|c| [c.start_pct, c.apex_pct, c.end_pct])
+        .all(|pct| (0.0..=1.0).contains(&pct));
+    (on_track && !turns.is_empty()).then_some(turns)
+}
+
+pub fn save_turns(cache_dir: &Path, combo: (i32, i32), turns: &[Corner]) {
+    if turns.is_empty() {
+        return;
+    }
+    let saved = serde_json::to_vec(turns)
+        .map_err(Into::into)
+        .and_then(|json| write_atomic(&turns_path(cache_dir, combo), &json));
+    if let Err(e) = saved {
+        eprintln!("[REF] could not save the turn numbers: {e:#}");
+    }
 }
 
 /// Resolve the reference CSV: `--ref` > the lap picked in the app for this combo > config
@@ -166,7 +208,14 @@ fn resolve_reference_with_client(
     } else {
         bail!("iRacing did not report CarID/TrackID yet");
     };
-    Reference::load(&path, track_len, cfg)
+    let cache_dir = Path::new(&cfg.cache_dir);
+    let turns = combo.and_then(|c| load_turns(cache_dir, c));
+    let known = turns.is_some();
+    let r = Reference::load(&path, track_len, cfg, turns)?;
+    if let Some(combo) = combo.filter(|_| !known) {
+        save_turns(cache_dir, combo, &r.corners);
+    }
+    Ok(r)
 }
 
 /// Same as `resolve_reference` but on a background thread (downloads never stall beeps).
@@ -339,6 +388,8 @@ pub struct CoachEngine {
     session_track_m: Option<f64>,
     /// `(car_id, track_id)` of the live session.
     combo: Option<(i32, i32)>,
+    /// The known turns of `combo`.
+    turns: Option<Vec<Corner>>,
     wet: bool,
     nim: NimCoach,
     radio_tx: Sender<RadioCall>,
@@ -385,6 +436,7 @@ impl CoachEngine {
             own_best_s: None,
             session_track_m: None,
             combo: None,
+            turns: None,
             wet: false,
             nim,
             radio_tx,
@@ -457,20 +509,46 @@ impl CoachEngine {
             return;
         }
         let samples = std::mem::take(&mut self.lap_buf);
-        match Reference::from_samples(samples, self.session_track_m, &self.cfg, "your best lap") {
+        if self.turns.is_none() {
+            // The debrief may have saved them since the session started.
+            self.turns = self.saved_turns();
+        }
+        match Reference::from_samples(
+            samples,
+            self.session_track_m,
+            &self.cfg,
+            "your best lap",
+            self.turns.clone(),
+        ) {
             Ok(r) => {
-                if let Some(path) = self.own_lap_path() {
+                if let Some((path, combo)) = self.own_lap_path().zip(self.combo) {
                     let samples = r.samples.clone();
+                    let cache_dir = PathBuf::from(&self.cfg.cache_dir);
+                    let new_turns = self.turns.is_none().then(|| r.corners.clone());
                     // Off this thread: a slow disk must not delay beeps.
                     let _ = std::thread::Builder::new().spawn(move || {
                         if let Err(e) = write_atomic(&path, lap_csv(&samples).as_bytes()) {
                             eprintln!("[REF] could not save your best lap: {e:#}");
                         }
+                        if let Some(turns) = new_turns {
+                            save_turns(&cache_dir, combo, &turns);
+                        }
                     });
                 }
+                self.keep_turns(&r);
                 self.set_own_lap(r, lap_time_s);
             }
             Err(e) => eprintln!("[REF] own lap not usable: {e:#}"),
+        }
+    }
+
+    fn saved_turns(&self) -> Option<Vec<Corner>> {
+        load_turns(Path::new(&self.cfg.cache_dir), self.combo?)
+    }
+
+    fn keep_turns(&mut self, r: &Reference) {
+        if self.turns.is_none() && !r.corners.is_empty() {
+            self.turns = Some(r.corners.clone());
         }
     }
 
@@ -492,11 +570,16 @@ impl CoachEngine {
 
     /// Coach from the best lap saved earlier, until another reference is found.
     fn load_own_lap(&mut self) {
+        self.turns = self.saved_turns();
         let Some(path) = self.own_lap_path().filter(|p| p.is_file()) else {
             return;
         };
-        match Reference::load(&path, self.session_track_m, &self.cfg) {
+        match Reference::load(&path, self.session_track_m, &self.cfg, self.turns.clone()) {
             Ok(r) => {
+                if let (None, Some(combo)) = (&self.turns, self.combo) {
+                    save_turns(Path::new(&self.cfg.cache_dir), combo, &r.corners);
+                }
+                self.keep_turns(&r);
                 let lap_time_s = r.lookup.lap_time_s;
                 self.set_own_lap(r, lap_time_s);
             }
@@ -515,6 +598,7 @@ impl CoachEngine {
         // An update can come without the IDs; the car and track are still the same.
         if let Some(combo) = si.combo().filter(|c| self.combo != Some(*c)) {
             self.combo = Some(combo);
+            self.turns = None;
             self.reset_lap_tracking();
         }
         let mut st = lock(&self.state);
@@ -1130,7 +1214,8 @@ mod tests {
             headless: true,
         };
         let mut e = CoachEngine::new(cfg.clone(), opts, state.clone());
-        let r = Reference::from_samples(reference.to_vec(), Some(3000.0), &cfg, "test").unwrap();
+        let r =
+            Reference::from_samples(reference.to_vec(), Some(3000.0), &cfg, "test", None).unwrap();
         e.set_reference(Some(r));
         (e, state)
     }
@@ -1387,7 +1472,7 @@ mod tests {
         assert_eq!(e.own_best_s, Some(best));
         assert!(e.reference().is_some());
 
-        let other = Reference::from_samples(lap(1.3), Some(3000.0), &e.cfg, "other").unwrap();
+        let other = Reference::from_samples(lap(1.3), Some(3000.0), &e.cfg, "other", None).unwrap();
         e.set_reference(Some(other));
         drive(&mut e, 0.9, 0.0, 1);
         drive(&mut e, 0.9, 0.0, 1);
@@ -1423,13 +1508,18 @@ mod tests {
                 first.tick(&live(s, n as f64 * lap_s + s.elapsed_s));
             }
         }
-        let saved = own_lap_path(dir.path(), (1, 2), false);
+        // Written after the lap itself.
+        let turns = turns_path(dir.path(), (1, 2));
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !saved.is_file() && Instant::now() < deadline {
+        while !turns.is_file() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(5));
         }
 
+        // A lap saved before the turns were kept.
+        std::fs::remove_file(&turns).unwrap();
         let mut next = engine();
+        assert_eq!(load_turns(dir.path(), (1, 2)), next.turns);
+        assert!(next.turns.is_some());
         let dry = next.own_best_s.expect("the saved lap");
         assert!((dry - first.own_best_s.unwrap()).abs() < 0.05);
         let mut frame = live(&lap[0], 0.0);
@@ -1439,6 +1529,24 @@ mod tests {
         frame.wet = false;
         next.tick(&frame);
         assert_eq!(next.own_best_s, Some(dry));
+    }
+
+    #[test]
+    fn a_turn_keeps_its_number_when_a_lap_misses_an_earlier_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            cache_dir: dir.path().to_string_lossy().into_owned(),
+            ..Config::default()
+        };
+        let resolve = |zones: &[(f64, f32, f64)]| {
+            let path = chosen_reference_path(dir.path(), 1, 2);
+            std::fs::write(&path, lap_csv(&synthetic_lap(3000.0, zones, 1.0))).unwrap();
+            resolve_reference(&cfg, None, Some((1, 2)), Some(3000.0)).unwrap()
+        };
+        let both = resolve(&[(0.3, 0.9, 0.02), (0.6, 0.9, 0.02)]);
+        assert_eq!(both.cues.iter().map(|c| c.turn).collect::<Vec<_>>(), [1, 2]);
+        let second = resolve(&[(0.6, 0.9, 0.02)]);
+        assert_eq!(second.cues.iter().map(|c| c.turn).collect::<Vec<_>>(), [2]);
     }
 
     #[test]
@@ -1647,7 +1755,7 @@ mod tests {
         let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
         let partial: Vec<Sample> = lap.iter().copied().filter(|s| s.dist < 0.7).collect();
         let cfg = Config::default();
-        assert!(Reference::from_samples(partial, Some(3000.0), &cfg, "p").is_err());
+        assert!(Reference::from_samples(partial, Some(3000.0), &cfg, "p", None).is_err());
     }
 
     #[test]

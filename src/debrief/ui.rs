@@ -24,6 +24,7 @@ use crate::debrief::ibt::types::{
 use crate::debrief::ibt::{format_bytes, format_delta, format_lap_time};
 use crate::debrief::overlay_lap;
 use crate::debrief::watcher::IbtFolderWatcher;
+use crate::engine::{load_turns, save_turns};
 
 pub(crate) const BG_COLOR: Color32 = Color32::from_rgb(0x0D, 0x10, 0x13);
 pub(crate) const SURFACE_COLOR: Color32 = Color32::from_rgb(0x14, 0x19, 0x1E);
@@ -464,7 +465,9 @@ impl StintDebriefApp {
             let byte_len = bytes.len() as u64;
             let res = match parse_ibt_bytes(&bytes) {
                 Ok(parsed) => {
-                    let analysis = analyze_ibt(&parsed);
+                    let mut analysis = analyze_ibt(&parsed);
+                    // Invented laps must not coach the real car on the real track.
+                    analysis.meta.combo = None;
                     LoadResult::Ok(LoadedSession {
                         analysis,
                         file_name: "spa_gt3_practice_sample.ibt".to_string(),
@@ -491,7 +494,24 @@ impl StintDebriefApp {
         self.cursor_meters = Some(loaded.analysis.meta.track_length_meters * 0.055);
         self.playing = false;
         self.session = Some(loaded);
+        self.share_turns();
         self.refresh_overlay_choice();
+    }
+
+    /// Number the turns like the live coach does for this car and track.
+    fn share_turns(&mut self) {
+        let combo = self.overlay_combo().map(|(dir, c)| (dir.to_path_buf(), c));
+        let (Some((dir, combo)), Some(session)) = (combo, &mut self.session) else {
+            return;
+        };
+        if let Some(turns) = load_turns(&dir, combo) {
+            session.analysis.turns = turns;
+            if let Some(a) = self.ref_lap {
+                self.recompute_for_ref_lap(a);
+            }
+        } else if session.analysis.clean_lap_count > 0 {
+            save_turns(&dir, combo, &session.analysis.turns);
+        }
     }
 
     fn overlay_combo(&self) -> Option<(&std::path::Path, (i32, i32))> {
@@ -561,6 +581,7 @@ impl StintDebriefApp {
             &session.analysis.resampled_laps,
             new_ref,
             &fallback,
+            &session.analysis.turns,
             session.analysis.meta.track_length_meters,
         );
         self.cached_segments = segs;
@@ -2836,30 +2857,29 @@ fn lap_conditions(lap: &G61LapSummary) -> String {
 /// B against A: where the time went, then what was done differently.
 fn corner_lines(c: &CornerCompare) -> Vec<String> {
     let t = |v: f64| format_delta(Some(v), 2);
-    let shift = |what: &str, m: Option<f64>| match m.map(|m| m.round()) {
-        None => String::new(),
+    let shift = |what: &str, m: Option<f64>| match m?.round() {
         // One chart point is 3-7 m on most tracks; less than that isn't a difference.
-        Some(m) if m.abs() < 5.0 => format!("{what} same point · "),
-        Some(m) => format!(
-            "{what} {:.0} m {} · ",
+        m if m.abs() < 5.0 => Some(format!("{what} same point")),
+        m => Some(format!(
+            "{what} {:.0} m {}",
             m.abs(),
             if m > 0.0 { "later" } else { "earlier" }
-        ),
+        )),
     };
-    let mut lines = vec![
-        format!(
-            "B − A: entry {} · exit {} · straight after {}",
-            t(c.entry_sec),
-            t(c.exit_sec),
-            t(c.straight_sec)
-        ),
-        format!(
-            "{}{}min speed {:+.1} km/h",
-            shift("Brake", c.brake_m),
-            shift("Throttle", c.throttle_m),
-            c.min_speed_kph
-        ),
-    ];
+    let mut lines = vec![format!(
+        "B − A: entry {} · exit {} · straight after {}",
+        t(c.entry_sec),
+        t(c.exit_sec),
+        t(c.straight_sec)
+    )];
+    let pedals = [shift("Brake", c.brake_m), shift("Throttle", c.throttle_m)];
+    if pedals.iter().any(Option::is_some) {
+        lines.push(pedals.into_iter().flatten().collect::<Vec<_>>().join(" · "));
+    }
+    lines.push(format!(
+        "Speed: min {:+.1} · exit {:+.1} km/h",
+        c.min_speed_kph, c.exit_speed_kph
+    ));
     if let Some(wider) = c.wider_m {
         let [entry, apex, exit] = wider.map(|m| match m {
             m if m.abs() < 0.3 => "same".to_string(),
