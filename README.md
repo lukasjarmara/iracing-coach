@@ -14,6 +14,7 @@ Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so o
 ## What's new in 0.15.0
 
 - **New recordings are found when OneDrive has your Documents folder.** The app only looked in `Documents` under your user folder, so nothing opened by itself after a stint. It also starts before your first recording now, when iRacing has not made the `telemetry` folder yet.
+- **Reopening the window loads only the latest recording.** After several stints minimized, it used to load every one of them in turn.
 
 ## What's new in 0.14.0
 

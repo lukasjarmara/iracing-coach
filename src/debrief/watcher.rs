@@ -93,8 +93,9 @@ impl IbtFolderWatcher {
         })
     }
 
+    /// The latest finished recording; several can wait while the window is minimized.
     pub fn try_recv_ready(&self) -> Option<PathBuf> {
-        self.rx.try_recv().ok()
+        self.rx.try_iter().last()
     }
 
     pub fn default_iracing_telemetry_dir() -> Option<PathBuf> {
