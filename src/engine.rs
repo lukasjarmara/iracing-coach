@@ -4,6 +4,7 @@
 
 use crate::beeps::{BeepEvent, BeepMark, BeepPlayer, BeepScheduler, CueFilter};
 use crate::config::Config;
+use crate::debrief::ibt::format_lap_time;
 use crate::garage61::{Garage61Client, RateLimited};
 use crate::irsdk::{IrsdkEvent, IrsdkReader, LiveSample, SessionInfo};
 use crate::nim::{can_deliver, speak_async, DeliveryContext, NimCoach, RadioCall};
@@ -325,6 +326,9 @@ pub struct CoachEngine {
     player: BeepPlayer,
     scheduler: Option<BeepScheduler>,
     reference: Option<Reference>,
+    /// Lap time of the reference when it is the driver's own best lap of this session.
+    own_best_s: Option<f64>,
+    session_track_m: Option<f64>,
     nim: NimCoach,
     radio_tx: Sender<RadioCall>,
     radio_rx: Receiver<RadioCall>,
@@ -341,6 +345,8 @@ pub struct CoachEngine {
     lap_buf: Vec<Sample>,
     lap_start: Option<f64>,
     lap_valid: bool,
+    /// Incident count at the start of the lap.
+    lap_incidents: i32,
     last_pct: Option<f32>,
     last_time: Option<f64>,
     wraps: i64,
@@ -363,6 +369,8 @@ impl CoachEngine {
             state,
             scheduler: None,
             reference: None,
+            own_best_s: None,
+            session_track_m: None,
             nim,
             radio_tx,
             radio_rx,
@@ -374,6 +382,7 @@ impl CoachEngine {
             lap_buf: Vec::with_capacity(8192),
             lap_start: None,
             lap_valid: false,
+            lap_incidents: 0,
             last_pct: None,
             last_time: None,
             wraps: 0,
@@ -417,6 +426,29 @@ impl CoachEngine {
             }
         }
         self.reference = r;
+        self.own_best_s = None;
+    }
+
+    /// With no other reference for this car and track, the driver's best lap so far becomes it.
+    fn learn_own_lap(&mut self, lap_time_s: f64, incidents: i32) {
+        let wanted = match self.own_best_s {
+            Some(best) => lap_time_s < best,
+            None => self.reference.is_none(),
+        };
+        if !wanted || !self.lap_complete() || incidents > self.lap_incidents {
+            return;
+        }
+        let samples = std::mem::take(&mut self.lap_buf);
+        match Reference::from_samples(samples, self.session_track_m, &self.cfg, "your best lap") {
+            Ok(r) => {
+                print!("{}", r.describe());
+                self.set_reference(Some(r));
+                self.own_best_s = Some(lap_time_s);
+                let time = format_lap_time(Some(lap_time_s));
+                self.set_status(&format!("LIVE \u{b7} your best lap {time}"), true);
+            }
+            Err(e) => eprintln!("[REF] own lap not usable: {e:#}"),
+        }
     }
 
     pub fn set_status(&self, status: &str, connected: bool) {
@@ -425,7 +457,8 @@ impl CoachEngine {
         st.connected = connected;
     }
 
-    pub fn set_session(&self, si: &SessionInfo) {
+    pub fn set_session(&mut self, si: &SessionInfo) {
+        self.session_track_m = Some(f64::from(si.track_length_m));
         let mut st = lock(&self.state);
         st.track = si.track_display_name.clone();
         st.car = si.car_screen_name.clone();
@@ -559,6 +592,9 @@ impl CoachEngine {
                     corner_done = corner;
                 }
                 let cmp = self.finish_lap();
+                if let Some(t0) = self.lap_start {
+                    self.learn_own_lap(crossing - t0, s.incidents);
+                }
                 self.wraps += 1;
                 self.start_lap(crossing);
                 if let Some(cmp) = cmp {
@@ -577,6 +613,9 @@ impl CoachEngine {
             }
             None if pct < 0.02 => self.start_lap(s.session_time - f64::from(pct) * len / speed),
             _ => {}
+        }
+        if self.lap_buf.is_empty() {
+            self.lap_incidents = s.incidents;
         }
         self.last_pct = Some(pct);
         self.last_time = Some(s.session_time);
@@ -748,13 +787,16 @@ impl CoachEngine {
         self.lap_valid = false;
     }
 
-    /// Evaluate the lap just completed; returns the comparison if it was a full lap.
-    fn finish_lap(&mut self) -> Option<LapComparison> {
-        let complete = self.lap_valid
+    fn lap_complete(&self) -> bool {
+        self.lap_valid
             && self.lap_buf.len() >= 200
             && self.lap_buf.first().map(|s| s.dist < 0.03).unwrap_or(false)
-            && self.lap_buf.last().map(|s| s.dist > 0.97).unwrap_or(false);
-        if !complete {
+            && self.lap_buf.last().map(|s| s.dist > 0.97).unwrap_or(false)
+    }
+
+    /// Evaluate the lap just completed; returns the comparison if it was a full lap.
+    fn finish_lap(&mut self) -> Option<LapComparison> {
+        if !self.lap_complete() {
             return None;
         }
         let r = self.reference.as_ref()?;
@@ -848,13 +890,9 @@ pub fn run_live(
                     "[REF] no reference lap: {e:#} (retrying in {}s)",
                     wait.as_secs()
                 );
-                engine.set_status(
-                    &format!(
-                        "LIVE (no reference lap - traces only, retry in {}s)",
-                        wait.as_secs()
-                    ),
-                    true,
-                );
+                if engine.own_best_s.is_none() {
+                    engine.set_status("LIVE (no reference lap - your best lap will be it)", true);
+                }
             }
             None => {}
         }
@@ -964,6 +1002,7 @@ pub fn run_replay(
                 is_on_track: true,
                 on_pit_road: false,
                 abs_active: s.abs_active.unwrap_or(false),
+                incidents: 0,
             });
         }
         if !loop_forever {
@@ -1220,6 +1259,55 @@ mod tests {
         e.tick(&at_line);
         let d = lock(&state).delta_s.unwrap();
         assert!(d.abs() < 0.1, "delta at the line: {d}");
+    }
+
+    #[test]
+    fn own_best_lap_is_the_reference_until_there_is_another() {
+        let lap = |slow| synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], slow);
+        let (mut e, state) = engine_with(&lap(1.0), false);
+        e.set_reference(None);
+        let mut t = 0.0;
+        let mut drive = |e: &mut CoachEngine, slow: f64, incident_at: f64, count: i32| {
+            let l = lap(slow);
+            let before = e.cues_fired;
+            for s in &l {
+                let mut frame = live(s, t + s.elapsed_s);
+                frame.incidents = if s.dist >= incident_at {
+                    count
+                } else {
+                    count - 1
+                };
+                e.tick(&frame);
+            }
+            t += l.last().unwrap().elapsed_s + 1.0 / 60.0;
+            e.cues_fired - before
+        };
+        // Each lap is judged when the next one starts.
+        assert_eq!(drive(&mut e, 1.1, 0.0, 0), 0, "nothing to beep from yet");
+        assert_eq!(
+            drive(&mut e, 1.0, 0.0, 0),
+            3,
+            "the first lap is the reference"
+        );
+        let first = e.own_best_s.unwrap();
+        drive(&mut e, 1.2, 0.0, 0);
+        let best = e.own_best_s.unwrap();
+        assert!(best < first - 1.0, "a faster lap replaces it");
+        drive(&mut e, 0.9, 0.5, 1);
+        assert_eq!(e.own_best_s, Some(best), "a slower lap does not");
+        drive(&mut e, 1.0, 0.0, 1);
+        assert_eq!(
+            e.own_best_s,
+            Some(best),
+            "nor a faster one with an incident"
+        );
+        assert!(lock(&state).status.contains("your best lap"));
+
+        let other = Reference::from_samples(lap(1.3), Some(3000.0), &e.cfg, "other").unwrap();
+        e.set_reference(Some(other));
+        drive(&mut e, 0.9, 0.0, 1);
+        drive(&mut e, 0.9, 0.0, 1);
+        assert_eq!(e.reference().unwrap().source, "other");
     }
 
     #[test]

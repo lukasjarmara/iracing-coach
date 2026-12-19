@@ -341,6 +341,7 @@ pub struct LiveSample {
     pub is_on_track: bool,
     pub on_pit_road: bool,
     pub abs_active: bool,
+    pub incidents: i32,
 }
 
 impl LiveSample {
@@ -359,6 +360,7 @@ impl LiveSample {
             is_on_track: vars.bool(buf, "IsOnTrack").unwrap_or(false),
             on_pit_road: vars.bool(buf, "OnPitRoad").unwrap_or(false),
             abs_active: vars.bool(buf, "BrakeABSactive").unwrap_or(false),
+            incidents: vars.i32(buf, "PlayerCarMyIncidentCount").unwrap_or(0),
         }
     }
 }
