@@ -193,7 +193,7 @@ pub struct ResampledLap {
     pub steer_force_pct: Vec<f32>,
     pub yaw_rate_deg_s: Vec<f32>,
     pub lat_g: Vec<f32>,
-    /// Degrees of steering, + oversteer, - understeer. `None` without a measured yaw rate.
+    /// Degrees of steering, + oversteer, - understeer. `None` without a steering fit.
     pub balance_deg: Option<Vec<f32>>,
     pub rotation_deg_s2: Vec<f32>,
     pub rpm: Vec<f32>,

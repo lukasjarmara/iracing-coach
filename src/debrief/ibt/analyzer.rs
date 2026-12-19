@@ -250,6 +250,10 @@ pub fn fit_steering<'a>(laps: impl Iterator<Item = &'a ResampledLap> + Clone) ->
         }
     }
     let det = cc * gg - cg * cg;
+    // At one constant speed the two can't be told apart.
+    if det <= 1e-6 * cc * gg {
+        return None;
+    }
     let mut fit = SteerFit {
         per_yaw: (cs * gg - gs * cg) / det,
         per_g: (gs * cc - cs * cg) / det,
