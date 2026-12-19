@@ -5,13 +5,13 @@
 use crate::beeps::{BeepEvent, BeepMark, BeepPlayer, BeepScheduler, CueFilter};
 use crate::config::Config;
 use crate::debrief::ibt::format_lap_time;
-use crate::garage61::{Garage61Client, RateLimited};
+use crate::garage61::{write_atomic, Garage61Client, RateLimited};
 use crate::irsdk::{IrsdkEvent, IrsdkReader, LiveSample, SessionInfo};
 use crate::nim::{can_deliver, speak_async, DeliveryContext, NimCoach, RadioCall};
 use crate::overlay::{lock, NextCueHud, SharedState, TracePoint};
 use crate::telemetry::{
-    build_cues, compare_laps, cue_windows, detect_corners, estimate_track_length_m, load_g61_csv,
-    validate_reference_coverage, Corner, CornerCue, LapComparison, RefLookup, Sample,
+    build_cues, compare_laps, cue_windows, detect_corners, estimate_track_length_m, lap_csv,
+    load_g61_csv, validate_reference_coverage, Corner, CornerCue, LapComparison, RefLookup, Sample,
 };
 use anyhow::{anyhow, bail, Result};
 use std::path::{Path, PathBuf};
@@ -114,6 +114,13 @@ impl Reference {
 /// The lap picked in the app for this exact car and track (written by the debrief).
 pub fn chosen_reference_path(cache_dir: &Path, car_id: i32, track_id: i32) -> PathBuf {
     cache_dir.join(format!("chosen_car_{car_id}__track_{track_id}.csv"))
+}
+
+/// The driver's own best lap for this exact car and track, saved by the live coach. Wet laps
+/// are kept apart: dry braking points are no use in the rain.
+pub fn own_lap_path(cache_dir: &Path, (car_id, track_id): (i32, i32), wet: bool) -> PathBuf {
+    let wet = if wet { "__wet" } else { "" };
+    cache_dir.join(format!("own_car_{car_id}__track_{track_id}{wet}.csv"))
 }
 
 /// Resolve the reference CSV: `--ref` > the lap picked in the app for this combo > config
@@ -314,6 +321,7 @@ pub struct EngineOptions {
     pub headless: bool,
 }
 
+const NO_REFERENCE: &str = "LIVE (no reference lap - your best lap will be it)";
 /// Seconds a delivered radio call stays on the overlay.
 const RADIO_SHOW_S: f64 = 12.0;
 /// Seconds the time won or lost in a corner stays on the overlay.
@@ -326,9 +334,12 @@ pub struct CoachEngine {
     player: BeepPlayer,
     scheduler: Option<BeepScheduler>,
     reference: Option<Reference>,
-    /// Lap time of the reference when it is the driver's own best lap of this session.
+    /// Lap time of the reference when it is the driver's own best lap.
     own_best_s: Option<f64>,
     session_track_m: Option<f64>,
+    /// `(car_id, track_id)` of the live session.
+    combo: Option<(i32, i32)>,
+    wet: bool,
     nim: NimCoach,
     radio_tx: Sender<RadioCall>,
     radio_rx: Receiver<RadioCall>,
@@ -373,6 +384,8 @@ impl CoachEngine {
             reference: None,
             own_best_s: None,
             session_track_m: None,
+            combo: None,
+            wet: false,
             nim,
             radio_tx,
             radio_rx,
@@ -433,7 +446,7 @@ impl CoachEngine {
     }
 
     /// With no other reference for this car and track, the driver's best lap so far becomes it.
-    /// It stays through practice, qualifying and race, until the car, track or connection changes.
+    /// It is saved for the next time this car is driven here.
     fn learn_own_lap(&mut self, lap_time_s: f64, incidents: i32) {
         let wanted = match self.own_best_s {
             Some(best) => lap_time_s < best,
@@ -446,13 +459,48 @@ impl CoachEngine {
         let samples = std::mem::take(&mut self.lap_buf);
         match Reference::from_samples(samples, self.session_track_m, &self.cfg, "your best lap") {
             Ok(r) => {
-                print!("{}", r.describe());
-                self.set_reference(Some(r));
-                self.own_best_s = Some(lap_time_s);
-                let time = format_lap_time(Some(lap_time_s));
-                self.set_status(&format!("LIVE \u{b7} your best lap {time}"), true);
+                if let Some(path) = self.own_lap_path() {
+                    let samples = r.samples.clone();
+                    // Off this thread: a slow disk must not delay beeps.
+                    let _ = std::thread::Builder::new().spawn(move || {
+                        if let Err(e) = write_atomic(&path, lap_csv(&samples).as_bytes()) {
+                            eprintln!("[REF] could not save your best lap: {e:#}");
+                        }
+                    });
+                }
+                self.set_own_lap(r, lap_time_s);
             }
             Err(e) => eprintln!("[REF] own lap not usable: {e:#}"),
+        }
+    }
+
+    fn own_lap_path(&self) -> Option<PathBuf> {
+        Some(own_lap_path(
+            Path::new(&self.cfg.cache_dir),
+            self.combo?,
+            self.wet,
+        ))
+    }
+
+    fn set_own_lap(&mut self, r: Reference, lap_time_s: f64) {
+        print!("{}", r.describe());
+        self.set_reference(Some(r));
+        self.own_best_s = Some(lap_time_s);
+        let time = format_lap_time(Some(lap_time_s));
+        self.set_status(&format!("LIVE \u{b7} your best lap {time}"), true);
+    }
+
+    /// Coach from the best lap saved earlier, until another reference is found.
+    fn load_own_lap(&mut self) {
+        let Some(path) = self.own_lap_path().filter(|p| p.is_file()) else {
+            return;
+        };
+        match Reference::load(&path, self.session_track_m, &self.cfg) {
+            Ok(r) => {
+                let lap_time_s = r.lookup.lap_time_s;
+                self.set_own_lap(r, lap_time_s);
+            }
+            Err(e) => eprintln!("[REF] saved lap not usable: {e:#}"),
         }
     }
 
@@ -464,6 +512,7 @@ impl CoachEngine {
 
     pub fn set_session(&mut self, si: &SessionInfo) {
         self.session_track_m = Some(f64::from(si.track_length_m));
+        self.combo = si.combo();
         let mut st = lock(&self.state);
         st.track = si.track_display_name.clone();
         st.car = si.car_screen_name.clone();
@@ -535,6 +584,17 @@ impl CoachEngine {
         if self.last_time.is_some_and(|last| s.session_time < last) {
             // The sim can restart its clock while the telemetry connection remains open.
             self.reset_session_progress();
+        }
+        if s.wet != self.wet {
+            self.wet = s.wet;
+            if self.own_best_s.is_some() {
+                self.set_reference(None);
+                self.set_status(NO_REFERENCE, true);
+            }
+            if self.reference.is_none() {
+                self.lap_valid = false;
+                self.load_own_lap();
+            }
         }
         if !s.is_on_track || !pct.is_finite() || pct < 0.0 {
             self.reset_lap_tracking();
@@ -898,7 +958,7 @@ pub fn run_live(
                     wait.as_secs()
                 );
                 if engine.own_best_s.is_none() {
-                    engine.set_status("LIVE (no reference lap - your best lap will be it)", true);
+                    engine.set_status(NO_REFERENCE, true);
                 }
             }
             None => {}
@@ -942,6 +1002,7 @@ pub fn run_live(
                                     ),
                                     true,
                                 );
+                                engine.load_own_lap();
                             }
                         }
                         None if combo.key.is_none() => {
@@ -1010,6 +1071,7 @@ pub fn run_replay(
                 on_pit_road: false,
                 abs_active: s.abs_active.unwrap_or(false),
                 incidents: 0,
+                wet: false,
             });
         }
         if !loop_forever {
@@ -1324,6 +1386,53 @@ mod tests {
         drive(&mut e, 0.9, 0.0, 1);
         drive(&mut e, 0.9, 0.0, 1);
         assert_eq!(e.reference().unwrap().source, "other");
+    }
+
+    #[test]
+    fn own_best_lap_is_kept_for_the_next_session_dry_and_wet_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let session = SessionInfo {
+            track_length_m: 3000.0,
+            car_id: Some(1),
+            track_id: Some(2),
+            ..Default::default()
+        };
+        let engine = || {
+            let cfg = Config {
+                cache_dir: dir.path().to_string_lossy().into_owned(),
+                ..Config::default()
+            };
+            let state = Arc::new(Mutex::new(LiveState::default()));
+            let mut e = CoachEngine::new(cfg, EngineOptions::default(), state);
+            e.set_session(&session);
+            e.load_own_lap();
+            e
+        };
+        let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
+        let lap_s = lap.last().unwrap().elapsed_s + 1.0 / 60.0;
+        let mut first = engine();
+        assert!(first.reference().is_none());
+        for n in 0..3 {
+            for s in &lap {
+                first.tick(&live(s, n as f64 * lap_s + s.elapsed_s));
+            }
+        }
+        let saved = own_lap_path(dir.path(), (1, 2), false);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !saved.is_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let mut next = engine();
+        let dry = next.own_best_s.expect("the saved lap");
+        assert!((dry - first.own_best_s.unwrap()).abs() < 0.05);
+        let mut frame = live(&lap[0], 0.0);
+        frame.wet = true;
+        next.tick(&frame);
+        assert!(next.reference().is_none(), "no wet lap yet");
+        frame.wet = false;
+        next.tick(&frame);
+        assert_eq!(next.own_best_s, Some(dry));
     }
 
     #[test]

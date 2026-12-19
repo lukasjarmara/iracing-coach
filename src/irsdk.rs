@@ -342,6 +342,8 @@ pub struct LiveSample {
     pub on_pit_road: bool,
     pub abs_active: bool,
     pub incidents: i32,
+    /// iRacing declared the track wet (rain tires allowed).
+    pub wet: bool,
 }
 
 impl LiveSample {
@@ -361,6 +363,7 @@ impl LiveSample {
             on_pit_road: vars.bool(buf, "OnPitRoad").unwrap_or(false),
             abs_active: vars.bool(buf, "BrakeABSactive").unwrap_or(false),
             incidents: vars.i32(buf, "PlayerCarMyIncidentCount").unwrap_or(0),
+            wet: vars.bool(buf, "WeatherDeclaredWet").unwrap_or(false),
         }
     }
 }

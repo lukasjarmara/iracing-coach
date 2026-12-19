@@ -482,7 +482,7 @@ fn remaining_wait(window: Option<(Instant, Duration)>, now: Instant) -> Duration
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::telemetry::testutil::{synthetic_lap, to_csv};
+    use crate::telemetry::{lap_csv, testutil::synthetic_lap};
     use serde_json::json;
     use std::io::{BufRead, BufReader, Write};
     use std::net::{TcpListener, TcpStream};
@@ -645,7 +645,7 @@ mod tests {
         assert!(!p.exists(), "poisoned cache entry removed");
 
         let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
-        write_atomic(&p, to_csv(&lap).as_bytes()).unwrap();
+        write_atomic(&p, lap_csv(&lap).as_bytes()).unwrap();
         assert_eq!(c.get_reference_csv(1, 2, 5, Some(-1), 60.0).unwrap(), p);
         let leftovers = std::fs::read_dir(&dir)
             .unwrap()
@@ -667,7 +667,7 @@ mod tests {
             .path()
             .join("iracing_car_1__track_2__rank_2__age_30.csv");
         let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
-        let csv = to_csv(&lap);
+        let csv = lap_csv(&lap);
         write_atomic(&legacy, csv.as_bytes()).unwrap();
         write_atomic(&requested, csv.as_bytes()).unwrap();
 
@@ -688,7 +688,7 @@ mod tests {
         let reference = dir
             .path()
             .join("iracing_car_1__track_2__rank_2__age_30.csv");
-        let old_lap = to_csv(&synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0));
+        let old_lap = lap_csv(&synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0));
         write_atomic(&reference, old_lap.as_bytes()).unwrap();
         std::fs::File::options()
             .write(true)
@@ -700,7 +700,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = Garage61Client::new("mock-token", dir.path());
         client.api_base = format!("http://{}", listener.local_addr().unwrap());
-        let new_lap = to_csv(&synthetic_lap(3000.0, &[(0.4, 0.8, 0.03)], 1.0));
+        let new_lap = lap_csv(&synthetic_lap(3000.0, &[(0.4, 0.8, 0.03)], 1.0));
         let response_lap = new_lap.clone();
         let server = std::thread::spawn(move || {
             let responses = [
@@ -754,7 +754,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let mut client = Garage61Client::new("mock-token", directory.path());
         client.api_base = format!("http://{}", listener.local_addr().unwrap());
-        let good_lap = to_csv(&synthetic_lap(3000.0, &[(0.4, 0.8, 0.03)], 1.0));
+        let good_lap = lap_csv(&synthetic_lap(3000.0, &[(0.4, 0.8, 0.03)], 1.0));
         let server = std::thread::spawn(move || {
             let responses = [
                 (
@@ -799,8 +799,8 @@ mod tests {
     fn partial_lap_csv_is_rejected_before_caching() {
         let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
         let partial: Vec<_> = lap.iter().copied().filter(|s| s.dist < 0.6).collect();
-        assert!(validate_csv(to_csv(&partial).as_bytes(), 60.0).is_err());
-        assert!(validate_csv(to_csv(&lap).as_bytes(), 60.0).is_ok());
+        assert!(validate_csv(lap_csv(&partial).as_bytes(), 60.0).is_err());
+        assert!(validate_csv(lap_csv(&lap).as_bytes(), 60.0).is_ok());
         assert_ne!(temp_path(Path::new("a.csv")), temp_path(Path::new("a.csv")));
     }
 

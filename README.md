@@ -11,6 +11,10 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.11.0
+
+- **Your best lap is kept for next time.** Without a Garage 61 or chosen lap, the coach now starts from your best lap of earlier sessions, so beeps and delta work from the first corner. Dry and wet laps are kept apart, and the coach switches when iRacing declares the track wet or dry.
+
 ## What's new in 0.10.0
 
 - **Coaching without a reference lap.** When there is no Garage 61 or chosen lap for your car and track, your own best lap becomes the reference. Beeps, live delta and corner times start after your first full lap without an incident, radio calls one lap later. Every faster lap replaces it, it carries over from practice to the race, and a Garage 61 lap takes over once it is found.
@@ -140,7 +144,7 @@ Setup saves entered keys locally in this file. `GARAGE61_TOKEN` and `NVIDIA_NIM_
 | `g61_target_rank` | `5` | Rank among returned clean driver bests with visible telemetry. If the selected lap is unavailable, the coach tries nearby ranks. |
 | `g61_max_age` | `-1` | Current season (`-1`), last two seasons (`-2`), last N days (positive), or all time (`null`). The search widens if the date filter finds no usable laps. |
 | `reference_csv` | `null` | Always use this local CSV, except for a car and track where a lap was picked with **Use lap A** (`cache/chosen_car_<CarID>__track_<TrackID>.csv`) |
-| `cache_dir` | `cache` | Stores downloads by car, track, rank, and age filter. With a Garage 61 token, age-filtered entries are refreshed when a combo loads after 24 hours. Old car/track-only files are available offline. |
+| `cache_dir` | `cache` | Stores your own best laps (`own_car_<CarID>__track_<TrackID>.csv`, wet ones end in `__wet.csv`; delete one to start over) and downloads by car, track, rank, and age filter. With a Garage 61 token, age-filtered entries are refreshed when a combo loads after 24 hours. Old car/track-only files are available offline. |
 | `overlay.*` | | `x`, `y`, `width`, `height` (default 480×220), `fps` (repaint rate while on track, default 60; ~4 Hz while disconnected), `trace_seconds`, `background_alpha` (whole-window opacity on Windows, default `215`, clamped to `120..255` so it can never become invisible), `show_reference` (reference lap and beep marks, default `true`) |
 
 ## How it works

@@ -4,39 +4,27 @@
 use super::ibt::types::ResampledLap;
 use crate::config::Config;
 use crate::engine::{chosen_reference_path, Reference};
+use crate::telemetry::{self, Sample};
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 /// The lap in the coach's reference CSV format.
 pub fn lap_csv(lap: &ResampledLap) -> String {
-    let mut out = String::from(
-        "Speed,LapDistPct,Brake,Throttle,SteeringWheelAngle,Gear,LatAccel,LapCurrentLapTime",
-    );
-    // Without the channel the column stays out: the coach must not read it as "no ABS used".
-    out.push_str(if lap.abs_active.is_some() {
-        ",ABSActive\n"
-    } else {
-        "\n"
-    });
     let last = lap.bins.saturating_sub(1).max(1) as f64;
-    for b in 0..lap.bins {
-        out.push_str(&format!(
-            "{},{},{},{},{},{},{},{}",
-            lap.speed_kph[b] / 3.6,
-            b as f64 / last,
-            lap.brake_pct[b] / 100.0,
-            lap.throttle_pct[b] / 100.0,
-            lap.steering_deg[b].to_radians(),
-            lap.gear[b],
-            lap.lat_g[b] * 9.80665,
-            lap.elapsed_time[b],
-        ));
-        if let Some(abs) = &lap.abs_active {
-            out.push_str(if abs[b] { ",1" } else { ",0" });
-        }
-        out.push('\n');
-    }
-    out
+    let samples: Vec<Sample> = (0..lap.bins)
+        .map(|b| Sample {
+            dist: b as f64 / last,
+            speed_ms: lap.speed_kph[b] / 3.6,
+            brake: lap.brake_pct[b] / 100.0,
+            throttle: lap.throttle_pct[b] / 100.0,
+            steer_rad: lap.steering_deg[b].to_radians(),
+            gear: i32::from(lap.gear[b]),
+            lat_accel: lap.lat_g[b] * 9.80665,
+            abs_active: lap.abs_active.as_ref().map(|abs| abs[b]),
+            elapsed_s: f64::from(lap.elapsed_time[b]),
+        })
+        .collect();
+    telemetry::lap_csv(&samples)
 }
 
 fn label_path(csv: &Path) -> PathBuf {
