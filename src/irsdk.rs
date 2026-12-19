@@ -4,6 +4,7 @@
 //! and platform independent so it can be unit-tested anywhere. Only the tiny
 //! `platform::IrsdkConnection` touches Win32 (`OpenFileMappingW` / `MapViewOfFile`).
 
+use crate::telemetry::at_line;
 use anyhow::{bail, Result};
 use std::collections::HashMap;
 
@@ -42,7 +43,7 @@ pub fn decode_cstr(b: &[u8]) -> String {
     cstr_bytes(b).iter().copied().map(char::from).collect()
 }
 
-fn decode_session_yaml(bytes: &[u8]) -> String {
+pub(crate) fn decode_session_yaml(bytes: &[u8]) -> String {
     let yaml = cstr_bytes(bytes);
     let utf8_declared = yaml.split(|&byte| byte == b'\n').any(|line| {
         let line = std::str::from_utf8(line).unwrap_or_default().trim_start();
@@ -346,7 +347,7 @@ impl LiveSample {
     pub fn from_buffer(vars: &VarMap, buf: &[u8]) -> Self {
         LiveSample {
             session_time: vars.f64(buf, "SessionTime").unwrap_or(0.0),
-            lap_dist_pct: vars.f32(buf, "LapDistPct").unwrap_or(0.0),
+            lap_dist_pct: at_line(vars.f32(buf, "LapDistPct").unwrap_or(0.0)),
             speed: vars.f32(buf, "Speed").unwrap_or(0.0),
             brake: vars.f32(buf, "Brake").unwrap_or(0.0),
             throttle: vars.f32(buf, "Throttle").unwrap_or(0.0),
@@ -371,6 +372,8 @@ pub struct SessionInfo {
     pub track_id: Option<i32>,
     pub driver_car_idx: i32,
     pub car_screen_name: String,
+    /// The player's name.
+    pub user_name: String,
     /// iRacing `CarID` of the player's car (`DriverInfo.Drivers[CarIdx == DriverCarIdx]`).
     pub car_id: Option<i32>,
 }
@@ -549,6 +552,9 @@ impl SessionInfo {
             driver_car_idx,
             car_screen_name: me
                 .and_then(|d| d.get("CarScreenName").cloned())
+                .unwrap_or_default(),
+            user_name: me
+                .and_then(|d| d.get("UserName").cloned())
                 .unwrap_or_default(),
             car_id: me.and_then(|d| int(d, "CarID")).filter(|id| *id > 0),
         }
@@ -998,6 +1004,7 @@ mod tests {
         buf[20..24].copy_from_slice(&2i32.to_le_bytes());
         let s = LiveSample::from_buffer(&vars, &buf);
         assert!((s.lap_dist_pct - 0.25).abs() < 1e-6);
+        assert_eq!([-0.0003, 1.0001, -1.0].map(at_line), [0.0, 1.0, -1.0]);
         assert_eq!(s.gear, 3);
         assert!(s.on_pit_road);
         assert!((s.session_time - 1234.5).abs() < 1e-9);

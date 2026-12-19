@@ -3,7 +3,7 @@
 //! - Fetches lap CSV directly from the Garage 61 REST API (`https://garage61.net/api/v1/laps/{id}/csv`)
 //!   using a Personal Access Token (`Authorization: Bearer <token>`).
 //! - Supports loading one or more Garage 61 CSV laps as a debrief session, OR overlaying a Garage 61
-//!   lap as a pinned reference lap (`L0 / G61`) on top of an already-loaded `.ibt` stint.
+//!   lap as a pinned reference lap (`G61`) on top of an already-loaded `.ibt` stint.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -19,13 +19,14 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::debrief::ibt::analyzer::{
-    analyze_ibt, compute_dynamics_channels, compute_segments_and_envelope, estimate_steer_force_nm,
-    RESAMPLE_BINS,
+    analyze_ibt, comparable_laps, compute_dynamics_channels, compute_segments_and_envelope,
+    estimate_steer_force_nm, RESAMPLE_BINS,
 };
 use crate::debrief::ibt::types::{
     DebriefAnalysis, IbtDiskSubHeader, IbtHeader, LapSummary, ParsedIbt, RawTelemetryChannels,
-    ResampledLap, SessionMeta,
+    ResampledLap, SessionMeta, G61_LAP,
 };
+use crate::telemetry::{fit_to_line, time_to_line};
 
 pub const DEFAULT_G61_CLIENT_ID: &str = "01M98SP158PA2FR7VZRSSCM381";
 pub const G61_REDIRECT_ADDR: &str = "127.0.0.1:41661";
@@ -457,12 +458,15 @@ struct ParsedCsvLap {
     steer_torque_nm: Option<Vec<f32>>,
     lat_accel: Option<Vec<f32>>,
     yaw_rate: Option<Vec<f32>>,
+    abs_active: Option<Vec<bool>>,
     gear: Vec<i32>,
     rpm: Vec<f32>,
     lat: Option<Vec<f64>>,
     lon: Option<Vec<f64>>,
     track_length_meters: f64,
     lap_time_sec: f64,
+    /// Both ends of the file reach the line.
+    complete: bool,
     missing_optional: Vec<String>,
 }
 
@@ -535,6 +539,7 @@ fn parse_single_g61_csv(
     );
     let c_lat_accel = find_col(&cols, &["lataccel", "lat_accel", "lateralaccel"]);
     let c_yaw_rate = find_col(&cols, &["yawrate", "yaw_rate"]);
+    let c_abs = find_col(&cols, &["absactive", "brakeabsactive"]);
     let c_gear = find_col(&cols, &["gear"]);
     let c_rpm = find_col(&cols, &["rpm"]);
     let c_lat = find_col(&cols, &["lat", "latitude"]);
@@ -549,6 +554,7 @@ fn parse_single_g61_csv(
     let mut raw_steer_torque = c_steer_torque.map(|_| Vec::new());
     let mut raw_lat_accel = c_lat_accel.map(|_| Vec::new());
     let mut raw_yaw_rate = c_yaw_rate.map(|_| Vec::new());
+    let mut abs_active = c_abs.map(|_| Vec::new());
     let mut raw_gear = Vec::new();
     let mut raw_rpm = Vec::new();
     let mut raw_lat = if c_lat.is_some() && c_lon.is_some() {
@@ -587,6 +593,13 @@ fn parse_single_g61_csv(
         }
         if let Some(yr_v) = raw_yaw_rate.as_mut() {
             yr_v.push(parse_f64_cell(&parts, c_yaw_rate).unwrap_or(0.0) as f32);
+        }
+        if let (Some(out), Some(i)) = (abs_active.as_mut(), c_abs) {
+            out.push(
+                parts
+                    .get(i)
+                    .is_some_and(|v| crate::telemetry::parse_bool(v.trim_matches('"'))),
+            );
         }
         raw_gear.push(parse_f64_cell(&parts, c_gear).unwrap_or(0.0).round() as i32);
         raw_rpm.push(parse_f64_cell(&parts, c_rpm).unwrap_or(0.0) as f32);
@@ -662,7 +675,7 @@ fn parse_single_g61_csv(
     };
 
     // Time channel: use explicit time if complete & increasing, else integrate ds / v
-    let session_time = if raw_time.len() == n && raw_time[n - 1] > raw_time[0] + 1.0 {
+    let mut session_time: Vec<f64> = if raw_time.len() == n && raw_time[n - 1] > raw_time[0] + 1.0 {
         let t0 = raw_time[0];
         raw_time.iter().map(|&t| t - t0).collect()
     } else {
@@ -678,7 +691,19 @@ fn parse_single_g61_csv(
         t
     };
 
-    let lap_time_sec = (session_time[n - 1] - session_time[0]).max(0.0);
+    // Times count from the line, which is up to one sample before the first row.
+    let step = |i: usize| {
+        let d = lap_dist_pct[i] - lap_dist_pct[i - 1];
+        (d, session_time[i] - session_time[i - 1])
+    };
+    let ((d0, t0), (d1, t1)) = (step(1), step(n - 1));
+    let before = time_to_line(lap_dist_pct[0], d0, t0);
+    let after = time_to_line(1.0 - lap_dist_pct[n - 1], d1, t1);
+    let complete = before.is_some() && after.is_some();
+    for t in &mut session_time {
+        *t += before.unwrap_or(0.0);
+    }
+    let lap_time_sec = session_time[n - 1] + after.unwrap_or(0.0);
 
     let mut missing_optional = Vec::new();
     if c_throttle.is_none() {
@@ -709,12 +734,14 @@ fn parse_single_g61_csv(
         steer_torque_nm: raw_steer_torque,
         lat_accel: raw_lat_accel,
         yaw_rate: raw_yaw_rate,
+        abs_active,
         gear: raw_gear,
         rpm: raw_rpm,
         lat: raw_lat,
         lon: raw_lon,
         track_length_meters: effective_track_len,
         lap_time_sec,
+        complete,
         missing_optional,
     })
 }
@@ -921,6 +948,11 @@ pub fn analyze_g61_csv_laps(
             yaw_rate,
             wind_along_ms: None,
             wheel_speeds: None,
+            abs_active: parsed_laps
+                .iter()
+                .map(|l| l.abs_active.clone())
+                .collect::<Option<Vec<_>>>()
+                .map(|laps| laps.concat()),
             slide_deg: None,
             lat,
             lon,
@@ -938,6 +970,9 @@ pub fn overlay_g61_reference_lap(
 ) -> Result<i32, String> {
     let track_len = analysis.meta.track_length_meters;
     let parsed = parse_single_g61_csv(csv_text, 0, track_len)?;
+    if !parsed.complete {
+        return Err("This Garage 61 lap doesn't run from line to line.".to_string());
+    }
 
     // Resample to RESAMPLE_BINS
     let mut dists = Vec::with_capacity(parsed.sample_count);
@@ -966,6 +1001,7 @@ pub fn overlay_g61_reference_lap(
     let mut rpm = vec![0.0f32; bins];
     let mut gear = vec![0i8; bins];
     let mut resampled_la = parsed.lat_accel.as_ref().map(|_| vec![0.0f32; bins]);
+    let mut resampled_abs = parsed.abs_active.as_ref().map(|_| vec![false; bins]);
     let mut resampled_yr = parsed.yaw_rate.as_ref().map(|_| vec![0.0f32; bins]);
     let max_ffb = analysis.meta.max_ffb_nm.max(1.0);
 
@@ -1019,10 +1055,21 @@ pub fn overlay_g61_reference_lap(
         if let (Some(out), Some(src)) = (resampled_la.as_mut(), parsed.lat_accel.as_ref()) {
             out[b] = src[i0] * (1.0 - a) + src[i1] * a;
         }
+        if let (Some(out), Some(src)) = (resampled_abs.as_mut(), parsed.abs_active.as_ref()) {
+            out[b] = src[if a < 0.5 { i0 } else { i1 }];
+        }
         if let (Some(out), Some(src)) = (resampled_yr.as_mut(), parsed.yaw_rate.as_ref()) {
             out[b] = src[i0] * (1.0 - a) + src[i1] * a;
         }
     }
+
+    let at = |k: usize| (dists[k], parsed.session_time[idxs[k]]);
+    fit_to_line(
+        &mut elapsed_time,
+        at(0),
+        at(dists.len() - 1),
+        parsed.lap_time_sec,
+    );
 
     let (yaw_rate_deg_s, lat_g, balance_index, rotation_deg_s2) = compute_dynamics_channels(
         &elapsed_time,
@@ -1037,7 +1084,7 @@ pub fn overlay_g61_reference_lap(
     let max_spd = speed_kph.iter().copied().fold(0.0f32, f32::max);
     let min_spd = speed_kph.iter().copied().fold(f32::INFINITY, f32::min);
 
-    let ref_lap_num = 0; // L0 reserved for Garage 61 imported reference
+    let ref_lap_num = G61_LAP;
     analysis.resampled_laps.insert(
         ref_lap_num,
         ResampledLap {
@@ -1057,10 +1104,11 @@ pub fn overlay_g61_reference_lap(
             rpm,
             gear,
             wind_along_ms: None,
+            abs_active: resampled_abs,
         },
     );
 
-    // Replace existing L0 if re-importing
+    // Replace an earlier import
     analysis.laps.retain(|l| l.lap_number != ref_lap_num);
     analysis.laps.insert(
         0,
@@ -1076,23 +1124,14 @@ pub fn overlay_g61_reference_lap(
         },
     );
 
-    // Recalculate deltas against new L0 ref
+    // Recalculate deltas against the new reference
     for l in &mut analysis.laps {
         l.delta_to_best_sec = l.lap_time_sec - parsed.lap_time_sec;
     }
 
-    let clean_nums: Vec<i32> = analysis
-        .laps
-        .iter()
-        .filter(|l| l.is_clean && analysis.resampled_laps.contains_key(&l.lap_number))
-        .map(|l| l.lap_number)
-        .collect();
-    let (segs, env, theo) = compute_segments_and_envelope(
-        &analysis.resampled_laps,
-        ref_lap_num,
-        &clean_nums,
-        track_len,
-    );
+    let own_laps = comparable_laps(&analysis.laps, &analysis.resampled_laps);
+    let (segs, env, theo) =
+        compute_segments_and_envelope(&analysis.resampled_laps, ref_lap_num, &own_laps, track_len);
     analysis.segments = segs;
     analysis.envelope = env;
     analysis.theoretical_best_sec = theo;

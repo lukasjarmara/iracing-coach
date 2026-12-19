@@ -165,6 +165,7 @@ pub fn print_cli_debrief(args: &[String]) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::debrief::ibt::analyzer::compute_segments_and_envelope;
+    use crate::debrief::ibt::types::G61_LAP;
 
     #[test]
     fn a_debrief_lap_becomes_the_overlay_reference_for_its_combo() {
@@ -174,16 +175,31 @@ mod tests {
         let d = analyze_ibt(&parsed);
         let n = d.default_ref_lap.unwrap();
         let lap = &d.resampled_laps[&n];
-        let lap_time = d.laps.iter().find(|l| l.lap_number == n).unwrap().lap_time_sec;
+        let lap_time = d
+            .laps
+            .iter()
+            .find(|l| l.lap_number == n)
+            .unwrap()
+            .lap_time_sec;
 
         let dir = tempfile::tempdir().unwrap();
         overlay_lap::choose(dir.path(), combo, lap, "Lap 3").unwrap();
-        assert_eq!(overlay_lap::chosen_label(dir.path(), combo).as_deref(), Some("Lap 3"));
-        assert!(overlay_lap::chosen_label(dir.path(), (169, 1)).is_none(), "other track");
+        assert_eq!(
+            overlay_lap::chosen_label(dir.path(), combo).as_deref(),
+            Some("Lap 3")
+        );
+        assert!(
+            overlay_lap::chosen_label(dir.path(), (169, 1)).is_none(),
+            "other track"
+        );
 
         let path = crate::engine::chosen_reference_path(dir.path(), combo.0, combo.1);
         let r = crate::engine::Reference::load(&path, Some(7000.0), &Default::default()).unwrap();
-        assert!((r.lookup.lap_time_s - lap_time).abs() < 0.1, "{} vs {lap_time}", r.lookup.lap_time_s);
+        assert!(
+            (r.lookup.lap_time_s - lap_time).abs() < 0.1,
+            "{} vs {lap_time}",
+            r.lookup.lap_time_s
+        );
         assert!(!r.cues.is_empty());
 
         overlay_lap::clear(dir.path(), combo).unwrap();
@@ -308,12 +324,15 @@ mod tests {
             "Estimated steer force should be non-trivial"
         );
 
-        // Overlay Garage 61 CSV as L0 reference onto existing .ibt stint
+        // Overlay Garage 61 CSV as reference onto existing .ibt stint
         let ref_num = overlay_g61_reference_lap(&mut debrief, &lap3_csv)
             .expect("G61 reference overlay should succeed");
-        assert_eq!(ref_num, 0);
-        assert!(debrief.resampled_laps.contains_key(&0));
-        assert_eq!(debrief.default_ref_lap, Some(0));
+        assert_eq!(ref_num, G61_LAP);
+        let cut = lap3_csv.lines().count() * 96 / 100;
+        let cut: Vec<&str> = lap3_csv.lines().take(cut).collect();
+        assert!(overlay_g61_reference_lap(&mut debrief, &cut.join("\n")).is_err());
+        assert!(debrief.resampled_laps.contains_key(&G61_LAP));
+        assert_eq!(debrief.default_ref_lap, Some(G61_LAP));
 
         // OAuth PKCE S256 & /laps JSON parser
         use crate::debrief::garage61::{
@@ -333,6 +352,111 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].id, "01LAP");
         assert_eq!(listed[0].track_name, "Circuit de Spa-Francorchamps");
+    }
+
+    #[test]
+    fn unfinished_laps_never_become_the_reference() {
+        let base = parse_ibt_bytes(&generate_sample_ibt_bytes(20)).unwrap();
+        let mut cut = base.clone();
+        let last = *base.channels.lap.last().unwrap();
+        let first = cut.channels.lap.iter().position(|&l| l == last).unwrap();
+        let half = first + (cut.channels.sample_count - first) / 2;
+        cut.channels = base.channels.slice(0..half);
+        // Nothing is clean, so any complete lap may serve, but not the half-driven one.
+        cut.channels.incident_count = (0..half as i32).collect();
+        let a = analyze_ibt(&cut);
+        assert_eq!(a.clean_lap_count, 0);
+        assert!(
+            a.default_ref_lap.is_some_and(|l| l != last),
+            "{:?}",
+            a.default_ref_lap
+        );
+    }
+
+    #[test]
+    fn a_lap_counter_that_never_moves_still_splits_into_laps() {
+        let base = parse_ibt_bytes(&generate_sample_ibt_bytes(20)).unwrap();
+        let mut stuck = base.clone();
+        stuck.channels.lap.fill(0);
+        let (a, b) = (analyze_ibt(&base), analyze_ibt(&stuck));
+        assert!(b.laps.len() >= 3);
+        assert_eq!(a.laps.len(), b.laps.len());
+    }
+
+    #[test]
+    fn laps_are_timed_from_line_to_line() {
+        let mut p = parse_ibt_bytes(&generate_sample_ibt_bytes(20)).unwrap();
+        // 20 s laps at a steady 30 Hz and constant speed, the line falling between two samples.
+        let n = p.channels.sample_count;
+        for i in 0..n {
+            let laps = (i as f64 + 0.3) / 600.0;
+            p.channels.session_time[i] = i as f64 / 30.0;
+            p.channels.lap[i] = laps as i32 + 1;
+            p.channels.lap_dist_pct[i] = laps.fract() as f32;
+            p.channels.tow_time[i] = 0.0;
+        }
+        let a = analyze_ibt(&p);
+        let whole = &a.laps[..a.laps.len() - 1];
+        assert!(whole.len() > 3);
+        for l in whole {
+            assert!((l.lap_time_sec - 20.0).abs() < 1e-3, "{}", l.lap_time_sec);
+            let t = &a.resampled_laps[&l.lap_number].elapsed_time;
+            assert_eq!(t[0], 0.0);
+            assert!((t[t.len() - 1] - 20.0).abs() < 1e-3);
+        }
+    }
+
+    #[test]
+    fn debrief_and_coach_number_the_turns_alike() {
+        use crate::telemetry::{detect_corners, parse_g61_csv, DEFAULT_CORNER_MIN_LAT_G};
+        let a = analyze_ibt(&parse_ibt_bytes(&generate_sample_ibt_bytes(60)).unwrap());
+        let lap = &a.resampled_laps[&a.default_ref_lap.unwrap()];
+        let csv = overlay_lap::lap_csv(lap);
+        let corners = detect_corners(
+            &parse_g61_csv(csv.as_bytes(), 60.0).unwrap(),
+            DEFAULT_CORNER_MIN_LAT_G,
+        );
+        let mut matched = 0;
+        for s in &a.segments {
+            let here = corners
+                .iter()
+                .find(|c| c.start_pct <= s.apex_pct && s.apex_pct <= c.end_pct);
+            if let Some(c) = here {
+                matched += 1;
+                // "T5", "T5a" or "T5–6"
+                let turns: Vec<usize> = s
+                    .label
+                    .split(|c: char| !c.is_ascii_digit())
+                    .filter_map(|n| n.parse().ok())
+                    .collect();
+                assert!(
+                    (turns[0]..=turns[turns.len() - 1]).contains(&c.turn),
+                    "{} at {:.3} is the coach's T{}",
+                    s.label,
+                    s.apex_pct,
+                    c.turn
+                );
+            }
+        }
+        assert!(matched > 0);
+    }
+
+    #[test]
+    fn a_picked_lap_keeps_its_abs_or_says_it_has_none() {
+        use crate::telemetry::parse_g61_csv;
+        let a = analyze_ibt(&parse_ibt_bytes(&generate_sample_ibt_bytes(20)).unwrap());
+        let mut lap = a.resampled_laps[&a.default_ref_lap.unwrap()].clone();
+        let read = |lap: &crate::debrief::ibt::types::ResampledLap| {
+            parse_g61_csv(overlay_lap::lap_csv(lap).as_bytes(), 60.0).unwrap()
+        };
+        lap.abs_active = None;
+        assert!(read(&lap).iter().all(|s| s.abs_active.is_none()));
+        lap.abs_active = Some((0..lap.bins).map(|b| b == 5).collect());
+        let s = read(&lap);
+        assert_eq!(
+            (s[5].abs_active, s[6].abs_active),
+            (Some(true), Some(false))
+        );
     }
 
     #[test]
@@ -395,12 +519,36 @@ mod tests {
         assert_eq!(last.lap_number, clean_lap);
         assert_eq!(last.exclude_reasons, vec![R::Partial]);
         assert_eq!(R::Partial.badge(), "DNF");
+        // Also when only the last few percent are missing: its short time must not win.
+        let nearly = lap_idx[lap_idx.len() * 97 / 100];
+        quit.channels = base.channels.slice(0..nearly);
+        let last = analyze_ibt(&quit).laps.last().unwrap().clone();
+        assert_eq!(last.exclude_reasons, vec![R::Partial]);
+        // The pits don't make it a full lap either.
+        *quit.channels.on_pit_road.last_mut().unwrap() = 1;
+        let last = analyze_ibt(&quit).laps.last().unwrap().clone();
+        assert_eq!(last.exclude_reasons, vec![R::Inlap, R::Partial]);
+
+        // Driven again under the same number after a reset (-1 off track): the full lap stays.
+        let mut again = base.clone();
+        let first: Vec<usize> = (0..lap_idx[0])
+            .filter(|&i| base.channels.lap[i] == clean_lap - 1)
+            .collect();
+        let (attempt, _) = first.split_at(first.len() / 2);
+        for (k, &i) in attempt.iter().enumerate() {
+            again.channels.lap[i] = clean_lap;
+            if k > attempt.len() - 20 {
+                again.channels.lap_dist_pct[i] = -1.0;
+            }
+        }
+        assert_eq!(reasons(&again, clean_lap), vec![]);
 
         // Practice + race in one file: analysed separately, race lap 1 flagged START.
         let mut multi = base.clone();
         let split = lap_idx[0];
         for i in split..multi.channels.sample_count {
             multi.channels.session_num[i] = 2;
+            multi.channels.lap[i] -= clean_lap - 1;
         }
         multi.meta.session_types = vec![(0, "Practice".into()), (2, "Race".into())];
         let sessions = analyze_sessions(&multi);
@@ -409,7 +557,7 @@ mod tests {
         assert_eq!(sessions[1].meta.session_type, "Race");
         assert!(sessions[0].laps.iter().all(|l| l.lap_number < clean_lap));
         let race_first = &sessions[1].laps[0];
-        assert_eq!(race_first.lap_number, clean_lap);
+        assert_eq!(race_first.lap_number, 1);
         assert!(race_first.exclude_reasons.contains(&R::Start) && !race_first.is_clean);
         assert_eq!(
             sessions[0].laps.len() + sessions[1].laps.len(),
@@ -460,6 +608,7 @@ mod tests {
                     rotation_deg_s2: z.clone(),
                     rpm: z,
                     gear: vec![4; bins],
+                    abs_active: None,
                     wind_along_ms: Some(vec![head as f32; bins]),
                 }
             };

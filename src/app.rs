@@ -6,7 +6,7 @@ use crate::debrief::ui::{StintDebriefApp, BRAKE_RED, GAIN_GREEN, INK_COLOR, INK_
 use crate::supervisor::{CoachState, Supervisor};
 use crate::update::{self, Release};
 use eframe::egui::{self, Color32, RichText};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -60,14 +60,7 @@ impl MainApp {
         config: PathBuf,
     ) -> Self {
         let mut debrief = StintDebriefApp::new(cc, initial_file);
-        let cfg = Config::load_file(&config).ok().flatten();
-        if let Some(cfg) = &cfg {
-            debrief.use_g61_token_if_unset(&cfg.garage61_token);
-        }
-        // The coach runs from the exe's folder, so its relative cache dir starts there.
-        let cache_dir = cfg.unwrap_or_default().cache_dir;
-        let base = config.parent().unwrap_or(std::path::Path::new("."));
-        debrief.set_overlay_cache(base.join(cache_dir));
+        apply_settings(&mut debrief, &config);
         let ctx = cc.egui_ctx.clone();
         let coach = Supervisor::start(exe, config, move || ctx.request_repaint());
 
@@ -96,6 +89,15 @@ impl MainApp {
             },
         }
     }
+}
+
+/// Hands the debrief what it shares with the coach.
+fn apply_settings(debrief: &mut StintDebriefApp, config: &Path) {
+    let cfg = Config::load_file(config).ok().flatten().unwrap_or_default();
+    debrief.set_settings_token(&cfg.garage61_token);
+    // The coach runs from the exe's folder, so its relative cache dir starts there.
+    let base = config.parent().unwrap_or(Path::new("."));
+    debrief.set_overlay_cache(base.join(cfg.cache_dir));
 }
 
 impl Shell {
@@ -129,7 +131,8 @@ impl Shell {
         let ctx = ui.ctx().clone();
         // Right-to-left: Settings sits at the far right.
         if ui.button("Settings").clicked() {
-            self.coach.open_setup();
+            let ctx = ctx.clone();
+            self.coach.open_setup(move || ctx.request_repaint());
         }
         match self.update_state() {
             UpdateState::Available(release) => {
@@ -230,6 +233,10 @@ impl eframe::App for MainApp {
                 TITLE.to_string()
             };
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        }
+
+        if shell.coach.take_settings_changed() {
+            apply_settings(&mut self.debrief, shell.coach.config_path());
         }
 
         // Minimized: keep the window idle (playback would repaint every frame).

@@ -9,7 +9,7 @@ use crate::irsdk::{IrsdkEvent, IrsdkReader, LiveSample, SessionInfo};
 use crate::nim::{can_deliver, speak_async, DeliveryContext, NimCoach, RadioCall};
 use crate::overlay::{lock, NextCueHud, SharedState, TracePoint};
 use crate::telemetry::{
-    build_cues, compare_laps, detect_corners, estimate_track_length_m, load_g61_csv,
+    build_cues, compare_laps, cue_windows, detect_corners, estimate_track_length_m, load_g61_csv,
     validate_reference_coverage, Corner, CornerCue, LapComparison, RefLookup, Sample,
 };
 use anyhow::{anyhow, bail, Result};
@@ -315,6 +315,8 @@ pub struct EngineOptions {
 
 /// Seconds a delivered radio call stays on the overlay.
 const RADIO_SHOW_S: f64 = 12.0;
+/// Seconds the time won or lost in a corner stays on the overlay.
+const CORNER_SHOW_S: f64 = 4.0;
 
 pub struct CoachEngine {
     cfg: Config,
@@ -329,6 +331,8 @@ pub struct CoachEngine {
     pending_radio: Option<String>,
     /// Session time the radio call on the overlay was delivered.
     radio_at: Option<f64>,
+    /// Session time the corner delta on the overlay appeared.
+    corner_at: Option<f64>,
     /// Bumped on every session/reference change or disconnect.
     session_gen: u64,
     /// Bumped on every lap start or lap reset. Radio calls are only delivered during the
@@ -364,6 +368,7 @@ impl CoachEngine {
             radio_rx,
             pending_radio: None,
             radio_at: None,
+            corner_at: None,
             session_gen: 0,
             lap_seq: 0,
             lap_buf: Vec::with_capacity(8192),
@@ -408,6 +413,7 @@ impl CoachEngine {
             if r.is_none() {
                 st.next_cue = None;
                 st.delta_s = None;
+                st.corner = None;
             }
         }
         self.reference = r;
@@ -444,6 +450,7 @@ impl CoachEngine {
         st.last_lap_delta_s = None;
         st.next_cue = None;
         st.last_cue = None;
+        st.corner = None;
         st.radio = None;
         st.trace.clear();
         st.beeps.clear();
@@ -531,6 +538,7 @@ impl CoachEngine {
         }
 
         // 2) Lap boundaries.
+        let mut corner_done = None;
         let len = self.track_len();
         let speed = f64::from(s.speed.max(1.0));
         match self.last_pct {
@@ -546,6 +554,10 @@ impl CoachEngine {
                 let previous_time = self.last_time.unwrap_or(s.session_time);
                 let dt = (s.session_time - previous_time).max(0.0);
                 let crossing = previous_time + frac * dt;
+                let corner = self.corner_delta(1.0, crossing);
+                if corner.is_some() {
+                    corner_done = corner;
+                }
                 let cmp = self.finish_lap();
                 self.wraps += 1;
                 self.start_lap(crossing);
@@ -583,7 +595,7 @@ impl CoachEngine {
                 steer_rad: s.steering_wheel_angle,
                 gear: s.gear,
                 lat_accel: s.lat_accel,
-                abs_active: s.abs_active,
+                abs_active: Some(s.abs_active),
                 elapsed_s: e,
             });
         }
@@ -592,6 +604,10 @@ impl CoachEngine {
             (Some(e), Some(r)) => Some(e - r.lookup.elapsed_at(f64::from(pct))),
             _ => None,
         };
+
+        if corner_done.is_none() {
+            corner_done = self.corner_delta(f64::from(pct), s.session_time);
+        }
 
         // 4) Radio: accept calls for THIS session + lap only; deliver on track, off pit
         // road, on a straight, traffic clear, off the brakes and >= 4.5 s (reference time)
@@ -646,6 +662,16 @@ impl CoachEngine {
             st.speed_kmh = s.speed * 3.6;
             st.delta_s = delta;
             st.next_cue = next_cue;
+            if corner_done.is_some() {
+                st.corner = corner_done;
+                self.corner_at = Some(s.session_time);
+            } else if self
+                .corner_at
+                .is_some_and(|t| s.session_time - t > CORNER_SHOW_S)
+            {
+                st.corner = None;
+                self.corner_at = None;
+            }
             if let Some(msg) = delivered {
                 st.radio = Some(msg);
                 self.radio_at = Some(s.session_time);
@@ -667,12 +693,44 @@ impl CoachEngine {
                 throttle: s.throttle,
                 steer_deg: s.steering_wheel_angle.to_degrees(),
                 speed_kmh: s.speed * 3.6,
+                abs: s.abs_active,
             });
             if let Some(ev) = &cue {
                 st.beeps.push_back(BeepMark::fired(ev, pos));
             }
         }
         cue
+    }
+
+    /// Time won or lost in the corner whose window ended between the last recorded sample and
+    /// `pct` (reached at session time `t`). A window that runs over the line ends at the line.
+    fn corner_delta(&self, pct: f64, t: f64) -> Option<(usize, f64)> {
+        let (r, t0) = (self.reference.as_ref()?, self.lap_start?);
+        // The sample at `pct` itself is already recorded, except at the line.
+        let buf = match self.lap_buf.split_last() {
+            Some((last, rest)) if last.dist >= pct => rest,
+            _ => &self.lap_buf[..],
+        };
+        let prev = buf.last()?.dist;
+        if !self.lap_valid {
+            return None;
+        }
+        let (cue, (start, _)) = r
+            .cues
+            .iter()
+            .zip(cue_windows(&r.cues))
+            .find(|(_, (_, end))| (prev..pct).contains(&(end.min(1.0) - 1e-9)))?;
+        let gap = |dist: f64, elapsed: f64| elapsed - r.lookup.elapsed_at(dist);
+        let before = if start <= 0.0 {
+            0.0
+        } else {
+            // Nothing recorded inside the window: a gap in the telemetry.
+            let s = self
+                .lap_buf
+                .get(self.lap_buf.partition_point(|s| s.dist < start))?;
+            gap(s.dist, s.elapsed_s)
+        };
+        Some((cue.turn, gap(pct, t - t0) - before))
     }
 
     fn start_lap(&mut self, t0: f64) {
@@ -905,7 +963,7 @@ pub fn run_replay(
                 car_left_right: Some(1),
                 is_on_track: true,
                 on_pit_road: false,
-                abs_active: s.abs_active,
+                abs_active: s.abs_active.unwrap_or(false),
             });
         }
         if !loop_forever {
@@ -1020,6 +1078,40 @@ mod tests {
     }
 
     #[test]
+    fn corner_delta_shows_after_the_corner_and_then_clears() {
+        let zones = [(0.2, 0.9, 0.02), (0.6, 0.9, 0.02), (0.95, 0.9, 0.02)];
+        let reference = synthetic_lap(3000.0, &zones, 1.0);
+        let slow = synthetic_lap(
+            3000.0,
+            &[(0.2, 0.9, 0.02), (0.58, 0.9, 0.04), (0.95, 0.9, 0.02)],
+            1.0,
+        );
+        let (mut e, state) = engine_with(&reference, false);
+        let mut seen: Vec<(usize, f64, f64)> = Vec::new();
+        let mut cleared = false;
+        let lap_time = slow.last().unwrap().elapsed_s + 1.0 / 60.0;
+        let next_lap = slow.iter().take(60).map(|s| (s, lap_time));
+        for (s, t0) in slow.iter().map(|s| (s, 0.0)).chain(next_lap) {
+            e.tick(&live(s, t0 + s.elapsed_s));
+            match lock(&state).corner {
+                Some((turn, d)) if seen.last().is_none_or(|l| l.0 != turn) => {
+                    seen.push((turn, d, s.dist));
+                }
+                None if !seen.is_empty() => cleared = true,
+                _ => {}
+            }
+        }
+        // The last corner's window runs over the line, so it closes there.
+        let turns: Vec<usize> = seen.iter().map(|s| s.0).collect();
+        assert_eq!(turns, vec![1, 2, 3], "{seen:?}");
+        assert!(seen[0].1.abs() < 0.03 && seen[2].1.abs() < 0.03, "{seen:?}");
+        assert!(seen[1].1 > 0.3, "{seen:?}");
+        assert!((0.6..0.75).contains(&seen[1].2), "{seen:?}");
+        assert!(seen[2].2 < 0.05, "{seen:?}");
+        assert!(cleared);
+    }
+
+    #[test]
     fn slower_replay_shows_positive_delta_and_radio_names_turn() {
         let reference = synthetic_lap(3000.0, &[(0.2, 0.9, 0.02), (0.6, 0.9, 0.02)], 1.0);
         let slow = synthetic_lap(3000.0, &[(0.2, 0.9, 0.02), (0.58, 0.9, 0.04)], 1.0);
@@ -1099,6 +1191,19 @@ mod tests {
         // Brake at 0.5 and the S/F-spanning brake at 0.98 each fire exactly once per lap.
         assert_eq!(finals, vec![2, 2, 2]);
         assert!(e.last_comparison.is_some());
+    }
+
+    #[test]
+    fn a_telemetry_gap_before_the_line_does_not_crash() {
+        // The last corner's window runs over the line and nothing is recorded inside it.
+        let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02), (0.97, 0.9, 0.02)], 1.0);
+        let (mut e, _) = engine_with(&lap, false);
+        for s in lap.iter().filter(|s| s.dist < 0.94) {
+            e.tick(&live(s, s.elapsed_s));
+        }
+        let end = lap.last().unwrap().elapsed_s;
+        e.tick(&live(&lap[2], end + 0.05));
+        assert_eq!(e.wraps, 1);
     }
 
     #[test]

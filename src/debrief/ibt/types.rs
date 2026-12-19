@@ -113,6 +113,7 @@ pub struct RawTelemetryChannels {
     pub wind_along_ms: Option<Vec<f32>>,
     /// LF, RF, LR, RR wheel speeds (m/s). Some cars' recordings don't have them.
     pub wheel_speeds: Option<Vec<[f32; 4]>>,
+    pub abs_active: Option<Vec<bool>>,
     /// Angle between where the car points and where it is going (degrees).
     pub slide_deg: Option<Vec<f32>>,
     pub lat: Option<Vec<f64>>,
@@ -157,6 +158,9 @@ impl LapExcludeReason {
     }
 }
 
+/// Lap number of a Garage 61 lap laid over a stint. iRacing's own count starts at 0.
+pub const G61_LAP: i32 = -1;
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct LapSummary {
@@ -190,6 +194,8 @@ pub struct ResampledLap {
     pub gear: Vec<i8>,
     /// Wind along the car's heading (m/s), when the recording has wind and heading.
     pub wind_along_ms: Option<Vec<f32>>,
+    /// `None` when the recording has no ABS channel.
+    pub abs_active: Option<Vec<bool>>,
 }
 
 #[derive(Debug, Clone)]
@@ -204,6 +210,8 @@ pub struct CornerSegment {
     pub start_meters: f64,
     pub end_meters: f64,
     pub best_time_sec: f64,
+    /// The fastest lap through here, when that isn't the reference lap.
+    pub faster_lap: Option<i32>,
     pub ref_time_sec: f64,
     pub median_loss_sec: f64,
     pub max_loss_sec: f64,
@@ -278,6 +286,7 @@ impl RawTelemetryChannels {
             yaw_rate: self.yaw_rate.as_ref().map(v),
             wind_along_ms: self.wind_along_ms.as_ref().map(v),
             wheel_speeds: self.wheel_speeds.as_ref().map(|x| x[r.clone()].to_vec()),
+            abs_active: self.abs_active.as_ref().map(|x| x[r.clone()].to_vec()),
             slide_deg: self.slide_deg.as_ref().map(v),
             lat: self.lat.as_ref().map(|x| x[r.clone()].to_vec()),
             lon: self.lon.as_ref().map(|x| x[r.clone()].to_vec()),
