@@ -8,6 +8,7 @@ use crate::debrief::charts::{self, plot_turn_labels, Charts, DRAG_ZOOM_REQ, Y};
 use crate::debrief::garage61::{
     analyze_g61_csv_laps, check_g61_token, fetch_g61_lap_csv, lap_is_from_car, list_g61_fast_laps,
     list_g61_laps, overlay_g61_reference_lap, parse_g61_csv_files, G61LapSummary, G61_TOKEN_PAGE,
+    TOKEN_REJECTED,
 };
 use crate::debrief::ibt::analyzer::{
     analyze_ibt, analyze_sessions, comparable_laps, compare_corner, compute_segments_and_envelope,
@@ -66,6 +67,7 @@ enum TrackTraceMode {
     YawRate,
 }
 
+#[derive(Clone)]
 struct ChartSelection {
     speed: bool,
     pedals: bool,
@@ -82,6 +84,16 @@ struct ChartSelection {
 }
 
 impl ChartSelection {
+    /// The charts that are on and have something to show for these laps.
+    fn available(&self, a: &ResampledLap, b: Option<&ResampledLap>) -> Self {
+        Self {
+            gap: self.gap && b.is_some(),
+            balance: self.balance && (has_balance(Some(a)) || has_balance(b)),
+            line: self.line && b.is_some_and(|b| line_offset(a, b).is_some()),
+            ..self.clone()
+        }
+    }
+
     /// How many charts are on and how high their plots are together, at scale 1.
     fn heights(&self) -> (f32, f32) {
         let pedals = if self.pedals_combined {
@@ -112,18 +124,18 @@ impl ChartSelection {
 impl Default for ChartSelection {
     fn default() -> Self {
         Self {
-            speed: false,
+            speed: true,
             pedals: true,
             pedals_combined: true,
             steering: true,
-            steer_force: true,
+            steer_force: false,
             gear: false,
             balance: false,
             yaw_rate: false,
             lat_g: false,
             rotation: false,
             line: false,
-            gap: false,
+            gap: true,
         }
     }
 }
@@ -163,7 +175,9 @@ pub struct StintDebriefApp {
     g61_token: String,
     /// The token last taken from the settings file.
     settings_token: String,
-    /// What is typed in the panel's token field.
+    /// Asks for another token although there is one.
+    g61_new_token: bool,
+    /// What is typed in the popup's token field.
     g61_token_input: String,
     /// A token entered here, for the app to save to the settings.
     g61_token_to_save: Option<String>,
@@ -225,6 +239,7 @@ impl StintDebriefApp {
             g61_open: false,
             g61_token: std::env::var("GARAGE61_TOKEN").unwrap_or_default(),
             settings_token: String::new(),
+            g61_new_token: false,
             g61_token_input: String::new(),
             g61_token_to_save: None,
             g61_laps: Vec::new(),
@@ -625,7 +640,8 @@ impl StintDebriefApp {
         self.zoom_history = vec![(self.zoomed, None)];
         self.wheel_zoomed_at = f64::NEG_INFINITY;
         self.pending_x_bounds = Some(self.zoomed);
-        self.cursor_meters = Some(loaded.analysis.meta.track_length_meters * 0.055);
+        let track_len = loaded.analysis.meta.track_length_meters;
+        self.cursor_meters = self.shown_corner(track_len).map(|s| s.apex_pct * track_len);
         self.playing = false;
         self.session = Some(loaded);
         self.share_turns();
@@ -797,7 +813,8 @@ impl StintDebriefApp {
                     LoadResult::G61Connected(token) => {
                         self.g61_token_input.clear();
                         // Settings may have given a newer one meanwhile.
-                        if self.g61_token.trim().is_empty() {
+                        if self.g61_token.trim().is_empty() || self.g61_new_token {
+                            self.g61_new_token = false;
                             self.g61_token = token.clone();
                             self.settings_token = token.clone();
                             self.g61_token_to_save = Some(token);
@@ -810,7 +827,10 @@ impl StintDebriefApp {
                     LoadResult::G61FastLaps(laps) => {
                         self.g61_fast_laps = laps;
                     }
-                    LoadResult::Err(msg) => self.error = Some(msg),
+                    LoadResult::Err(msg) => {
+                        self.g61_new_token |= msg == TOKEN_REJECTED;
+                        self.error = Some(msg);
+                    }
                 }
             }
         }
@@ -873,6 +893,9 @@ impl StintDebriefApp {
         let token = token.trim();
         if self.g61_token.trim().is_empty() || self.g61_token == self.settings_token {
             self.g61_token = token.to_string();
+        }
+        if token != self.settings_token {
+            self.g61_new_token = false;
         }
         self.settings_token = token.to_string();
     }
@@ -1205,6 +1228,7 @@ impl StintDebriefApp {
     fn open_g61(&mut self, ctx: &egui::Context) {
         self.g61_open = true;
         self.g61_fast_laps.clear();
+        self.g61_new_token = false;
         if !self.g61_token.trim().is_empty() {
             self.spawn_list_g61_laps(ctx.clone());
         }
@@ -1216,12 +1240,12 @@ impl StintDebriefApp {
         let mut close = false;
         let can_set_a = self.session.is_some();
         let idle = !self.loading;
-        let connected = !self.g61_token.trim().is_empty();
+        let connected = !self.g61_token.trim().is_empty() && !self.g61_new_token;
         let screen = ctx.screen_rect().size();
         let popup = egui::Modal::new(egui::Id::new("g61_popup"))
             .frame(egui::Frame::popup(&ctx.style()).inner_margin(16));
         let modal = popup.show(ctx, |ui| {
-            ui.set_width((screen.x - 60.0).min(860.0));
+            ui.set_width((screen.x - 60.0).min(640.0));
             ui.horizontal(|ui| {
                 let title = match self.g61_fast_laps.first() {
                     _ if !connected => "Connect to Garage 61".to_string(),
@@ -1260,26 +1284,24 @@ impl StintDebriefApp {
                     if laps.is_empty() && idle && self.error.is_none() {
                         ui.label("Garage 61 has no laps of yours with telemetry.");
                     }
-                    egui::ScrollArea::both()
+                    egui::ScrollArea::vertical()
                         .id_salt(fastest)
                         .auto_shrink([false, true])
                         .max_height((screen.y - 260.0).max(120.0))
                         .show(ui, |ui| {
-                            egui::Grid::new(("g61_laps", fastest))
-                                .spacing(Vec2::new(16.0, 6.0))
-                                .show(ui, |ui| {
-                                    for lap in laps {
-                                        g61_lap_row(
-                                            ui,
-                                            lap,
-                                            fastest,
-                                            can_set_a,
-                                            &mut fetch,
-                                            &mut fast_combo,
-                                        );
-                                        ui.end_row();
-                                    }
-                                });
+                            ui.set_max_width(ui.available_width() - SCROLL_BAR);
+                            let same = |a: &G61LapSummary, b: &G61LapSummary| {
+                                fastest || (a.track_id, a.car_id) == (b.track_id, b.car_id)
+                            };
+                            for (i, group) in laps.chunk_by(same).enumerate() {
+                                if !fastest {
+                                    ui.add_space(if i > 0 { 12.0 } else { 0.0 });
+                                    g61_group_heading(ui, &group[0], &mut fast_combo);
+                                }
+                                for lap in group {
+                                    g61_lap_row(ui, lap, fastest, can_set_a, &mut fetch);
+                                }
+                            }
                         });
                 } else {
                     ui.horizontal(|ui| {
@@ -1316,6 +1338,10 @@ impl StintDebriefApp {
                         if let Some(path) = csv().pick_file() {
                             self.spawn_load_g61_csv_files(vec![path], true, ctx.clone());
                         }
+                    }
+                    if connected && ui.button("Change token").clicked() {
+                        self.g61_new_token = true;
+                        self.error = None;
                     }
                 });
             });
@@ -1639,14 +1665,14 @@ impl StintDebriefApp {
                 ui.spacing_mut().item_spacing = Vec2::splat(GAP);
                 // With enough height the corner stays in view while the charts scroll.
                 if ui.available_height() >= 720.0 && ui.available_width() >= SIDE_BY_SIDE {
-                    self.corners_row(ui, analysis, a, b);
+                    self.corners_row(ui, analysis, a, b, true);
                     self.telemetry(ui, analysis, a, b, true);
                 } else {
                     egui::ScrollArea::vertical()
                         .auto_shrink(false)
                         .show(ui, |ui| {
                             ui.set_max_width(ui.available_width() - SCROLL_BAR);
-                            self.corners_row(ui, analysis, a, b);
+                            self.corners_row(ui, analysis, a, b, false);
                             self.telemetry(ui, analysis, a, b, false);
                         });
                 }
@@ -1678,11 +1704,18 @@ impl StintDebriefApp {
         analysis: &DebriefAnalysis,
         a: &ResampledLap,
         b: Option<&ResampledLap>,
+        fill: bool,
     ) {
-        const H: f32 = 252.0;
         let w = ui.available_width();
         let map_w = (w * 0.27).clamp(230.0, 360.0);
         let side_by_side = w >= SIDE_BY_SIDE;
+        let h = if fill {
+            (ui.available_height() * 0.28).clamp(226.0, 270.0)
+        } else if side_by_side {
+            226.0
+        } else {
+            205.0
+        };
         let table_w = if side_by_side {
             (w * 0.34).clamp(340.0, 440.0)
         } else {
@@ -1692,15 +1725,15 @@ impl StintDebriefApp {
             .shown_corner(analysis.meta.track_length_meters)
             .cloned();
         ui.horizontal_top(|ui| {
-            panel(ui, Vec2::new(map_w, H), |ui| {
+            panel(ui, Vec2::new(map_w, h), |ui| {
                 self.map_panel(ui, analysis, b.unwrap_or(a), shown.as_ref());
             });
-            panel(ui, Vec2::new(table_w, H), |ui| {
-                self.losses_panel(ui, analysis, shown.as_ref());
+            panel(ui, Vec2::new(table_w, h), |ui| {
+                self.losses_panel(ui, analysis, a, b, shown.as_ref());
             });
             if let (true, Some(seg)) = (side_by_side, &shown) {
                 let rest = w - map_w - table_w - 2.0 * GAP;
-                panel(ui, Vec2::new(rest, H), |ui| {
+                panel(ui, Vec2::new(rest, h), |ui| {
                     self.corner_panel(ui, analysis, a, b, seg);
                 });
             }
@@ -1757,7 +1790,7 @@ impl StintDebriefApp {
         if let Some(outline) = &analysis.track_outline {
             let track_len = analysis.meta.track_length_meters;
             let size = Vec2::new(ui.available_width(), ui.available_height() - legend_h - 6.0);
-            draw_telemetry_track_map(
+            let clicked = draw_telemetry_track_map(
                 ui,
                 size,
                 outline,
@@ -1768,6 +1801,9 @@ impl StintDebriefApp {
                 shown,
                 self.cursor_meters.map(|m| (m / track_len).clamp(0.0, 1.0)),
             );
+            if let Some(seg) = clicked.and_then(|i| self.cached_segments.get(i).cloned()) {
+                self.toggle_corner(&seg, track_len);
+            }
         }
         ui.horizontal(|ui| {
             ui.set_height(legend_h);
@@ -1793,10 +1829,13 @@ impl StintDebriefApp {
         &mut self,
         ui: &mut egui::Ui,
         analysis: &DebriefAnalysis,
+        a: &ResampledLap,
+        b: Option<&ResampledLap>,
         shown: Option<&CornerSegment>,
     ) {
         let track_len = analysis.meta.track_length_meters;
         let laps = compared_laps(analysis);
+        let b = b.filter(|b| b.lap_number != a.lap_number);
         ui.horizontal(|ui| {
             ui.label(RichText::new("Corner losses").size(15.0).strong())
                 .on_hover_text(format!("Your {laps} laps against lap A"));
@@ -1815,24 +1854,20 @@ impl StintDebriefApp {
         }
 
         let w = ui.available_width();
-        let cols = [0.38, 0.52, 0.74].map(|f| w * f);
+        let cols = [0.46, 0.7].map(|f| w * f);
         let last = w - 6.0;
-        table_row(
-            ui,
-            None,
-            &[
-                Cell::head(6.0, "Turn", INK_MUTED),
-                Cell::head(cols[0], "Median vs A", INK_MUTED).right(),
-                Cell::head(cols[1], "Laps", INK_MUTED).right(),
-                Cell::head(cols[2], "Brake ± m", INK_MUTED).right(),
-                Cell::head(last, "Apex range", INK_MUTED).right(),
-            ],
-        )
-        .on_hover_text(format!(
+        let mut head = vec![
+            Cell::head(6.0, "Turn", INK_MUTED),
+            Cell::head(cols[0], "Median vs A", INK_MUTED).right(),
+            Cell::head(last, "Laps slower", INK_MUTED).right(),
+        ];
+        if b.is_some() {
+            head.push(Cell::head(cols[1], "Lap B", COMP_ORANGE).right());
+        }
+        table_row(ui, None, &head).on_hover_text(format!(
             "Median vs A: time lost to lap A in a typical {laps} lap\n\
-             Laps: how many {laps} laps lose more than 0.04 s there\n\
-             Brake: how much your braking point varies\n\
-             Apex range: km/h between your slowest and fastest minimum speed"
+             Lap B: what lap B loses there\n\
+             Laps slower: how many {laps} laps lose more than 0.04 s there"
         ));
 
         let found = analysis.lockups.as_deref().unwrap_or(&[]);
@@ -1842,25 +1877,22 @@ impl StintDebriefApp {
             .max_height((ui.available_height() - below - 6.0).max(60.0))
             .show(ui, |ui| {
                 for seg in &sorted {
-                    let spread = seg
-                        .brake_point_spread_meters
-                        .map_or("–".to_string(), |v| format!("{v:.1}"));
                     let laps = format!("{}/{}", seg.recurrence_count, seg.clean_lap_count);
-                    let row = [
+                    let mut row = vec![
                         Cell::text(6.0, &seg.label),
                         Cell::number(
                             cols[0],
                             &format_delta(Some(seg.median_loss_sec), 3),
                             loss_color(seg.median_loss_sec, 0.04),
                         ),
-                        Cell::number(cols[1], &laps, INK_COLOR),
-                        Cell::number(cols[2], &spread, INK_COLOR),
-                        Cell::number(
-                            last,
-                            &format!("{:.1}", seg.apex_speed_spread_kph),
-                            INK_COLOR,
-                        ),
+                        Cell::number(last, &laps, INK_COLOR),
                     ];
+                    if let Some(b) = b {
+                        let c = compare_corner(a, b, &self.cached_segments, seg, track_len);
+                        let lost = c.entry_sec + c.exit_sec;
+                        let text = format_delta(Some(lost), 3);
+                        row.push(Cell::number(cols[1], &text, loss_color(lost, 0.04)));
+                    }
                     let is_shown = shown.is_some_and(|s| s.id == seg.id);
                     if table_row(ui, Some((&seg.label, is_shown)), &row).clicked() {
                         self.toggle_corner(seg, track_len);
@@ -1941,7 +1973,8 @@ impl StintDebriefApp {
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let open = self.active_segment_id.as_ref() == Some(&seg.id);
-                if !open && ui.button("Zoom in").clicked() {
+                let text = if open { "Full lap" } else { "Zoom in" };
+                if ui.button(text).clicked() {
                     self.toggle_corner(seg, track_len);
                 }
             });
@@ -1965,32 +1998,43 @@ impl StintDebriefApp {
         ui.add_space(4.0);
         egui::ScrollArea::vertical()
             .id_salt("corner_facts")
-            .max_height((ui.available_height() - 34.0).max(100.0))
+            .max_height(ui.available_height().max(100.0))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 3.0;
-                for (what, value) in corner_facts(&c) {
-                    // Same colour as the ABS parts of the brake trace.
-                    let color = if what == "ABS on" {
-                        ABS_AMBER
-                    } else {
-                        INK_COLOR
-                    };
+                let mut facts = corner_facts(&c);
+                let varies: Vec<String> = [
+                    seg.brake_point_spread_meters
+                        .map(|m| format!("braking ± {m:.1} m")),
+                    (seg.clean_lap_count > 1)
+                        .then(|| format!("slowest point by {:.1} km/h", seg.apex_speed_spread_kph)),
+                ]
+                .into_iter()
+                .flatten()
+                .collect();
+                if !varies.is_empty() {
+                    facts.push(("Your laps vary", varies.join(", "), INK_COLOR));
+                }
+                let row = |ui: &mut egui::Ui, what: &str, value: &mut dyn FnMut(&mut egui::Ui)| {
                     ui.horizontal_top(|ui| {
                         let name = ui.label(RichText::new(what).color(INK_MUTED));
                         ui.add_space(112.0 - name.rect.width());
-                        ui.add(egui::Label::new(RichText::new(value).color(color)).wrap());
+                        value(ui);
+                    });
+                };
+                for (what, text, color) in facts {
+                    row(ui, what, &mut |ui| {
+                        ui.add(egui::Label::new(RichText::new(&text).color(color)).wrap());
+                    });
+                }
+                if let Some(n) = seg.faster_lap.filter(|n| *n != b.lap_number) {
+                    row(ui, "Fastest here", &mut |ui| {
+                        let link = ui.link(format!("Lap {n}")).on_hover_text("Use as lap B");
+                        if link.clicked() {
+                            self.comp_lap = Some(n);
+                        }
                     });
                 }
             });
-        if let Some(n) = seg.faster_lap.filter(|n| *n != b.lap_number) {
-            ui.add_space(4.0);
-            if ui
-                .button(format!("Set B to lap {n}, the fastest here"))
-                .clicked()
-            {
-                self.comp_lap = Some(n);
-            }
-        }
     }
 
     /// The charts and the stint's lap times. `fill`: takes the height that is left and scrolls
@@ -2013,6 +2057,8 @@ impl StintDebriefApp {
         let height = if fill { ui.available_height() } else { 0.0 };
         let size = Vec2::new(ui.available_width(), height);
         let b = b.filter(|b| b.lap_number != a.lap_number);
+        let (chart_count, plots) = self.charts.available(a, b).heights();
+        let any = chart_count > 0.0;
         panel(ui, size, |ui| {
             ui.horizontal(|ui| {
                 for (tag, lap, color) in [("A", Some(a), REF_BLUE), ("B", b, COMP_ORANGE)] {
@@ -2028,12 +2074,16 @@ impl StintDebriefApp {
                     ui.add_space(10.0);
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if !any {
+                        return;
+                    }
+                    let how = "Drag across a chart to zoom in, double-click for this. \
+                               The mouse's back button returns to the previous zoom.";
+                    let zoomed = differs(self.zoomed, [0.0, track_len], 1.0);
                     if ui
-                        .button("Full lap")
-                        .on_hover_text(
-                            "Drag across a chart to zoom in, double-click for this. \
-                             The mouse's back button returns to the previous zoom.",
-                        )
+                        .add_enabled(zoomed, egui::Button::new("Full lap"))
+                        .on_hover_text(how)
+                        .on_disabled_hover_text(how)
                         .clicked()
                     {
                         self.zoom_to([0.0, track_len]);
@@ -2051,6 +2101,7 @@ impl StintDebriefApp {
                 .iter()
                 .find(|s| self.active_segment_id.as_ref() == Some(&s.id))
                 .map(|s| (s.start_pct, s.label.clone()));
+            let shown = self.shown_corner(track_len).cloned();
             let mut charts = Charts {
                 link: egui::Id::new("studio_link"),
                 set_bounds: self.pending_x_bounds.take(),
@@ -2059,6 +2110,13 @@ impl StintDebriefApp {
                 b,
                 cursor_m: self.cursor_meters,
                 hovered_m: None,
+                // A pointer left on a chart must not hold playback in place.
+                follow_pointer: !self.playing
+                    || ui.input(|i| i.pointer.delta() != Vec2::ZERO || i.pointer.any_down()),
+                focus: shown
+                    .as_ref()
+                    .filter(|s| self.active_segment_id.as_ref() != Some(&s.id))
+                    .map(|s| [s.start_meters, s.end_meters]),
                 view: None,
                 turns: self
                     .cached_segments
@@ -2070,14 +2128,13 @@ impl StintDebriefApp {
             const TURNS_H: f32 = 20.0;
             let mut width = ui.available_width();
             if fill {
-                let (n, plots) = self.charts.heights();
                 // Without clean laps there is no lap time chart.
                 let (title, lap_times) = match charts::clean_laps(analysis).is_empty() {
                     true => (0.0, 0.0),
                     false => (LAP_TIMES_TITLE_H, charts::LAP_TIMES_H),
                 };
-                let room =
-                    ui.available_height() - TURNS_H - DISTANCE_H - title - n * charts::TITLE_H;
+                let scales = if any { TURNS_H + DISTANCE_H } else { 0.0 };
+                let room = ui.available_height() - scales - title - chart_count * charts::TITLE_H;
                 let mut scale = room / (plots + lap_times).max(1.0);
                 if scale < 1.0 {
                     // The lap times are low already: only the others give way.
@@ -2088,20 +2145,25 @@ impl StintDebriefApp {
                 }
                 charts.scale = scale.max(MIN_SCALE);
             }
-            ui.scope(|ui| {
-                ui.set_max_width(width);
-                plot_turn_labels(
-                    ui,
-                    charts.link,
-                    charts.set_bounds,
-                    &self.cached_segments,
-                    track_len,
-                );
-            });
+            if any {
+                ui.scope(|ui| {
+                    ui.set_max_width(width);
+                    plot_turn_labels(
+                        ui,
+                        charts.link,
+                        charts.set_bounds,
+                        &self.cached_segments,
+                        shown.as_ref(),
+                        track_len,
+                    );
+                });
+            }
             let stack = |ui: &mut egui::Ui| {
                 ui.set_max_width(width);
                 self.draw_charts(ui, &mut charts, gap_from, analysis);
-                charts::distance_axis(ui, charts.link, charts.set_bounds, track_len);
+                if any {
+                    charts::distance_axis(ui, charts.link, charts.set_bounds, track_len);
+                }
                 charts::lap_times(ui, analysis, self.cached_theo_best, charts.scale);
             };
             if fill {
@@ -2131,8 +2193,10 @@ impl StintDebriefApp {
                     self.active_segment_id = None;
                 }
             }
-            if let Some(x) = charts.hovered_m {
-                self.cursor_meters = Some(x.clamp(0.0, track_len));
+            if charts.hovered_m.is_some() && charts.hovered_m != self.cursor_meters {
+                self.cursor_meters = charts.hovered_m;
+                // The charts above the pointer still show the old spot.
+                ui.ctx().request_repaint();
             }
         });
     }
@@ -2165,7 +2229,7 @@ const SIDE_BY_SIDE: f32 = 960.0;
 /// The scroll bar floats over the content, so content that scrolls leaves this free for it.
 const SCROLL_BAR: f32 = 10.0;
 /// Charts lower than this scroll instead.
-const MIN_SCALE: f32 = 0.7;
+const MIN_SCALE: f32 = 0.58;
 /// Room the distance scale takes.
 const DISTANCE_H: f32 = 20.0;
 const LAP_TIMES_TITLE_H: f32 = 22.0;
@@ -2310,68 +2374,90 @@ fn table_row(ui: &mut egui::Ui, pick: Option<(&str, bool)>, cells: &[Cell]) -> e
     resp
 }
 
-/// One lap of a Garage 61 list, with what can be done with it right next to it.
+/// The track and car of the laps below it.
+fn g61_group_heading(ui: &mut egui::Ui, lap: &G61LapSummary, fast_combo: &mut Option<(i64, i64)>) {
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if lap.track_id > 0
+                && lap.car_id > 0
+                && ui
+                    .button("Fastest laps")
+                    .on_hover_text("Each driver's fastest lap with this car and track")
+                    .clicked()
+            {
+                *fast_combo = Some((lap.track_id, lap.car_id));
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let track = format!("{} {}", lap.track_name, lap.track_variant);
+                let mut text = egui::text::LayoutJob::default();
+                for (part, color) in [(track.trim(), INK_COLOR), (&lap.car_name, INK_MUTED)] {
+                    let font = egui::TextFormat::simple(FontId::proportional(14.0), color);
+                    text.append(part, if text.is_empty() { 0.0 } else { 10.0 }, font);
+                }
+                ui.add(egui::Label::new(text).truncate());
+            });
+        });
+    });
+}
+
+/// One lap of a Garage 61 list, with what can be done with it.
 fn g61_lap_row(
     ui: &mut egui::Ui,
     lap: &G61LapSummary,
     fastest: bool,
     can_set_a: bool,
     fetch: &mut Option<(String, bool)>,
-    fast_combo: &mut Option<(i64, i64)>,
 ) {
-    ui.label(RichText::new(format_lap_time(Some(lap.lap_time_sec))).monospace());
-    if fastest {
-        let driver = if lap.driver_name.is_empty() {
-            "Unknown driver"
-        } else {
-            &lap.driver_name
-        };
-        ui.label(driver);
-    } else {
-        ui.label(if lap.clean { "" } else { "not clean" });
-        ui.label(format!("{} {}", lap.track_name, lap.track_variant));
-        ui.label(RichText::new(&lap.car_name).color(INK_MUTED));
-    }
-    ui.label(RichText::new(lap_conditions(lap)).color(INK_MUTED));
     ui.horizontal(|ui| {
-        if can_set_a && ui.button("Use as lap A").clicked() {
-            *fetch = Some((lap.id.clone(), true));
-        }
-        if fastest {
-            return;
-        }
-        // One filled button per lap.
-        if can_set_a {
-            theme::quiet_buttons(ui);
-        }
-        if ui.button("Open lap").clicked() {
-            *fetch = Some((lap.id.clone(), false));
-        }
-        theme::quiet_buttons(ui);
-        if lap.track_id > 0 && lap.car_id > 0 && ui.button("Fastest laps").clicked() {
-            *fast_combo = Some((lap.track_id, lap.car_id));
-        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !fastest && ui.button("Open lap").clicked() {
+                *fetch = Some((lap.id.clone(), false));
+            }
+            if can_set_a && ui.button("Use as lap A").clicked() {
+                *fetch = Some((lap.id.clone(), true));
+            }
+            ui.add_space(12.0);
+            ui.label(RichText::new(lap_conditions(lap)).color(INK_MUTED));
+            ui.add_space(12.0);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(RichText::new(format_lap_time(Some(lap.lap_time_sec))).monospace());
+                ui.add_space(8.0);
+                let (text, color) = match (fastest, lap.driver_name.as_str()) {
+                    (true, "") => ("Unknown driver", INK_MUTED),
+                    (true, name) => (name, INK_COLOR),
+                    _ => (if lap.clean { "" } else { "not clean" }, INK_MUTED),
+                };
+                ui.add(egui::Label::new(RichText::new(text).color(color)).truncate());
+            });
+        });
     });
 }
 
 /// What B did differently from A in a corner.
-fn corner_facts(c: &CornerCompare) -> Vec<(&'static str, String)> {
+fn corner_facts(c: &CornerCompare) -> Vec<(&'static str, String, Color32)> {
     let shift = |m: f64| match m.round() {
         // One chart point is 3-7 m on most tracks; less than that isn't a difference.
         m if m.abs() < 5.0 => "same point".to_string(),
         m if m > 0.0 => format!("{m:.0} m later"),
         m => format!("{:.0} m earlier", -m),
     };
-    let speed = |kph: f64| match kph {
-        v if v.abs() < 0.5 => "same".to_string(),
-        v if v > 0.0 => format!("{v:.1} km/h faster"),
-        v => format!("{:.1} km/h slower", -v),
-    };
     let mut facts = Vec::new();
-    facts.extend(c.brake_m.map(|m| ("Braking", shift(m))));
-    facts.extend(c.throttle_m.map(|m| ("Back on throttle", shift(m))));
-    facts.push(("Slowest point", speed(c.min_speed_kph)));
-    facts.push(("Exit speed", speed(c.exit_speed_kph)));
+    facts.extend(c.brake_m.map(|m| ("Braking", shift(m), INK_COLOR)));
+    facts.extend(
+        c.throttle_m
+            .map(|m| ("Back on throttle", shift(m), INK_COLOR)),
+    );
+    for (what, kph) in [
+        ("Slowest point", c.min_speed_kph),
+        ("Exit speed", c.exit_speed_kph),
+    ] {
+        let (text, color) = match kph {
+            v if v.abs() < 0.5 => ("same".to_string(), INK_COLOR),
+            v if v > 0.0 => (format!("{v:.1} km/h faster"), GAIN_GREEN),
+            v => (format!("{:.1} km/h slower", -v), COMP_ORANGE),
+        };
+        facts.push((what, text, color));
+    }
     if let Some(wider) = c.wider_m {
         let parts: Vec<String> = std::iter::zip(wider, ["entry", "apex", "exit"])
             .filter(|(m, _)| m.abs() >= 0.3)
@@ -2385,14 +2471,15 @@ fn corner_facts(c: &CornerCompare) -> Vec<(&'static str, String)> {
         } else {
             parts.join(", ")
         };
-        facts.push(("Line", text));
+        facts.push(("Line", text, INK_COLOR));
     }
     // 0 is neutral, or a file without gears.
     if c.gear.0 != c.gear.1 && c.gear.0 != 0 && c.gear.1 != 0 {
-        facts.push(("Gear", format!("A {}, B {}", c.gear.0, c.gear.1)));
+        facts.push(("Gear", format!("A {}, B {}", c.gear.0, c.gear.1), INK_COLOR));
     }
     if let Some((a, b)) = c.abs_sec.filter(|(a, b)| a.max(*b) >= 0.05) {
-        facts.push(("ABS on", format!("A {a:.1} s, B {b:.1} s")));
+        // Same colour as the ABS parts of the brake trace.
+        facts.push(("ABS on", format!("A {a:.1} s, B {b:.1} s"), ABS_AMBER));
     }
     facts
 }
@@ -2534,8 +2621,10 @@ impl TrackTraceMode {
     fn color(self, l: &ResampledLap, bin: usize, notable_balance: f32) -> Color32 {
         match self {
             Self::Pedals if l.brake_pct[bin] > 8.0 => BRAKE_RED,
-            Self::Pedals if l.throttle_pct[bin] > 65.0 => GAIN_GREEN,
-            Self::Pedals => COASTING,
+            Self::Pedals => {
+                let throttle = (l.throttle_pct[bin] / 100.0).clamp(0.0, 1.0);
+                COASTING.lerp_to_gamma(GAIN_GREEN, throttle)
+            }
             Self::Balance => match l.balance_deg.as_ref().map_or(0.0, |v| v[bin]) {
                 b if b > notable_balance => COMP_ORANGE,
                 b if b < -notable_balance => REF_BLUE,
@@ -2547,6 +2636,7 @@ impl TrackTraceMode {
     }
 }
 
+/// Returns the index of the corner that was clicked.
 #[allow(clippy::too_many_arguments)]
 fn draw_telemetry_track_map(
     ui: &mut egui::Ui,
@@ -2558,10 +2648,10 @@ fn draw_telemetry_track_map(
     segments: &[CornerSegment],
     shown: Option<&CornerSegment>,
     cursor_pct: Option<f64>,
-) {
-    let (rect, _resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+) -> Option<usize> {
+    let (rect, map) = ui.allocate_exact_size(size, egui::Sense::hover());
     if outline.len() < 2 {
-        return;
+        return None;
     }
     let painter = ui.painter_at(rect);
     // The outline fills the panel, with room for the turn names around it.
@@ -2575,6 +2665,19 @@ fn draw_telemetry_track_map(
     let to_pos =
         |p: &TrackPoint2D| rect.center() + (egui::pos2(p.x, p.y) - bounds.center()) * scale;
     let points: Vec<egui::Pos2> = outline.iter().map(to_pos).collect();
+
+    // Only the corners can be clicked, not the space between them.
+    let pointed = map.hover_pos().and_then(|at| {
+        let (p, pos) = std::iter::zip(outline, &points)
+            .min_by(|a, b| a.1.distance_sq(at).total_cmp(&b.1.distance_sq(at)))?;
+        let inside = |s: &CornerSegment| (s.start_pct..=s.end_pct).contains(&p.pct);
+        let i = segments.iter().position(inside)?;
+        (pos.distance(at) < 14.0).then_some(i)
+    });
+    let clicked = pointed.filter(|_| {
+        ui.interact(rect, map.id.with("corner"), egui::Sense::click())
+            .clicked()
+    });
 
     if let Some(seg) = shown {
         let part: Vec<egui::Pos2> = std::iter::zip(outline, &points)
@@ -2606,8 +2709,9 @@ fn draw_telemetry_track_map(
         let i = nearest(seg.apex_pct);
         let along = points[(i + 2).min(points.len() - 1)] - points[i.saturating_sub(2)];
         let across = along.normalized().rot90();
-        let is_shown = shown.is_some_and(|s| s.id == seg.id);
-        let color = if is_shown { INK_COLOR } else { INK_MUTED };
+        let bright = shown.is_some_and(|s| s.id == seg.id)
+            || pointed.is_some_and(|i| segments[i].id == seg.id);
+        let color = if bright { INK_COLOR } else { INK_MUTED };
         let text = painter.layout_no_wrap(seg.label.clone(), FontId::proportional(11.5), color);
         // Far enough that the name's box clears the track, whichever way it runs.
         let half = text.size() * 0.5;
@@ -2616,15 +2720,17 @@ fn draw_telemetry_track_map(
             let near = points.iter().map(|q| q.distance_sq(p));
             near.fold(f32::INFINITY, f32::min)
         };
-        let mut sides = [across, -across];
+        let slanted = |by: f32| egui::emath::Rot2::from_angle(by) * across;
+        let mut sides = [0.0, 0.7, -0.7].map(|by| [slanted(by), -slanted(by)]);
+        let sides = sides.as_flattened_mut();
         sides.sort_by(|a, b| {
             let room = |side: &Vec2| clear(points[i] + *side * (reach + 8.0));
             room(b).total_cmp(&room(a))
         });
         // As near as it fits without covering the track or another name.
         let free = sides
-            .into_iter()
-            .flat_map(|side| [8.0, 14.0].map(|gap| points[i] + side * (reach + gap)))
+            .iter()
+            .flat_map(|side| [8.0, 14.0, 20.0, 26.0].map(|gap| points[i] + *side * (reach + gap)))
             .map(|at| egui::Rect::from_center_size(at, text.size()))
             .find(|label| {
                 rect.contains_rect(*label)
@@ -2641,4 +2747,5 @@ fn draw_telemetry_track_map(
         let pos = points[nearest(pct)];
         painter.circle(pos, 5.5, COMP_ORANGE, Stroke::new(1.6, INK_COLOR));
     }
+    clicked
 }

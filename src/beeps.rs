@@ -109,8 +109,8 @@ pub const BRUSH_STEPS: [(f64, Tone); 3] = [
 /// Lift: gentle, lower 2-beat 0.50 -> 0.00 (LIFT).
 pub const LIFT_STEPS: [(f64, Tone); 2] = [(BEAT_S, Tone::LiftPip), (0.00, Tone::LiftNow)];
 
-pub fn steps_for(cue: &CornerCue) -> &'static [(f64, Tone)] {
-    match cue.kind {
+pub fn steps_for(kind: CueKind) -> &'static [(f64, Tone)] {
+    match kind {
         CueKind::Brake => &BRAKE_STEPS,
         CueKind::Brush => &BRUSH_STEPS,
         CueKind::Lift => &LIFT_STEPS,
@@ -417,7 +417,7 @@ impl BeepScheduler {
     pub fn plan(&self) -> Vec<BeepMark> {
         let mut marks = Vec::new();
         for (cue, &point) in self.cues.iter().zip(&self.points) {
-            for &(step_s, tone) in steps_for(cue) {
+            for &(step_s, tone) in steps_for(cue.kind) {
                 marks.push(BeepMark {
                     pos: self.lookup.pct_before(point, step_s + self.lead_s),
                     turn: cue.turn,
@@ -503,7 +503,7 @@ impl BeepScheduler {
             // (e.g. a dropped tick or a very fast approach).
             let mut late = None;
             if let Some(prev) = self.current {
-                let steps = steps_for(&self.cues[prev]);
+                let steps = steps_for(self.cues[prev].kind);
                 let passed_by = self.track_length_m - self.dist_to_m(prev, pct);
                 if moving
                     && self.next_step < steps.len()
@@ -524,7 +524,7 @@ impl BeepScheduler {
             self.current = Some(idx);
             self.next_beat_at = None;
             let time_to = self.time_to_s(idx, pct);
-            let steps = steps_for(&self.cues[idx]);
+            let steps = steps_for(self.cues[idx].kind);
             self.next_step = steps
                 .iter()
                 .filter(|(t, _)| *t > time_to + self.lead_s)
@@ -536,7 +536,7 @@ impl BeepScheduler {
         }
 
         let time_to = self.time_to_s(idx, pct);
-        let steps = steps_for(&self.cues[idx]);
+        let steps = steps_for(self.cues[idx].kind);
         let k = steps
             .iter()
             .enumerate()

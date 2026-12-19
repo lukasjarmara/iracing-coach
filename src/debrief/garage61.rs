@@ -123,6 +123,9 @@ fn g61_get(url: &str, token: &str) -> Result<ureq::Request, String> {
         .set("Accept", "application/json"))
 }
 
+/// What every request says when the saved token no longer works.
+pub const TOKEN_REJECTED: &str = "Garage 61 rejected your saved token. Enter a new one.";
+
 /// Asks Garage 61 whether it accepts this personal access token.
 pub fn check_g61_token(token: &str) -> Result<(), String> {
     check_token_at(G61_ME_URL, token)
@@ -198,9 +201,7 @@ pub fn list_g61_laps(bearer_token: &str, limit: usize) -> Result<Vec<G61LapSumma
     let stats_resp = g61_get("https://garage61.net/api/v1/me/statistics?limit=10", token)?
         .call()
         .map_err(|e| match e {
-            ureq::Error::Status(401, _) | ureq::Error::Status(403, _) => {
-                "Garage 61 rejected the token (401/403). Enter a new one in Settings.".to_string()
-            }
+            ureq::Error::Status(401, _) | ureq::Error::Status(403, _) => TOKEN_REJECTED.to_string(),
             other => format!("Failed fetching Garage 61 statistics: {}", other),
         })?;
     let stats_body = stats_resp
@@ -344,9 +345,9 @@ pub fn fetch_g61_lap_csv(
         .set("Accept", "text/csv, text/plain, */*")
         .call()
         .map_err(|e| match e {
-            ureq::Error::Status(401, _) | ureq::Error::Status(403, _) => {
-                "Garage 61 rejected the token (401/403). Check your Personal Access Token permissions."
-                    .to_string()
+            ureq::Error::Status(401, _) => TOKEN_REJECTED.to_string(),
+            ureq::Error::Status(403, _) => {
+                "Garage 61 does not let your token open this lap's telemetry.".to_string()
             }
             ureq::Error::Status(404, _) => {
                 format!("Garage 61 lap '{}' was not found (404).", lap_id)
