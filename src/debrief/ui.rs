@@ -19,7 +19,7 @@ use crate::debrief::ibt::parser::{parse_ibt_bytes, parse_ibt_file};
 use crate::debrief::ibt::sample::generate_sample_ibt_bytes;
 use crate::debrief::ibt::types::{
     CornerSegment, DebriefAnalysis, LapExcludeReason, LapSummary, ResampledLap, StintEnvelope,
-    TrackPoint2D, G61_LAP,
+    TrackPoint2D, DIALS, G61_LAP,
 };
 use crate::debrief::ibt::{format_bytes, format_delta, format_lap_time};
 use crate::debrief::overlay_lap;
@@ -1267,16 +1267,26 @@ impl StintDebriefApp {
                                 );
                             });
                             // Conditions that explain part of a gap between two laps.
-                            let rows = [
+                            let mut rows = vec![
                                 ("Track temp", la.track_temp_c, lb.track_temp_c, "°C"),
                                 ("Fuel", la.fuel_start_liters, lb.fuel_start_liters, "L"),
                             ];
-                            for (what, a, b, unit) in rows {
-                                if a.is_none() && b.is_none() {
-                                    continue;
+                            rows.retain(|(_, a, b, _)| a.is_some() || b.is_some());
+                            // Settings only when the driver changed them in between.
+                            for (i, (_, what, unit)) in DIALS.into_iter().enumerate() {
+                                if let (Some(a), Some(b)) = (la.dials[i], lb.dials[i]) {
+                                    if (a - b).abs() > 0.05 {
+                                        rows.push((what, Some(a), Some(b), unit));
+                                    }
                                 }
+                            }
+                            for (what, a, b, unit) in rows {
+                                let decimals = usize::from(what == "Brake bias");
                                 let v = |x: Option<f32>| {
-                                    x.map_or_else(|| "—".to_string(), |x| format!("{x:.0}"))
+                                    x.map_or_else(
+                                        || "—".to_string(),
+                                        |x| format!("{x:.decimals$}"),
+                                    )
                                 };
                                 ui.horizontal(|ui| {
                                     ui.label(RichText::new(what).size(11.5).color(INK_MUTED));

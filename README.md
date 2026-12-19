@@ -11,6 +11,17 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.13.0
+
+- **Brake bias, TC, ABS and anti-roll bars in "B vs A".** When you changed a setting between the two laps, the debrief shows both values, e.g. `Brake bias  A 57.5 · B 56.0 %`.
+- **Updating starts the app once.** The **Update** button opened the new version twice. Updating from 0.5.0 or older still does; close one of them.
+- **One coach, however many windows.** A second app window used to start a second coach, and every beep sounded twice. Now it says `Coach in another window`.
+- **The coach recovers after you fix its settings.** After three failed starts it stayed stopped even when you saved working settings.
+- **Beeps from a picked lap match the recording more closely.** Very short touches of the brake are now judged by time, not by the number of points in the lap.
+- **No made-up delta when you join just past the line.** Standing there used to count as time lost for the whole lap.
+- **More Garage 61 laps load.** A lap whose position was a hair outside 0–100% at the line was refused.
+- **The overlay finds its own window** when another iRacing Coach window is open.
+
 ## What's new in 0.12.0
 
 - **Turn numbers stay put.** A slight kink could count as a turn on one lap and not on the next, so T6 became T7 with a new reference lap or another lap A. The turns found first for a car and track are now kept (`cache/turns_car_<CarID>__track_<TrackID>.json`) and the beeps, the radio and the debrief window all use them. In 14 real stints, 17% of braking points had a different turn number from lap to lap; now 1%.

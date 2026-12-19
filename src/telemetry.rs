@@ -49,7 +49,7 @@ pub fn load_g61_csv(path: &Path, hz: f64) -> Result<Vec<Sample>> {
 
 /// Around the line iRacing's `LapDistPct` can be a hair under 0 or over 1. Both are the line;
 /// -1 still means the car is not on track.
-pub(crate) fn at_line(pct: f32) -> f32 {
+pub(crate) fn at_line(pct: f64) -> f64 {
     if (-0.01..1.01).contains(&pct) {
         pct.clamp(0.0, 1.0)
     } else {
@@ -126,7 +126,7 @@ pub fn parse_g61_csv<R: Read>(reader: R, hz: f64) -> Result<Vec<Sample>> {
             continue;
         };
         out.push(Sample {
-            dist,
+            dist: at_line(dist),
             speed_ms: speed as f32,
             brake: brake as f32,
             throttle: throttle as f32,
@@ -290,6 +290,9 @@ impl CornerCue {
     }
 }
 
+/// Shorter touches of the brake pedal are not braking (just under three 60 Hz samples).
+const MIN_BRAKE_S: f64 = 0.049;
+
 /// Auto-detect braking events: rising edge at `min_brake_pct`, release below 4%,
 /// events separated by less than `min_gap_pct` lap distance (trail-brake taps) merge.
 /// `turn` is provisionally the event's sequence number; `build_cues` assigns real turns.
@@ -303,6 +306,9 @@ pub fn extract_brake_zones(
     min_gap_pct: f64,
 ) -> Vec<CornerCue> {
     let n = samples.len();
+    // By time: a debrief lap has one point every few meters, not 60 per second.
+    let long_enough =
+        |a: usize, b: usize| samples[b].elapsed_s - samples[a].elapsed_s >= MIN_BRAKE_S;
     let mut raw: Vec<(usize, usize)> = Vec::new();
     let mut in_zone = false;
     let mut start = 0;
@@ -313,12 +319,12 @@ pub fn extract_brake_zones(
             start = i;
         } else if in_zone && pct < RELEASE_BRAKE_PCT {
             in_zone = false;
-            if i - start >= 3 {
+            if long_enough(start, i) {
                 raw.push((start, i));
             }
         }
     }
-    if in_zone && n - start >= 3 {
+    if in_zone && long_enough(start, n - 1) {
         raw.push((start, n - 1));
     }
 

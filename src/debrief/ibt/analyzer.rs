@@ -1264,6 +1264,10 @@ pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
                 .track_temp_c
                 .as_ref()
                 .map(|t| t[(slice.start_idx + slice.end_idx) / 2]),
+            dials: ch
+                .dials
+                .each_ref()
+                .map(|d| d.as_ref().map(|d| d[(slice.start_idx + slice.end_idx) / 2])),
             max_speed_kph: max_speed,
             min_speed_kph: if min_speed.is_finite() {
                 min_speed

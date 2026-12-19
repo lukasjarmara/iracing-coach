@@ -123,7 +123,19 @@ pub struct RawTelemetryChannels {
     pub slide_deg: Option<Vec<f32>>,
     pub lat: Option<Vec<f64>>,
     pub lon: Option<Vec<f64>>,
+    /// In-car settings, in the order of `DIALS`. Cars record only the ones they have.
+    pub dials: [Option<Vec<f32>>; DIALS.len()],
 }
+
+/// iRacing channel, name and unit of the settings a driver changes on track.
+pub const DIALS: [(&str, &str, &str); 6] = [
+    ("dcBrakeBias", "Brake bias", "%"),
+    ("dcTractionControl", "TC", ""),
+    ("dcTractionControl2", "TC 2", ""),
+    ("dcABS", "ABS", ""),
+    ("dcAntiRollFront", "Front ARB", ""),
+    ("dcAntiRollRear", "Rear ARB", ""),
+];
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -180,6 +192,8 @@ pub struct LapSummary {
     /// Fuel in the car at the start of the lap.
     pub fuel_start_liters: Option<f32>,
     pub track_temp_c: Option<f32>,
+    /// Halfway through the lap, in the order of `DIALS`.
+    pub dials: [Option<f32>; DIALS.len()],
     pub max_speed_kph: f32,
     pub min_speed_kph: f32,
 }
@@ -308,6 +322,7 @@ impl RawTelemetryChannels {
             slide_deg: self.slide_deg.as_ref().map(v),
             lat: self.lat.as_ref().map(|x| x[r.clone()].to_vec()),
             lon: self.lon.as_ref().map(|x| x[r.clone()].to_vec()),
+            dials: self.dials.each_ref().map(|d| d.as_ref().map(v)),
         }
     }
 }
