@@ -111,6 +111,8 @@ pub struct RawTelemetryChannels {
     pub steer_torque_nm: Option<Vec<f32>>,
     /// Force feedback output after iRacing's own scaling, -1 to 1. It stops at ±1 when clipping.
     pub steer_pct_torque_sign: Option<Vec<f32>>,
+    /// Per-sample measured `SteeringWheelMaxForceNm` when present in the recording.
+    pub max_ffb_nm: Option<Vec<f32>>,
     pub lat_accel: Option<Vec<f32>>,
     pub yaw_rate: Option<Vec<f32>>,
     /// Headwind along the car's heading (m/s): `WindVel · cos(WindDir − YawNorth)`, with
@@ -347,6 +349,7 @@ impl RawTelemetryChannels {
             tow_time: v(&self.tow_time),
             steer_torque_nm: self.steer_torque_nm.as_ref().map(v),
             steer_pct_torque_sign: self.steer_pct_torque_sign.as_ref().map(v),
+            max_ffb_nm: self.max_ffb_nm.as_ref().map(v),
             lat_accel: self.lat_accel.as_ref().map(v),
             yaw_rate: self.yaw_rate.as_ref().map(v),
             wind_along_ms: self.wind_along_ms.as_ref().map(v),

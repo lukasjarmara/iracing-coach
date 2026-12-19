@@ -1005,6 +1005,7 @@ pub fn analyze_g61_csv_laps(
             tow_time: vec![0.0; total_samples],
             steer_torque_nm,
             steer_pct_torque_sign: None,
+            max_ffb_nm: None,
             lat_accel,
             yaw_rate,
             wind_along_ms: None,

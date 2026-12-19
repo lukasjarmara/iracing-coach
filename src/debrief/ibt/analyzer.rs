@@ -1145,34 +1145,39 @@ const MIN_FFB_SAMPLES: usize = 100;
 
 fn ffb_stats(parsed: &ParsedIbt) -> Option<FfbStats> {
     let ch = &parsed.channels;
-    let has = |name: &str| parsed.meta.available_channels.iter().any(|c| c == name);
-    // Without the channel, `max_ffb_nm` is a guess from the peak torque.
-    if parsed.meta.steer_force_estimated || !has("SteeringWheelMaxForceNm") {
+    if parsed.meta.steer_force_estimated {
         return None;
     }
-    let max_ffb_nm = f64::from(parsed.meta.max_ffb_nm);
-    if max_ffb_nm <= 1.0 {
-        return None;
-    }
-    let (torque, lat_accel) = (ch.steer_torque_nm.as_ref()?, ch.lat_accel.as_ref()?);
-    let has_surface = has("PlayerTrackSurface");
+    let (torque, max_ffb, lat_accel) = (
+        ch.steer_torque_nm.as_ref()?,
+        ch.max_ffb_nm.as_ref()?,
+        ch.lat_accel.as_ref()?,
+    );
+    let has_surface = parsed
+        .meta
+        .available_channels
+        .iter()
+        .any(|c| c == "PlayerTrackSurface");
 
     let mut cornering: Vec<f64> = Vec::new();
+    let mut max_forces: Vec<f64> = Vec::new();
     let mut clipped = 0usize;
     for i in 0..ch.sample_count {
         let on_track = ch.on_pit_road[i] == 0
             && (!has_surface || ch.track_surface[i] == 3)
             && ch.lap_dist_pct[i] >= 0.0;
         let turning = ch.speed[i] * 3.6 > 36.0 && lat_accel[i].abs() / G > 0.35;
-        if !on_track || !turning || !torque[i].is_finite() {
+        let mf = f64::from(max_ffb[i]);
+        if !on_track || !turning || !torque[i].is_finite() || !(mf > 1.0 && mf < 100.0) {
             continue;
         }
         let nm = f64::from(torque[i]).abs();
         cornering.push(nm);
+        max_forces.push(mf);
         // With non-linear force feedback the output clips well below Max Force.
         let at_limit = match &ch.steer_pct_torque_sign {
             Some(pct) => pct[i].abs() >= 0.99,
-            None => nm >= 0.98 * max_ffb_nm,
+            None => nm >= 0.98 * mf,
         };
         clipped += usize::from(at_limit);
     }
@@ -1181,6 +1186,7 @@ fn ffb_stats(parsed: &ParsedIbt) -> Option<FfbStats> {
     }
     cornering.sort_by(f64::total_cmp);
     let p99_torque_nm = cornering[(cornering.len() * 99).div_ceil(100) - 1];
+    let max_ffb_nm = median(&max_forces);
     let clip_pct = 100.0 * clipped as f64 / cornering.len() as f64;
     Some(FfbStats {
         clip_pct,
@@ -1807,6 +1813,7 @@ mod tests {
         ch.lap_dist_pct.fill(0.5);
         ch.speed.fill(40.0);
         ch.lat_accel = Some(vec![-10.0; 200]);
+        ch.max_ffb_nm = Some(vec![10.0; 200]);
         let mut torque = vec![-5.0; 200];
         torque[..20].fill(-peak_nm);
         ch.steer_torque_nm = Some(torque);
@@ -1858,9 +1865,42 @@ mod tests {
         p.meta.steer_force_estimated = true;
         assert!(super::ffb_stats(&p).is_none());
         p.meta.steer_force_estimated = false;
-        let available = &mut p.meta.available_channels;
-        available.retain(|c| c != "SteeringWheelMaxForceNm");
+        p.channels.max_ffb_nm = None;
         assert!(super::ffb_stats(&p).is_none());
+
+        // Parser-backed: channel present in header, but all readings are zero (parser falls back).
+        let mut bytes = generate_sample_ibt_bytes(3);
+        let parsed = parse_ibt_bytes(&bytes).unwrap();
+        let mf_vh = parsed
+            .var_headers
+            .iter()
+            .find(|v| v.name == "SteeringWheelMaxForceNm")
+            .unwrap();
+        let data_off = parsed.header.data_offset as usize;
+        let row_len = parsed.header.buf_len as usize;
+        for i in 0..parsed.meta.record_count {
+            let off = data_off + i * row_len + mf_vh.offset as usize;
+            bytes[off..off + 4].copy_from_slice(&0.0f32.to_le_bytes());
+        }
+        let reparsed = parse_ibt_bytes(&bytes).unwrap();
+        assert!(reparsed
+            .meta
+            .available_channels
+            .iter()
+            .any(|c| c == "SteeringWheelMaxForceNm"));
+        assert!(reparsed.meta.max_ffb_nm >= 18.0, "fallback populated meta");
+        assert!(super::ffb_stats(&reparsed).is_none());
+    }
+
+    #[test]
+    fn ffb_uses_each_sessions_own_max_force() {
+        let mut p = ffb_stint(12.3);
+        // Simulate a multi-session file whose recording-wide meta.max_ffb_nm was higher in another session.
+        p.meta.max_ffb_nm = 30.0;
+        let f = super::ffb_stats(&p).unwrap();
+        assert_eq!(f.max_ffb_nm, 10.0);
+        assert_eq!(f.clip_pct, 10.0);
+        assert_eq!(f.suggested_max_force_nm, Some(13.0));
     }
 
     #[test]
