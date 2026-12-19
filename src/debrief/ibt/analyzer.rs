@@ -1870,7 +1870,12 @@ mod tests {
 
         // Parser-backed: channel present in header, but all readings are zero (parser falls back).
         let mut bytes = generate_sample_ibt_bytes(3);
-        let parsed = parse_ibt_bytes(&bytes).unwrap();
+        let mut parsed = parse_ibt_bytes(&bytes).unwrap();
+        parsed.channels.lat_accel = Some(vec![-10.0; parsed.channels.sample_count]);
+        assert!(
+            super::ffb_stats(&parsed).is_some(),
+            "unchanged fixture with LatAccel must produce FfbStats"
+        );
         let mf_vh = parsed
             .var_headers
             .iter()
@@ -1882,7 +1887,8 @@ mod tests {
             let off = data_off + i * row_len + mf_vh.offset as usize;
             bytes[off..off + 4].copy_from_slice(&0.0f32.to_le_bytes());
         }
-        let reparsed = parse_ibt_bytes(&bytes).unwrap();
+        let mut reparsed = parse_ibt_bytes(&bytes).unwrap();
+        reparsed.channels.lat_accel = Some(vec![-10.0; reparsed.channels.sample_count]);
         assert!(reparsed
             .meta
             .available_channels
