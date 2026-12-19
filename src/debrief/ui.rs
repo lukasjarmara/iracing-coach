@@ -12,13 +12,14 @@ use crate::debrief::garage61::{
 };
 use crate::debrief::ibt::analyzer::{
     analyze_ibt, analyze_sessions, comparable_laps, compare_corner, compute_segments_and_envelope,
-    is_complete, sector_times_4, CornerCompare,
+    is_complete, line_offset, sector_times_4, CornerCompare,
 };
 use crate::debrief::ibt::lockups::Lockup;
 use crate::debrief::ibt::parser::{parse_ibt_bytes, parse_ibt_file};
 use crate::debrief::ibt::sample::generate_sample_ibt_bytes;
 use crate::debrief::ibt::types::{
-    CornerSegment, DebriefAnalysis, LapSummary, ResampledLap, StintEnvelope, TrackPoint2D, G61_LAP,
+    CornerSegment, DebriefAnalysis, LapExcludeReason, LapSummary, ResampledLap, StintEnvelope,
+    TrackPoint2D, G61_LAP,
 };
 use crate::debrief::ibt::{format_bytes, format_delta, format_lap_time};
 use crate::debrief::overlay_lap;
@@ -84,6 +85,7 @@ struct ChartSelection {
     yaw_rate: bool,
     lat_g: bool,
     rotation: bool,
+    line: bool,
     gap: bool,
 }
 
@@ -100,6 +102,7 @@ impl Default for ChartSelection {
             yaw_rate: false,
             lat_g: false,
             rotation: false,
+            line: false,
             gap: false,
         }
     }
@@ -1448,6 +1451,17 @@ impl StintDebriefApp {
                                 ui.checkbox(&mut self.charts.rotation, "Rotation");
                                 ui.checkbox(&mut self.charts.gap, "Gap (B − A)");
                                 ui.end_row();
+                                ui.add_enabled(
+                                    lap_b.is_some_and(|l| l.pos.is_some())
+                                        && lap_a.is_some_and(|l| l.pos.is_some()),
+                                    egui::Checkbox::new(&mut self.charts.line, "Line (B − A)"),
+                                )
+                                .on_hover_text(
+                                    "Meters between the two laps' lines.\n\
+                                     + B is to the left of A, − to the right",
+                                )
+                                .on_disabled_hover_text("Needs two laps with GPS position");
+                                ui.end_row();
                             });
                         ui.add_space(4.0);
                         ui.checkbox(
@@ -2387,67 +2401,50 @@ impl StintDebriefApp {
                                 );
                             }
 
+                            if self.charts.line {
+                                if let Some(off) = comp_lap.and_then(|b| line_offset(ref_l, b)) {
+                                    plot_difference(
+                                        ui,
+                                        "p_line",
+                                        "B left (+) / right (−) of A (m)".to_string(),
+                                        false,
+                                        link_group,
+                                        set_bounds,
+                                        1.0,
+                                        &off,
+                                        track_len,
+                                        &mut hovered_x,
+                                    );
+                                }
+                            }
+
                             if self.charts.gap {
-                                Plot::new("p_gap")
-                                    .height(108.0)
-                                    .custom_y_axes(vec![egui_plot::AxisHints::new_y()
-                                        .label_spacing(egui::Rangef::new(10.0, 14.0))
-                                        .formatter(|m, _| {
-                                            format!("{}", (m.value * 1000.0).round() / 1000.0)
-                                        })])
-                                    .link_axis(link_group, [true, false])
-                                    .link_cursor(link_group, [true, false])
-                                    .show_axes([true, true])
-                                    .y_axis_min_width(Y_AXIS_WIDTH)
-                                    .y_grid_spacer(symmetric_marks)
-                                    .x_axis_label("Distance (m)")
-                                    .allow_boxed_zoom(false)
-                                    .allow_drag(false)
-                                    .allow_zoom([true, false])
-                                    .allow_scroll([true, false])
-                                    .allow_double_click_reset(false)
-                                    .show(ui, |plot_ui| {
-                                        drag_select_zoom(plot_ui);
-                                        plot_ui.hline(HLine::new(0.0).color(BORDER_COLOR));
-                                        if let Some(cl) = comp_lap {
-                                            let gap = |b: usize| {
-                                                f64::from(
-                                                    cl.elapsed_time[b] - ref_l.elapsed_time[b],
-                                                )
-                                            };
-                                            // With a corner open the gap starts from zero there.
-                                            let (zero, name) = match &gap_from {
-                                                Some((pct, turn)) => (
-                                                    gap((pct * (ref_l.bins - 1) as f64).round()
-                                                        as usize),
-                                                    format!("Gap B − A from {turn} (s)"),
-                                                ),
-                                                None => (0.0, "Gap B − A (s)".to_string()),
-                                            };
-                                            fit_symmetric_y(plot_ui, set_bounds, 0.2, |x0, x1| {
-                                                (0..ref_l.bins)
-                                                    .filter(|b| {
-                                                        (x0..=x1).contains(&x_m(*b, ref_l.bins))
-                                                    })
-                                                    .map(|b| (gap(b) - zero).abs())
-                                                    .fold(0.0, f64::max)
-                                            });
-                                            let pts: PlotPoints = (0..ref_l.bins)
-                                                .map(|b| [x_m(b, ref_l.bins), gap(b) - zero])
-                                                .collect();
-                                            plot_ui.line(
-                                                Line::new(pts)
-                                                    .name(name)
-                                                    .color(COMP_ORANGE)
-                                                    .width(1.8),
-                                            );
-                                        } else {
-                                            fit_symmetric_y(plot_ui, set_bounds, 0.2, |_, _| 0.0);
-                                        }
-                                        if let Some(p) = plot_ui.pointer_coordinate() {
-                                            hovered_x = Some(p.x);
-                                        }
-                                    });
+                                let gap: Vec<f64> = comp_lap.map_or(Vec::new(), |b| {
+                                    std::iter::zip(&b.elapsed_time, &ref_l.elapsed_time)
+                                        .map(|(b, a)| f64::from(b - a))
+                                        .collect()
+                                });
+                                // With a corner open the gap starts from zero there.
+                                let (zero, name) = match &gap_from {
+                                    Some((pct, turn)) if !gap.is_empty() => (
+                                        gap[(pct * (gap.len() - 1) as f64).round() as usize],
+                                        format!("Gap B − A from {turn} (s)"),
+                                    ),
+                                    _ => (0.0, "Gap B − A (s)".to_string()),
+                                };
+                                let gap: Vec<f64> = gap.iter().map(|g| g - zero).collect();
+                                plot_difference(
+                                    ui,
+                                    "p_gap",
+                                    name,
+                                    true,
+                                    link_group,
+                                    set_bounds,
+                                    0.2,
+                                    &gap,
+                                    track_len,
+                                    &mut hovered_x,
+                                );
                             }
 
                             if let Some(x) = hovered_x {
@@ -2645,6 +2642,56 @@ fn plot_abs(plot_ui: &mut egui_plot::PlotUi, lap: &ResampledLap, name: &str, tra
     }
 }
 
+/// One line around zero: how far lap B is from lap A at each point. `values` may be empty.
+#[allow(clippy::too_many_arguments)]
+fn plot_difference(
+    ui: &mut egui::Ui,
+    id: &str,
+    name: String,
+    x_axis: bool,
+    link_group: egui::Id,
+    set_bounds: Option<[f64; 2]>,
+    floor: f64,
+    values: &[f64],
+    track_len: f64,
+    hovered_x: &mut Option<f64>,
+) {
+    let x_m = |b: usize| b as f64 / (values.len() - 1) as f64 * track_len;
+    let mut plot = Plot::new(id.to_string())
+        .height(if x_axis { 108.0 } else { 86.0 })
+        .custom_y_axes(vec![egui_plot::AxisHints::new_y()
+            .label_spacing(egui::Rangef::new(10.0, 14.0))
+            .formatter(|m, _| format!("{}", (m.value * 1000.0).round() / 1000.0))]);
+    if x_axis {
+        plot = plot.x_axis_label("Distance (m)");
+    }
+    plot.link_axis(link_group, [true, false])
+        .link_cursor(link_group, [true, false])
+        .show_axes([x_axis, true])
+        .y_axis_min_width(Y_AXIS_WIDTH)
+        .y_grid_spacer(symmetric_marks)
+        .allow_boxed_zoom(false)
+        .allow_drag(false)
+        .allow_zoom([true, false])
+        .allow_scroll([true, false])
+        .allow_double_click_reset(false)
+        .show(ui, |plot_ui| {
+            drag_select_zoom(plot_ui);
+            plot_ui.hline(HLine::new(0.0).color(BORDER_COLOR));
+            fit_symmetric_y(plot_ui, set_bounds, floor, |x0, x1| {
+                (0..values.len())
+                    .filter(|b| (x0..=x1).contains(&x_m(*b)))
+                    .map(|b| values[b].abs())
+                    .fold(0.0, f64::max)
+            });
+            let pts: PlotPoints = (0..values.len()).map(|b| [x_m(b), values[b]]).collect();
+            plot_ui.line(Line::new(pts).name(name).color(COMP_ORANGE).width(1.8));
+            if let Some(p) = plot_ui.pointer_coordinate() {
+                *hovered_x = Some(p.x);
+            }
+        });
+}
+
 const NO_BALANCE: &str =
     "Needs a measured yaw rate, lateral g and enough cornering in the recording";
 
@@ -2753,11 +2800,13 @@ fn lap_label_text(analysis: &DebriefAnalysis, lap_num: i32) -> String {
         format!("Lap {}", lap_num)
     };
     if let Some(l) = analysis.laps.iter().find(|l| l.lap_number == lap_num) {
-        let suffix = l
+        let suffix: String = l
             .exclude_reasons
-            .first()
-            .map(|r| format!(" [{}]", r.badge()))
-            .unwrap_or_default();
+            .iter()
+            .enumerate()
+            .filter(|(i, r)| *i == 0 || **r == LapExcludeReason::Caution)
+            .map(|(_, r)| format!(" [{}]", r.badge()))
+            .collect();
         format!(
             "{} — {}{}",
             tag,
@@ -2811,6 +2860,18 @@ fn corner_lines(c: &CornerCompare) -> Vec<String> {
             c.min_speed_kph
         ),
     ];
+    if let Some(wider) = c.wider_m {
+        let [entry, apex, exit] = wider.map(|m| match m {
+            m if m.abs() < 0.3 => "same".to_string(),
+            m if m > 0.0 => format!("{m:.1} m wider"),
+            m => format!("{:.1} m tighter", -m),
+        });
+        lines.push(format!("Line: entry {entry} · apex {apex} · exit {exit}"));
+    }
+    // 0 is neutral, or a file without gears.
+    if c.gear.0 != c.gear.1 && c.gear.0 != 0 && c.gear.1 != 0 {
+        lines.push(format!("Gear: A {} · B {}", c.gear.0, c.gear.1));
+    }
     if let Some((a, b)) = c.abs_sec.filter(|(a, b)| a.max(*b) >= 0.05) {
         lines.push(format!("ABS: A {a:.1}s · B {b:.1}s"));
     }

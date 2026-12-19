@@ -621,6 +621,7 @@ mod tests {
                     rpm: z,
                     gear: vec![4; bins],
                     abs_active: None,
+                    pos: None,
                     wind_along_ms: Some(vec![head as f32; bins]),
                 }
             };

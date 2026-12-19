@@ -116,6 +116,8 @@ pub struct RawTelemetryChannels {
     /// LF, RF, LR, RR wheel speeds (m/s). Some cars' recordings don't have them.
     pub wheel_speeds: Option<Vec<[f32; 4]>>,
     pub abs_active: Option<Vec<bool>>,
+    /// Full-course caution. A local yellow on a road course is not one.
+    pub caution: Option<Vec<bool>>,
     /// Angle between where the car points and where it is going (degrees).
     pub slide_deg: Option<Vec<f32>>,
     pub lat: Option<Vec<f64>>,
@@ -143,6 +145,7 @@ pub enum LapExcludeReason {
     Towed,
     Start,
     Slipstream,
+    Caution,
 }
 
 impl LapExcludeReason {
@@ -156,6 +159,7 @@ impl LapExcludeReason {
             Self::Towed => "TOW",
             Self::Start => "START",
             Self::Slipstream => "SLIP",
+            Self::Caution => "FCY",
         }
     }
 }
@@ -202,6 +206,8 @@ pub struct ResampledLap {
     pub wind_along_ms: Option<Vec<f32>>,
     /// `None` when the recording has no ABS channel.
     pub abs_active: Option<Vec<bool>>,
+    /// Latitude and longitude (degrees).
+    pub pos: Option<Vec<[f64; 2]>>,
 }
 
 #[derive(Debug, Clone)]
@@ -295,6 +301,7 @@ impl RawTelemetryChannels {
             wind_along_ms: self.wind_along_ms.as_ref().map(v),
             wheel_speeds: self.wheel_speeds.as_ref().map(|x| x[r.clone()].to_vec()),
             abs_active: self.abs_active.as_ref().map(|x| x[r.clone()].to_vec()),
+            caution: self.caution.as_ref().map(|x| x[r.clone()].to_vec()),
             slide_deg: self.slide_deg.as_ref().map(v),
             lat: self.lat.as_ref().map(|x| x[r.clone()].to_vec()),
             lon: self.lon.as_ref().map(|x| x[r.clone()].to_vec()),
