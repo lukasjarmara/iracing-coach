@@ -14,7 +14,8 @@ Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so o
 ## What's new in 0.17.0
 
 - **The corner that costs you most is open from the start.** In a wide enough window the map, corner losses and the corner's details sit side by side: where lap B loses the time, and what you did differently there. Click another turn to zoom in to it.
-- **Charts you can read.** Every chart has its name, unit and scale. The charts over distance mark the turns and show the values at the cursor. The speed chart shades the range of your clean laps. Corner losses count the corner itself; the straight after it is a figure of its own. The charts grow with the window.
+- **Charts you can read.** Every chart has its name, unit and scale. The charts over distance mark the turns and show the values at the cursor. The speed chart shades the range of your clean laps. Corner losses count the corner itself; the straight after it is a figure of its own. The charts, the lap times too, grow to fill the window.
+- **The mouse's back button** goes back through every zoom of the charts, up to the full lap.
 - **Lap times of the stint** are a chart with times and lap numbers, next to your theoretical best.
 - **Fewer buttons.** Recordings, the sample and the watched folder are under **Open**.
 - **Connecting to Garage 61 works.** The sign-in button always ended in *Mismatch in protocol scheme*. The **Garage 61** panel now takes your personal access token instead, checks it with Garage 61 and saves it for the coach too. **Get a token** opens the page that shows it.

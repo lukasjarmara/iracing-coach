@@ -6,7 +6,7 @@ use egui_plot::{
 };
 
 use crate::debrief::ibt::types::{
-    CornerSegment, DebriefAnalysis, ResampledLap, StintEnvelope, G61_LAP,
+    CornerSegment, DebriefAnalysis, LapSummary, ResampledLap, StintEnvelope, G61_LAP,
 };
 use crate::theme::*;
 
@@ -14,6 +14,8 @@ use crate::theme::*;
 const Y_AXIS_WIDTH: f32 = 62.0;
 /// What a chart needs on top of its plot's height.
 pub(super) const TITLE_H: f32 = 31.0;
+/// The lap times' plot, as low as it gets.
+pub(super) const LAP_TIMES_H: f32 = 94.0;
 const A_WIDTH: f32 = 1.5;
 const B_WIDTH: f32 = 1.8;
 
@@ -277,29 +279,38 @@ impl Charts<'_> {
         } else {
             "Speed (km/h)".to_string()
         };
-        let range = speed_y_bounds(self.a, self.b, envelope);
-        let out = self.plot(ui, "p_speed", &title, 112.0, values, None, |s, plot_ui| {
-            s.fit(plot_ui, Y::Range(range), &[]);
-            let painter = plot_ui
-                .ctx()
-                .layer_painter(plot_ui.response().layer_id)
-                .with_clip_rect(plot_ui.response().interact_rect);
-            // Below the lines; filled in once the plot's scale is final.
-            let band = painter.add(egui::Shape::Noop);
-            plot_ui.line(
-                Line::new(s.points(&s.a.speed_kph))
-                    .color(REF_BLUE)
-                    .width(A_WIDTH),
-            );
-            if let Some(b) = s.b {
+        let out = self.plot(
+            ui,
+            "p_speed",
+            &title,
+            112.0,
+            values,
+            Some(speed_marks),
+            |s, plot_ui| {
+                let [x0, x1] = visible_x(plot_ui, s.set_bounds);
+                let range = s.speed_range(envelope, x0, x1);
+                s.fit(plot_ui, Y::Range(range), &[]);
+                let painter = plot_ui
+                    .ctx()
+                    .layer_painter(plot_ui.response().layer_id)
+                    .with_clip_rect(plot_ui.response().interact_rect);
+                // Below the lines; filled in once the plot's scale is final.
+                let band = painter.add(egui::Shape::Noop);
                 plot_ui.line(
-                    Line::new(s.points(&b.speed_kph))
-                        .color(COMP_ORANGE)
-                        .width(B_WIDTH),
+                    Line::new(s.points(&s.a.speed_kph))
+                        .color(REF_BLUE)
+                        .width(A_WIDTH),
                 );
-            }
-            (painter, band)
-        });
+                if let Some(b) = s.b {
+                    plot_ui.line(
+                        Line::new(s.points(&b.speed_kph))
+                            .color(COMP_ORANGE)
+                            .width(B_WIDTH),
+                    );
+                }
+                (painter, band)
+            },
+        );
         if let Some(env) = envelope {
             let mut mesh = egui::Mesh::default();
             let color = INK_COLOR.gamma_multiply(0.2);
@@ -317,6 +328,29 @@ impl Charts<'_> {
             let (painter, band) = out.inner;
             painter.set(band, egui::Shape::mesh(mesh));
         }
+    }
+
+    /// The speeds from `x0` to `x1` (m) with some room around them, and one point beyond each
+    /// end, where the lines leave the chart.
+    fn speed_range(&self, envelope: Option<&StintEnvelope>, x0: f64, x1: f64) -> [f64; 2] {
+        let mut channels = vec![&self.a.speed_kph];
+        channels.extend(self.b.map(|b| &b.speed_kph));
+        channels.extend(envelope.iter().flat_map(|e| [&e.speed_min, &e.speed_max]));
+        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+        for values in channels {
+            let step = self.x(1, values.len());
+            for (b, v) in values.iter().enumerate().filter(|(_, v)| v.is_finite()) {
+                if (x0 - step..=x1 + step).contains(&self.x(b, values.len())) {
+                    lo = lo.min(f64::from(*v));
+                    hi = hi.max(f64::from(*v));
+                }
+            }
+        }
+        if lo > hi {
+            return [40.0, 280.0];
+        }
+        let pad = ((hi - lo) * 0.06).max(5.0);
+        [(lo - pad).max(0.0), hi + pad]
     }
 
     pub fn gear(&mut self, ui: &mut egui::Ui) {
@@ -398,6 +432,24 @@ fn pct_marks(_: GridInput) -> Vec<GridMark> {
         .to_vec()
 }
 
+/// The widest round step that puts two values or more on the scale.
+fn speed_marks(input: GridInput) -> Vec<GridMark> {
+    let (lo, hi) = input.bounds;
+    let marks = |step: f64| {
+        ((lo / step).ceil() as i32..=(hi / step).floor() as i32)
+            .map(|n| GridMark {
+                value: f64::from(n) * step,
+                step_size: step,
+            })
+            .collect::<Vec<_>>()
+    };
+    [100.0, 50.0, 20.0, 10.0, 5.0]
+        .into_iter()
+        .map(marks)
+        .find(|m| m.len() >= 2)
+        .unwrap_or_default()
+}
+
 fn gear_marks(input: GridInput) -> Vec<GridMark> {
     // Every second gear: the chart is too low for all of them.
     (1..=input.bounds.1.clamp(0.0, 20.0) as i32 / 2)
@@ -409,14 +461,22 @@ fn gear_marks(input: GridInput) -> Vec<GridMark> {
         .collect()
 }
 
+/// Number and time (s) of your clean laps.
+pub(super) fn clean_laps(analysis: &DebriefAnalysis) -> Vec<[f64; 2]> {
+    let own = |l: &&LapSummary| l.is_clean && l.lap_number != G61_LAP;
+    let laps = analysis.laps.iter().filter(own);
+    laps.map(|l| [f64::from(l.lap_number), l.lap_time_sec])
+        .collect()
+}
+
 /// The stint's clean laps against the theoretical best.
-pub(super) fn lap_times(ui: &mut egui::Ui, analysis: &DebriefAnalysis, theo: Option<f64>) {
-    let laps: Vec<[f64; 2]> = analysis
-        .laps
-        .iter()
-        .filter(|l| l.is_clean && l.lap_number != G61_LAP)
-        .map(|l| [f64::from(l.lap_number), l.lap_time_sec])
-        .collect();
+pub(super) fn lap_times(
+    ui: &mut egui::Ui,
+    analysis: &DebriefAnalysis,
+    theo: Option<f64>,
+    scale: f32,
+) {
+    let laps = clean_laps(analysis);
     if laps.is_empty() {
         return;
     }
@@ -435,7 +495,7 @@ pub(super) fn lap_times(ui: &mut egui::Ui, analysis: &DebriefAnalysis, theo: Opt
     });
     ui.visuals_mut().widgets.noninteractive.fg_stroke.color = INK_MUTED;
     Plot::new("plot_pace")
-        .height(94.0)
+        .height(LAP_TIMES_H * scale.max(1.0))
         .show_background(false)
         .show_grid([false, true])
         .custom_y_axes(vec![egui_plot::AxisHints::new_y()
@@ -610,39 +670,10 @@ pub(super) fn plot_turn_labels(
         });
 }
 
-/// Fits the speed plot vertically to the visible laps and envelope without clipping fast cars or hairpins.
-fn speed_y_bounds(
-    ref_l: &ResampledLap,
-    comp_lap: Option<&ResampledLap>,
-    envelope: Option<&StintEnvelope>,
-) -> [f64; 2] {
-    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for &v in ref_l
-        .speed_kph
-        .iter()
-        .chain(comp_lap.iter().flat_map(|cl| cl.speed_kph.iter()))
-    {
-        if v.is_finite() {
-            lo = lo.min(v as f64);
-            hi = hi.max(v as f64);
-        }
-    }
-    if let Some(env) = envelope {
-        for (&mn, &mx) in env.speed_min.iter().zip(&env.speed_max) {
-            if mn.is_finite() {
-                lo = lo.min(mn as f64);
-            }
-            if mx.is_finite() {
-                hi = hi.max(mx as f64);
-            }
-        }
-    }
-    if lo.is_finite() && hi.is_finite() && hi > lo {
-        let pad = ((hi - lo) * 0.06).max(5.0);
-        [(lo - pad).max(0.0), hi + pad]
-    } else {
-        [40.0, 280.0]
-    }
+/// The stretch (m) the plot shows in this frame.
+fn visible_x(plot_ui: &egui_plot::PlotUi, set_bounds: Option<[f64; 2]>) -> [f64; 2] {
+    let now = plot_ui.plot_bounds();
+    set_bounds.unwrap_or([now.min()[0], now.max()[0]])
 }
 
 /// Keeps y fitted to `[y0, y1]`, preserving the linked x bounds when `set_bounds` is `None`.
@@ -679,8 +710,7 @@ fn fit_symmetric_y(
     floor: f64,
     peak: impl Fn(f64, f64) -> f64,
 ) {
-    let now = plot_ui.plot_bounds();
-    let [x0, x1] = set_bounds.unwrap_or([now.min()[0], now.max()[0]]);
+    let [x0, x1] = visible_x(plot_ui, set_bounds);
     let y = (peak(x0, x1) * 1.05).max(floor);
     fit_y_bounds(plot_ui, set_bounds, [-y, y]);
 }
@@ -708,6 +738,14 @@ fn symmetric_marks(input: egui_plot::GridInput) -> Vec<egui_plot::GridMark> {
 
 const DRAG_ZOOM_START: &str = "drag_zoom_start";
 pub(super) const DRAG_ZOOM_REQ: &str = "drag_zoom_req";
+
+/// Drops a drag in progress: the charts are about to show another stretch.
+pub(super) fn cancel_drag_zoom(ctx: &egui::Context) {
+    ctx.data_mut(|d| {
+        d.remove_temp::<[f64; 2]>(egui::Id::new(DRAG_ZOOM_START));
+        d.remove_temp::<[f64; 2]>(egui::Id::new(DRAG_ZOOM_REQ));
+    });
+}
 
 /// Garage 61-style zoom on every distance chart: drag across a stretch of track to zoom
 /// all linked charts to it, double-click to go back to the full lap.

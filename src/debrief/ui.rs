@@ -146,6 +146,11 @@ pub struct StintDebriefApp {
     pending_x_bounds: Option<[f64; 2]>,
     /// The stretch of track (m) the charts show.
     zoomed: [f64; 2],
+    /// Earlier zoom levels with the corner open then, for the mouse's back button. The first
+    /// is the full lap and stays.
+    zoom_history: Vec<([f64; 2], Option<String>)>,
+    /// When the wheel last zoomed (s): one turn of it is one zoom level, not one per frame.
+    wheel_zoomed_at: f64,
     sort_mode: SortMode,
     track_trace: TrackTraceMode,
     charts: ChartSelection,
@@ -210,6 +215,8 @@ impl StintDebriefApp {
             active_segment_id: None,
             pending_x_bounds: None,
             zoomed: [0.0, f64::MAX],
+            zoom_history: Vec::new(),
+            wheel_zoomed_at: f64::NEG_INFINITY,
             sort_mode: SortMode::BiggestLoss,
             track_trace: TrackTraceMode::Pedals,
             charts: ChartSelection::default(),
@@ -623,6 +630,8 @@ impl StintDebriefApp {
         self.cached_theo_best = loaded.analysis.theoretical_best_sec;
         self.active_segment_id = None;
         self.zoomed = [0.0, loaded.analysis.meta.track_length_meters];
+        self.zoom_history = vec![(self.zoomed, None)];
+        self.wheel_zoomed_at = f64::NEG_INFINITY;
         self.pending_x_bounds = Some(self.zoomed);
         self.cursor_meters = Some(loaded.analysis.meta.track_length_meters * 0.055);
         self.playing = false;
@@ -720,9 +729,9 @@ impl StintDebriefApp {
             &session.analysis.turns,
             session.analysis.meta.track_length_meters,
         );
-        self.cached_segments = segs;
         self.cached_envelope = env;
         self.cached_theo_best = theo;
+        self.replace_segments(segs);
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
@@ -778,10 +787,11 @@ impl StintDebriefApp {
                                             .or(session.analysis.default_comp_lap);
                                     }
                                     self.ref_lap = Some(ref_num);
-                                    self.cached_segments = session.analysis.segments.clone();
+                                    let segments = session.analysis.segments.clone();
                                     self.cached_envelope = session.analysis.envelope.clone();
                                     self.cached_theo_best = session.analysis.theoretical_best_sec;
                                     self.show_g61_panel = false;
+                                    self.replace_segments(segments);
                                 }
                                 Err(msg) => {
                                     self.error = Some(format!("{} overlay failed: {}", label, msg));
@@ -889,6 +899,13 @@ impl StintDebriefApp {
             self.playing = !self.playing;
         }
 
+        if self.session.is_some()
+            && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1))
+        {
+            self.zoom_back();
+            charts::cancel_drag_zoom(ctx);
+        }
+
         // Drag-and-drop .ibt or Garage 61 .csv
         let dropped = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
         if let Some(path) = dropped.filter(|_| !self.loading) {
@@ -924,8 +941,52 @@ impl StintDebriefApp {
         }
     }
 
+    /// Undoes the last zoom, down to the full lap.
+    fn zoom_back(&mut self) {
+        let last = match self.zoom_history.len() {
+            0 | 1 => self.zoom_history.first().cloned(),
+            _ => self.zoom_history.pop(),
+        };
+        if let Some((range, corner)) = last {
+            self.zoomed = range;
+            self.pending_x_bounds = Some(range);
+            self.active_segment_id = corner;
+        }
+        self.wheel_zoomed_at = f64::NEG_INFINITY;
+    }
+
+    /// Another lap A can split the lap into other corners under the same ids, so the open corner
+    /// and the remembered ones are found again by name.
+    fn replace_segments(&mut self, segments: Vec<CornerSegment>) {
+        let old = std::mem::replace(&mut self.cached_segments, segments);
+        let new = &self.cached_segments;
+        let remembered = self.zoom_history.iter_mut().map(|(_, corner)| corner);
+        for corner in remembered.chain([&mut self.active_segment_id]) {
+            *corner = corner.take().and_then(|id| {
+                let was = old.iter().find(|s| s.id == id)?;
+                Some(new.iter().find(|s| s.label == was.label)?.id.clone())
+            });
+        }
+    }
+
+    fn remember_zoom(&mut self) {
+        self.zoom_history
+            .push((self.zoomed, self.active_segment_id.clone()));
+    }
+
+    /// The full lap is where going back ends, however it was reached.
+    fn forget_zooms_at_full_lap(&mut self, range: [f64; 2]) {
+        if matches!(self.zoom_history.first(), Some((full, _)) if !differs(*full, range, 0.5)) {
+            self.zoom_history.truncate(1);
+        }
+    }
+
     fn zoom_to(&mut self, range: [f64; 2]) {
         let [from, to] = self.zoomed;
+        if differs(self.zoomed, range, 0.5) {
+            self.remember_zoom();
+        }
+        self.forget_zooms_at_full_lap(range);
         // Zooming in further on an open corner keeps it open.
         let narrower = range[1] - range[0] < (to - from) * 0.999;
         let closer = narrower && range[0] >= from && range[1] <= to;
@@ -934,6 +995,7 @@ impl StintDebriefApp {
         }
         self.zoomed = range;
         self.pending_x_bounds = Some(range);
+        self.wheel_zoomed_at = f64::NEG_INFINITY;
     }
 
     fn pick_recording(&mut self, ctx: &egui::Context) {
@@ -1962,7 +2024,10 @@ impl StintDebriefApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui
                         .button("Full lap")
-                        .on_hover_text("Drag across a chart to zoom in, double-click for this")
+                        .on_hover_text(
+                            "Drag across a chart to zoom in, double-click for this. \
+                             The mouse's back button returns to the previous zoom.",
+                        )
                         .clicked()
                     {
                         self.zoom_to([0.0, track_len]);
@@ -2000,12 +2065,22 @@ impl StintDebriefApp {
             let mut width = ui.available_width();
             if fill {
                 let (n, plots) = self.charts.heights();
-                let room = ui.available_height() - TURNS_H - PACE_H - n * charts::TITLE_H;
-                let scale = room / plots.max(1.0);
+                // Without clean laps there is no lap time chart.
+                let (title, lap_times) = match charts::clean_laps(analysis).is_empty() {
+                    true => (0.0, 0.0),
+                    false => (LAP_TIMES_TITLE_H, charts::LAP_TIMES_H),
+                };
+                let room =
+                    ui.available_height() - TURNS_H - DISTANCE_H - title - n * charts::TITLE_H;
+                let mut scale = room / (plots + lap_times).max(1.0);
+                if scale < 1.0 {
+                    // The lap times are low already: only the others give way.
+                    scale = (room - lap_times) / plots.max(1.0);
+                }
                 if scale < MIN_SCALE {
                     width -= SCROLL_BAR;
                 }
-                charts.scale = scale.clamp(MIN_SCALE, 1.7);
+                charts.scale = scale.max(MIN_SCALE);
             }
             ui.scope(|ui| {
                 ui.set_max_width(width);
@@ -2021,7 +2096,7 @@ impl StintDebriefApp {
                 ui.set_max_width(width);
                 self.draw_charts(ui, &mut charts, gap_from, analysis);
                 charts::distance_axis(ui, charts.link, charts.set_bounds, track_len);
-                charts::lap_times(ui, analysis, self.cached_theo_best);
+                charts::lap_times(ui, analysis, self.cached_theo_best, charts.scale);
             };
             if fill {
                 egui::ScrollArea::vertical()
@@ -2032,7 +2107,16 @@ impl StintDebriefApp {
             }
             // The mouse wheel zooms and scrolls the charts without `zoom_to`.
             if let Some([from, to]) = charts.view {
-                self.zoomed = [from.max(0.0), to.min(track_len)];
+                let shown = [from.max(0.0), to.min(track_len)];
+                let (zooming, now) = ui.input(|i| (i.zoom_delta() != 1.0, i.time));
+                if zooming && differs(self.zoomed, shown, 1e-6) {
+                    if now - self.wheel_zoomed_at > 0.5 {
+                        self.remember_zoom();
+                    }
+                    self.wheel_zoomed_at = now;
+                }
+                self.forget_zooms_at_full_lap(shown);
+                self.zoomed = shown;
                 let left_view = |s: &CornerSegment| {
                     self.active_segment_id.as_ref() == Some(&s.id)
                         && (s.end_meters < from || s.start_meters > to)
@@ -2054,6 +2138,11 @@ impl eframe::App for StintDebriefApp {
     }
 }
 
+/// Whether an end of two stretches of track is more than `by` (m) apart.
+fn differs(a: [f64; 2], b: [f64; 2], by: f64) -> bool {
+    (a[0] - b[0]).abs().max((a[1] - b[1]).abs()) > by
+}
+
 /// Which laps the corner losses and the speed range come from, see `comparable_laps`.
 fn compared_laps(analysis: &DebriefAnalysis) -> &'static str {
     if analysis.clean_lap_count > 0 {
@@ -2071,8 +2160,9 @@ const SIDE_BY_SIDE: f32 = 960.0;
 const SCROLL_BAR: f32 = 10.0;
 /// Charts lower than this scroll instead.
 const MIN_SCALE: f32 = 0.7;
-/// Room the distance scale and the lap times take below the charts.
-const PACE_H: f32 = 136.0;
+/// Room the distance scale takes.
+const DISTANCE_H: f32 = 20.0;
+const LAP_TIMES_TITLE_H: f32 = 22.0;
 
 /// What the sidebar asks for that needs the session back in place.
 #[derive(Default)]
