@@ -512,7 +512,11 @@ impl CoachEngine {
 
     pub fn set_session(&mut self, si: &SessionInfo) {
         self.session_track_m = Some(f64::from(si.track_length_m));
-        self.combo = si.combo();
+        // An update can come without the IDs; the car and track are still the same.
+        if let Some(combo) = si.combo().filter(|c| self.combo != Some(*c)) {
+            self.combo = Some(combo);
+            self.reset_lap_tracking();
+        }
         let mut st = lock(&self.state);
         st.track = si.track_display_name.clone();
         st.car = si.car_screen_name.clone();
@@ -521,6 +525,7 @@ impl CoachEngine {
     /// Lost the sim: forget lap progress, countdown state and queued radio calls.
     pub fn disconnected(&mut self, msg: &str) {
         self.reset_session_progress();
+        self.combo = None;
         let mut st = lock(&self.state);
         st.status = msg.to_string();
         st.connected = false;
@@ -1002,6 +1007,7 @@ pub fn run_live(
                                     ),
                                     true,
                                 );
+                                engine.wet = sample.wet;
                                 engine.load_own_lap();
                             }
                         }
