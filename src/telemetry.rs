@@ -156,7 +156,8 @@ pub fn parse_g61_csv<R: Read>(reader: R, hz: f64) -> Result<Vec<Sample>> {
         s.throttle = s.throttle.clamp(0.0, 1.0);
     }
 
-    let (start, end) = lap_bounds(&out);
+    let dist: Vec<f64> = out.iter().map(|s| s.dist).collect();
+    let (start, end) = lap_bounds(&dist);
     let use_time = times[start..end].iter().all(Option::is_some);
     let mut lap: Vec<Sample> = out[start..end].to_vec();
     for (k, s) in lap.iter_mut().enumerate() {
@@ -174,19 +175,19 @@ pub fn parse_g61_csv<R: Read>(reader: R, hz: f64) -> Result<Vec<Sample>> {
 
 /// Trim samples from the previous lap (leading `dist > 0.5` before S/F) and the next
 /// lap (after the distance wraps back to ~0). Returns a `start..end` range.
-fn lap_bounds(s: &[Sample]) -> (usize, usize) {
+pub(crate) fn lap_bounds(dist: &[f64]) -> (usize, usize) {
     let mut start = 0;
-    if s.first().map(|x| x.dist > 0.5).unwrap_or(false) {
-        while start < s.len() && s[start].dist > 0.5 {
+    if dist.first().is_some_and(|&d| d > 0.5) {
+        while start < dist.len() && dist[start] > 0.5 {
             start += 1;
         }
-        if start >= s.len() {
+        if start >= dist.len() {
             start = 0; // whole file is a partial lap; keep it
         }
     }
-    let mut end = s.len();
-    for i in (start + 1)..s.len() {
-        if s[i].dist < s[i - 1].dist - 0.5 {
+    let mut end = dist.len();
+    for i in (start + 1)..dist.len() {
+        if dist[i] < dist[i - 1] - 0.5 {
             end = i;
             break;
         }

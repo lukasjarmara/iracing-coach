@@ -26,7 +26,7 @@ use crate::debrief::ibt::types::{
     DebriefAnalysis, IbtDiskSubHeader, IbtHeader, LapSummary, ParsedIbt, RawTelemetryChannels,
     ResampledLap, SessionMeta, G61_LAP,
 };
-use crate::telemetry::{fit_to_line, time_to_line};
+use crate::telemetry::{fit_to_line, lap_bounds, time_to_line};
 
 pub const DEFAULT_G61_CLIENT_ID: &str = "01M98SP158PA2FR7VZRSSCM381";
 pub const G61_REDIRECT_ADDR: &str = "127.0.0.1:41661";
@@ -49,6 +49,8 @@ pub struct G61LapSummary {
     pub car_id: i64,
     pub driver_name: String,
     pub can_view_telemetry: bool,
+    pub track_temp_c: Option<f64>,
+    pub fuel_liters: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +75,10 @@ struct ApiLapItem {
     driver: Option<ApiDriverInfo>,
     #[serde(default = "default_true")]
     can_view_telemetry: bool,
+    #[serde(default)]
+    track_temp: Option<f64>,
+    #[serde(default)]
+    fuel_level: Option<f64>,
 }
 
 fn default_true() -> bool {
@@ -262,6 +268,8 @@ pub fn parse_g61_laps_json(json: &str) -> Result<Vec<G61LapSummary>, String> {
                 })
                 .unwrap_or_default(),
             can_view_telemetry: it.can_view_telemetry,
+            track_temp_c: it.track_temp,
+            fuel_liters: it.fuel_level,
         })
         .collect())
 }
@@ -568,15 +576,21 @@ fn parse_single_g61_csv(
         None
     };
 
-    for line in lines {
-        let parts: Vec<&str> = line.split(sep).collect();
-        let Some(d) = parse_f64_cell(&parts, Some(c_dist)) else {
-            continue;
-        };
-        let Some(s) = parse_f64_cell(&parts, Some(c_speed)) else {
-            continue;
-        };
+    let rows: Vec<(f64, f64, Vec<&str>)> = lines
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.split(sep).collect();
+            let d = parse_f64_cell(&parts, Some(c_dist))?;
+            let s = parse_f64_cell(&parts, Some(c_speed))?;
+            Some((d, s, parts))
+        })
+        .collect();
+    let max_dist = rows.iter().map(|r| r.0).fold(0.0f64, f64::max);
+    let dist_scale = if max_dist > 1.5 { 100.0 } else { 1.0 };
+    let dist: Vec<f64> = rows.iter().map(|r| r.0 / dist_scale).collect();
+    // A file can start just before the line or run past it.
+    let (first, end) = lap_bounds(&dist);
 
+    for (d, s, parts) in rows.into_iter().take(end).skip(first) {
         raw_dist.push(d);
         raw_speed.push(s);
         if let Some(t) = parse_f64_cell(&parts, c_time) {
@@ -616,8 +630,6 @@ fn parse_single_g61_csv(
     }
 
     // Auto-detect units
-    let max_dist = raw_dist.iter().copied().fold(0.0f64, f64::max);
-    let dist_scale = if max_dist > 1.5 { 100.0 } else { 1.0 };
     let lap_dist_pct: Vec<f32> = raw_dist
         .iter()
         .map(|&d| (d / dist_scale).clamp(0.0, 1.0) as f32)
@@ -941,6 +953,7 @@ pub fn analyze_g61_csv_laps(
             incident_count: vec![0; total_samples],
             track_surface: vec![3; total_samples],
             fuel_level: vec![0.0; total_samples],
+            track_temp_c: None,
             session_num: vec![0; total_samples],
             tow_time: vec![0.0; total_samples],
             steer_torque_nm,
@@ -1119,6 +1132,8 @@ pub fn overlay_g61_reference_lap(
             is_clean: true,
             exclude_reasons: Vec::new(),
             fuel_used_liters: None,
+            fuel_start_liters: None,
+            track_temp_c: None,
             max_speed_kph: max_spd,
             min_speed_kph: if min_spd.is_finite() { min_spd } else { 0.0 },
         },

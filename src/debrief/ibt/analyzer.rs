@@ -736,6 +736,23 @@ fn turn_labels(corners: &[Corner], windows: &[DetectedWindow], lap: &ResampledLa
         .collect()
 }
 
+/// Where the pedal first rises through `level`, between bins.
+fn rises_through(v: &[f32], from: usize, to: usize, level: f32) -> Option<f64> {
+    (from.max(1)..=to)
+        .find(|&i| v[i - 1] < level && v[i] >= level)
+        .map(|i| (i - 1) as f64 + f64::from((level - v[i - 1]) / (v[i] - v[i - 1])))
+}
+
+/// Where the braking for a corner starts. It is often already on when the corner's window opens
+/// at `start`, so follow it back, but no further than `from`: a dab before it isn't this corner's.
+fn brake_point(brake: &[f32], from: usize, start: usize, to: usize) -> Option<f64> {
+    let mut b = start;
+    while b > from && brake[b] >= 12.0 {
+        b -= 1;
+    }
+    rises_through(brake, b, to, 12.0)
+}
+
 pub fn compute_segments_and_envelope(
     resampled_laps: &BTreeMap<i32, ResampledLap>,
     ref_lap_number: i32,
@@ -782,13 +799,6 @@ pub fn compute_segments_and_envelope(
                     }
                 }
 
-                for b in w.start_bin..=w.apex_bin {
-                    if r.brake_pct[b] >= 12.0 {
-                        brake_pts_m.push((b as f64 / bins_denom) * track_length_meters);
-                        break;
-                    }
-                }
-
                 let mut min_spd = f32::INFINITY;
                 let mut min_bin = w.apex_bin;
                 for b in w.start_bin..=w.end_bin {
@@ -798,6 +808,14 @@ pub fn compute_segments_and_envelope(
                     }
                 }
                 apex_speeds.push(min_spd as f64);
+
+                // Braking often starts before the window, at the end of the straight.
+                let from = idx
+                    .checked_sub(1)
+                    .map_or(0, |i| windows[i].end_bin.min(w.start_bin));
+                if let Some(b) = brake_point(&r.brake_pct, from, w.start_bin, min_bin) {
+                    brake_pts_m.push(b / bins_denom * track_length_meters);
+                }
 
                 for b in min_bin..=w.end_bin {
                     if r.throttle_pct[b] >= 55.0 {
@@ -956,12 +974,6 @@ pub fn compare_corner(
             .unwrap_or(apex)
     };
     let (slow_a, slow_b) = (slowest(a), slowest(b));
-    // Where the pedal rises through `level`, between bins.
-    let rises = |v: &[f32], from: usize, to: usize, level: f32| {
-        (from.max(1)..=to)
-            .find(|&i| v[i - 1] < level && v[i] >= level)
-            .map(|i| (i - 1) as f64 + f64::from((level - v[i - 1]) / (v[i] - v[i - 1])))
-    };
     let meters = |a: Option<f64>, b: Option<f64>| Some((b? - a?) / last * track_length_meters);
     // Braking often starts before the window, at the end of the straight.
     let from = segments
@@ -982,12 +994,12 @@ pub fn compare_corner(
         exit_sec: lost(apex, end),
         straight_sec: lost(end, next),
         brake_m: meters(
-            rises(&a.brake_pct, from, slow_a, 12.0),
-            rises(&b.brake_pct, from, slow_b, 12.0),
+            brake_point(&a.brake_pct, from, start, slow_a),
+            brake_point(&b.brake_pct, from, start, slow_b),
         ),
         throttle_m: meters(
-            rises(&a.throttle_pct, slow_a, end, 55.0),
-            rises(&b.throttle_pct, slow_b, end, 55.0),
+            rises_through(&a.throttle_pct, slow_a, end, 55.0),
+            rises_through(&b.throttle_pct, slow_b, end, 55.0),
         ),
         min_speed_kph: f64::from(b.speed_kph[slow_b] - a.speed_kph[slow_a]),
     }
@@ -1119,6 +1131,11 @@ pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
             is_clean,
             exclude_reasons,
             fuel_used_liters,
+            fuel_start_liters: fuel_used_liters.map(|_| ch.fuel_level[slice.start_idx]),
+            track_temp_c: ch
+                .track_temp_c
+                .as_ref()
+                .map(|t| t[(slice.start_idx + slice.end_idx) / 2]),
             max_speed_kph: max_speed,
             min_speed_kph: if min_speed.is_finite() {
                 min_speed
@@ -1465,4 +1482,18 @@ pub fn detect_slipstream(laps: &BTreeMap<i32, ResampledLap>, nums: &[i32]) -> Ve
         }
     }
     worst.into_iter().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::brake_point;
+
+    #[test]
+    fn a_dab_on_the_straight_is_not_the_braking_point() {
+        let mut brake = vec![0.0f32; 100];
+        brake[20..23].fill(50.0); // dab
+        brake[55..80].fill(24.0); // the corner's braking, on before its window opens at 60
+        assert_eq!(brake_point(&brake, 10, 60, 90), Some(54.5));
+        assert_eq!(brake_point(&brake, 10, 40, 90), Some(54.5));
+    }
 }

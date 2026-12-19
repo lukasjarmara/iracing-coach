@@ -101,6 +101,8 @@ pub struct RawTelemetryChannels {
     pub incident_count: Vec<i32>,
     pub track_surface: Vec<i32>,
     pub fuel_level: Vec<f32>,
+    /// Track surface temperature (°C).
+    pub track_temp_c: Option<Vec<f32>>,
     /// `SessionNum`: practice / qualify / race inside one recording (0 when absent).
     pub session_num: Vec<i32>,
     /// `PlayerCarTowTime`: seconds of tow remaining, > 0 while being towed / reset to pits.
@@ -170,6 +172,9 @@ pub struct LapSummary {
     pub is_clean: bool,
     pub exclude_reasons: Vec<LapExcludeReason>,
     pub fuel_used_liters: Option<f32>,
+    /// Fuel in the car at the start of the lap.
+    pub fuel_start_liters: Option<f32>,
+    pub track_temp_c: Option<f32>,
     pub max_speed_kph: f32,
     pub min_speed_kph: f32,
 }
@@ -279,6 +284,7 @@ impl RawTelemetryChannels {
             incident_count: self.incident_count[r.clone()].to_vec(),
             track_surface: self.track_surface[r.clone()].to_vec(),
             fuel_level: v(&self.fuel_level),
+            track_temp_c: self.track_temp_c.as_ref().map(v),
             session_num: self.session_num[r.clone()].to_vec(),
             tow_time: v(&self.tow_time),
             steer_torque_nm: self.steer_torque_nm.as_ref().map(v),

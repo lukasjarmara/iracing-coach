@@ -6,8 +6,9 @@ use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke, Vec2};
 use egui_plot::{HLine, Line, Plot, PlotBounds, PlotPoint, PlotPoints, Points, Polygon};
 
 use crate::debrief::garage61::{
-    analyze_g61_csv_laps, fetch_g61_lap_csv, g61_client_id, list_g61_fast_laps, list_g61_laps,
-    overlay_g61_reference_lap, parse_g61_csv_files, run_g61_oauth_pkce, G61LapSummary,
+    analyze_g61_csv_laps, extract_lap_id, fetch_g61_lap_csv, g61_client_id, list_g61_fast_laps,
+    list_g61_laps, overlay_g61_reference_lap, parse_g61_csv_files, run_g61_oauth_pkce,
+    G61LapSummary,
 };
 use crate::debrief::ibt::analyzer::{
     analyze_ibt, analyze_sessions, comparable_laps, compare_corner, compute_segments_and_envelope,
@@ -17,7 +18,7 @@ use crate::debrief::ibt::lockups::Lockup;
 use crate::debrief::ibt::parser::{parse_ibt_bytes, parse_ibt_file};
 use crate::debrief::ibt::sample::generate_sample_ibt_bytes;
 use crate::debrief::ibt::types::{
-    CornerSegment, DebriefAnalysis, ResampledLap, StintEnvelope, TrackPoint2D, G61_LAP,
+    CornerSegment, DebriefAnalysis, LapSummary, ResampledLap, StintEnvelope, TrackPoint2D, G61_LAP,
 };
 use crate::debrief::ibt::{format_bytes, format_delta, format_lap_time};
 use crate::debrief::overlay_lap;
@@ -33,6 +34,7 @@ pub(crate) const REF_BLUE: Color32 = Color32::from_rgb(0x4E, 0x8B, 0xFF);
 pub(crate) const COMP_ORANGE: Color32 = Color32::from_rgb(0xFF, 0x7A, 0x3D);
 pub(crate) const GAIN_GREEN: Color32 = Color32::from_rgb(0x2B, 0xD4, 0x94);
 pub(crate) const BRAKE_RED: Color32 = Color32::from_rgb(0xF0, 0x4E, 0x5A);
+const ABS_AMBER: Color32 = Color32::from_rgb(0xFF, 0xC8, 0x3D);
 
 struct LoadedSession {
     analysis: DebriefAnalysis,
@@ -46,7 +48,11 @@ struct LoadedSession {
 
 enum LoadResult {
     Ok(LoadedSession),
-    OverlayG61Csv { label: String, csv: String },
+    OverlayG61Csv {
+        label: String,
+        csv: String,
+        conditions: Conditions,
+    },
     G61OAuthToken(String),
     G61LapList(Vec<G61LapSummary>),
     G61FastLaps(Vec<G61LapSummary>),
@@ -299,7 +305,11 @@ impl StintDebriefApp {
                     .unwrap_or("g61.csv")
                     .to_string();
                 match std::fs::read_to_string(path) {
-                    Ok(csv) => LoadResult::OverlayG61Csv { label, csv },
+                    Ok(csv) => LoadResult::OverlayG61Csv {
+                        label,
+                        csv,
+                        conditions: (None, None),
+                    },
                     Err(e) => LoadResult::Err(format!("Failed reading {}: {}", path.display(), e)),
                 }
             } else {
@@ -337,6 +347,14 @@ impl StintDebriefApp {
     ) {
         let lap_input = lap_override.unwrap_or_else(|| self.g61_lap_input.clone());
         let token = self.g61_token.clone();
+        // The CSV itself has neither.
+        let lap_id = extract_lap_id(&lap_input).ok();
+        let conditions = self
+            .g61_laps
+            .iter()
+            .chain(&self.g61_fast_laps)
+            .find(|l| Some(&l.id) == lap_id.as_ref())
+            .map_or((None, None), |l| (l.track_temp_c, l.fuel_liters));
         self.loading = true;
         self.error = None;
         let (tx, rx) = mpsc::channel();
@@ -349,17 +367,23 @@ impl StintDebriefApp {
                         LoadResult::OverlayG61Csv {
                             label: format!("G61 {}", lap_id),
                             csv,
+                            conditions,
                         }
                     } else {
                         let byte_len = csv.len() as u64;
                         match analyze_g61_csv_laps(&[(lap_id.clone(), csv)], 5000.0) {
-                            Ok(analysis) => LoadResult::Ok(LoadedSession {
-                                analysis,
-                                file_name: format!("g61_{}.csv", lap_id),
-                                byte_len,
-                                sessions: Vec::new(),
-                                session_idx: 0,
-                            }),
+                            Ok(mut analysis) => {
+                                for l in &mut analysis.laps {
+                                    set_conditions(l, conditions);
+                                }
+                                LoadResult::Ok(LoadedSession {
+                                    analysis,
+                                    file_name: format!("g61_{}.csv", lap_id),
+                                    byte_len,
+                                    sessions: Vec::new(),
+                                    session_idx: 0,
+                                })
+                            }
                             Err(msg) => LoadResult::Err(msg),
                         }
                     }
@@ -543,15 +567,36 @@ impl StintDebriefApp {
 
     fn poll_background(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.pending_rx {
-            if let Ok(result) = rx.try_recv() {
+            // A damaged file can panic the loader; that must not leave it loading forever.
+            let result = match rx.try_recv() {
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(LoadResult::Err("This file could not be read.".to_string()))
+                }
+                // A panicked loader can't ask for a repaint itself.
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(200));
+                    None
+                }
+                Ok(r) => Some(r),
+            };
+            if let Some(result) = result {
                 self.loading = false;
                 self.pending_rx = None;
                 match result {
                     LoadResult::Ok(loaded) => self.apply_loaded(loaded),
-                    LoadResult::OverlayG61Csv { label, csv } => {
+                    LoadResult::OverlayG61Csv {
+                        label,
+                        csv,
+                        conditions,
+                    } => {
                         if let Some(ref mut session) = self.session {
                             match overlay_g61_reference_lap(&mut session.analysis, &csv) {
                                 Ok(ref_num) => {
+                                    for l in &mut session.analysis.laps {
+                                        if l.lap_number == ref_num {
+                                            set_conditions(l, conditions);
+                                        }
+                                    }
                                     self.ref_lap = Some(ref_num);
                                     self.cached_segments = session.analysis.segments.clone();
                                     self.cached_envelope = session.analysis.envelope.clone();
@@ -881,7 +926,7 @@ impl StintDebriefApp {
                                             );
                                         }
                                         ui.label(
-                                            RichText::new(format!("· {}", lap.car_name))
+                                            RichText::new(format!("· {}{}", lap.car_name, lap_conditions(lap)))
                                                 .size(11.5)
                                                 .color(INK_MUTED),
                                         );
@@ -939,8 +984,10 @@ impl StintDebriefApp {
                                             );
                                             ui.label(
                                                 RichText::new(format!(
-                                                    "{} · {}",
-                                                    lap.track_name, lap.car_name
+                                                    "{} · {}{}",
+                                                    lap.track_name,
+                                                    lap.car_name,
+                                                    lap_conditions(lap)
                                                 ))
                                                 .size(11.5)
                                                 .color(INK_MUTED),
@@ -1195,6 +1242,36 @@ impl StintDebriefApp {
                                     },
                                 );
                             });
+                            // Conditions that explain part of a gap between two laps.
+                            let rows = [
+                                ("Track temp", la.track_temp_c, lb.track_temp_c, "°C"),
+                                ("Fuel", la.fuel_start_liters, lb.fuel_start_liters, "L"),
+                            ];
+                            for (what, a, b, unit) in rows {
+                                if a.is_none() && b.is_none() {
+                                    continue;
+                                }
+                                let v = |x: Option<f32>| {
+                                    x.map_or_else(|| "—".to_string(), |x| format!("{x:.0}"))
+                                };
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(what).size(11.5).color(INK_MUTED));
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "A {} · B {} {unit}",
+                                                    v(a),
+                                                    v(b)
+                                                ))
+                                                .monospace()
+                                                .size(11.5),
+                                            );
+                                        },
+                                    );
+                                });
+                            }
                         }
 
                         if can_pick_overlay {
@@ -1668,7 +1745,15 @@ impl StintDebriefApp {
                                 if let (Some(a), Some(b)) = (ref_lap, other) {
                                     let c = compare_corner(a, b, cached_segs, seg, track_len);
                                     for line in corner_lines(&c) {
-                                        ui.label(RichText::new(line).monospace().size(11.5));
+                                        // Same colour as the ABS parts of the brake trace.
+                                        let color = if line.starts_with("ABS") {
+                                            ABS_AMBER
+                                        } else {
+                                            INK_COLOR
+                                        };
+                                        ui.label(
+                                            RichText::new(line).monospace().size(11.5).color(color),
+                                        );
                                     }
                                 }
                                 if let Some(n) = seg.faster_lap {
@@ -1949,6 +2034,10 @@ impl StintDebriefApp {
                                                     .color(brk_col)
                                                     .width(1.7),
                                             );
+                                            plot_abs(plot_ui, ref_l, "A ABS", track_len);
+                                            if let Some(b) = comp_lap {
+                                                plot_abs(plot_ui, b, "B ABS", track_len);
+                                            }
                                             if let Some(p) = plot_ui.pointer_coordinate() {
                                                 hovered_x = Some(p.x);
                                             }
@@ -2274,11 +2363,17 @@ impl StintDebriefApp {
 
                             if self.charts.gap {
                                 Plot::new("p_gap")
-                                    .height(86.0)
+                                    .height(108.0)
+                                    .custom_y_axes(vec![egui_plot::AxisHints::new_y()
+                                        .label_spacing(egui::Rangef::new(10.0, 14.0))
+                                        .formatter(|m, _| {
+                                            format!("{}", (m.value * 1000.0).round() / 1000.0)
+                                        })])
                                     .link_axis(link_group, [true, false])
                                     .link_cursor(link_group, [true, false])
                                     .show_axes([true, true])
                                     .y_axis_min_width(Y_AXIS_WIDTH)
+                                    .y_grid_spacer(symmetric_marks)
                                     .x_axis_label("Distance (m)")
                                     .allow_boxed_zoom(false)
                                     .allow_drag(false)
@@ -2287,12 +2382,6 @@ impl StintDebriefApp {
                                     .allow_double_click_reset(false)
                                     .show(ui, |plot_ui| {
                                         drag_select_zoom(plot_ui);
-                                        if let Some([x0, x1]) = set_bounds {
-                                            plot_ui.set_plot_bounds(PlotBounds::from_min_max(
-                                                [x0, -0.8],
-                                                [x1, 0.8],
-                                            ));
-                                        }
                                         plot_ui.hline(HLine::new(0.0).color(BORDER_COLOR));
                                         if let Some(cl) = comp_lap {
                                             let gap = |b: usize| {
@@ -2309,6 +2398,14 @@ impl StintDebriefApp {
                                                 ),
                                                 None => (0.0, "Gap B − A (s)".to_string()),
                                             };
+                                            fit_symmetric_y(plot_ui, set_bounds, 0.2, |x0, x1| {
+                                                (0..ref_l.bins)
+                                                    .filter(|b| {
+                                                        (x0..=x1).contains(&x_m(*b, ref_l.bins))
+                                                    })
+                                                    .map(|b| (gap(b) - zero).abs())
+                                                    .fold(0.0, f64::max)
+                                            });
                                             let pts: PlotPoints = (0..ref_l.bins)
                                                 .map(|b| [x_m(b, ref_l.bins), gap(b) - zero])
                                                 .collect();
@@ -2318,6 +2415,8 @@ impl StintDebriefApp {
                                                     .color(COMP_ORANGE)
                                                     .width(1.8),
                                             );
+                                        } else {
+                                            fit_symmetric_y(plot_ui, set_bounds, 0.2, |_, _| 0.0);
                                         }
                                         if let Some(p) = plot_ui.pointer_coordinate() {
                                             hovered_x = Some(p.x);
@@ -2400,7 +2499,6 @@ impl eframe::App for StintDebriefApp {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 /// The same for every chart, so a spot on the track is at the same x in all of them.
 const Y_AXIS_WIDTH: f32 = 48.0;
 
@@ -2453,6 +2551,75 @@ fn plot_turn_labels(
         });
 }
 
+/// Keeps y symmetric around zero: at least `floor`, more when `peak` of the visible x needs it.
+fn fit_symmetric_y(
+    plot_ui: &mut egui_plot::PlotUi,
+    set_bounds: Option<[f64; 2]>,
+    floor: f64,
+    peak: impl Fn(f64, f64) -> f64,
+) {
+    let now = plot_ui.plot_bounds();
+    let [x0, x1] = set_bounds.unwrap_or([now.min()[0], now.max()[0]]);
+    let y = (peak(x0, x1) * 1.05).max(floor);
+    if set_bounds.is_some() {
+        plot_ui.set_plot_bounds(PlotBounds::from_min_max([x0, -y], [x1, y]));
+    } else if now.height().is_finite()
+        && now.height() > 0.0
+        && (now.max()[1] - y).abs().max((now.min()[1] + y).abs()) > y * 0.001
+    {
+        // Only y: x belongs to the linked charts.
+        let mid = now.center();
+        plot_ui.translate_bounds(egui::vec2(0.0, -mid.y as f32));
+        plot_ui.zoom_bounds(
+            egui::vec2(1.0, (now.height() / (2.0 * y)) as f32),
+            PlotPoint::new(mid.x, 0.0),
+        );
+        plot_ui.ctx().request_repaint();
+    }
+}
+
+/// Zero and one round value each way, so a low chart still shows its scale.
+fn symmetric_marks(input: egui_plot::GridInput) -> Vec<egui_plot::GridMark> {
+    let top = input.bounds.1 * 0.95;
+    if !(top.is_finite() && top > 0.0) {
+        return Vec::new();
+    }
+    let decade = 10f64.powf(top.log10().floor());
+    let step = [5.0, 2.0, 1.0]
+        .into_iter()
+        .map(|m| m * decade)
+        .find(|s| *s <= top)
+        .unwrap_or(decade);
+    [-step, 0.0, step]
+        .map(|value| egui_plot::GridMark {
+            value,
+            step_size: step,
+        })
+        .to_vec()
+}
+
+/// The parts of the brake trace where ABS was working.
+fn plot_abs(plot_ui: &mut egui_plot::PlotUi, lap: &ResampledLap, name: &str, track_len: f64) {
+    let Some(on) = &lap.abs_active else { return };
+    let last = (lap.bins - 1) as f64;
+    let mut b = 0;
+    while b < lap.bins {
+        if !on[b] {
+            b += 1;
+            continue;
+        }
+        let from = b;
+        while b < lap.bins && on[b] {
+            b += 1;
+        }
+        let pts: PlotPoints = (from..(b + 1).min(lap.bins))
+            .map(|i| [i as f64 / last * track_len, f64::from(lap.brake_pct[i])])
+            .collect();
+        plot_ui.line(Line::new(pts).name(name).color(ABS_AMBER).width(2.6));
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn plot_dual_channel(
     ui: &mut egui::Ui,
     id: &str,
@@ -2471,8 +2638,11 @@ fn plot_dual_channel(
     hovered_x: &mut Option<f64>,
 ) {
     let x_m = |b: usize, bins: usize| (b as f64 / (bins - 1) as f64) * track_len;
-    Plot::new(id)
-        .height(height)
+    let mut plot = Plot::new(id);
+    if fit_y {
+        plot = plot.y_grid_spacer(symmetric_marks);
+    }
+    plot.height(height)
         .link_axis(link_group, [true, false])
         .link_cursor(link_group, [true, false])
         .show_axes([false, true])
@@ -2484,41 +2654,24 @@ fn plot_dual_channel(
         .allow_double_click_reset(false)
         .show(ui, |plot_ui| {
             drag_select_zoom(plot_ui);
-            if let Some([x0, x1]) = set_bounds {
+            if fit_y {
+                fit_symmetric_y(plot_ui, set_bounds, y_bounds[1], |x0, x1| {
+                    std::iter::once(ref_l)
+                        .chain(comp_lap)
+                        .flat_map(|l| {
+                            get_vec(l)
+                                .iter()
+                                .enumerate()
+                                .filter(|(b, _)| (x0..=x1).contains(&x_m(*b, l.bins)))
+                        })
+                        .map(|(_, v)| f64::from(v.abs()))
+                        .fold(0.0, f64::max)
+                });
+            } else if let Some([x0, x1]) = set_bounds {
                 plot_ui.set_plot_bounds(PlotBounds::from_min_max(
                     [x0, y_bounds[0]],
                     [x1, y_bounds[1]],
                 ));
-            }
-            if fit_y {
-                // Symmetric around zero and wide enough for what is on screen.
-                let now = plot_ui.plot_bounds();
-                let [x0, x1] = set_bounds.unwrap_or([now.min()[0], now.max()[0]]);
-                let peak = std::iter::once(ref_l)
-                    .chain(comp_lap)
-                    .flat_map(|l| {
-                        get_vec(l)
-                            .iter()
-                            .enumerate()
-                            .filter(|(b, _)| (x0..=x1).contains(&x_m(*b, l.bins)))
-                    })
-                    .map(|(_, v)| f64::from(v.abs()) * 1.05)
-                    .fold(y_bounds[1], f64::max);
-                if set_bounds.is_some() {
-                    plot_ui.set_plot_bounds(PlotBounds::from_min_max([x0, -peak], [x1, peak]));
-                } else if now.height().is_finite()
-                    && now.height() > 0.0
-                    && (now.max()[1] - peak).abs().max((now.min()[1] + peak).abs()) > peak * 0.001
-                {
-                    // Only y: x belongs to the linked charts.
-                    let mid = now.center();
-                    plot_ui.translate_bounds(egui::vec2(0.0, -mid.y as f32));
-                    plot_ui.zoom_bounds(
-                        egui::vec2(1.0, (now.height() / (2.0 * peak)) as f32),
-                        egui_plot::PlotPoint::new(mid.x, 0.0),
-                    );
-                    plot_ui.ctx().request_repaint();
-                }
             }
             if y_bounds[0] < 0.0 && y_bounds[1] > 0.0 {
                 plot_ui.hline(HLine::new(0.0).color(BORDER_COLOR));
@@ -2544,6 +2697,12 @@ fn plot_dual_channel(
                         .color(col_b)
                         .width(1.7),
                 );
+            }
+            if id == "p_brake" {
+                plot_abs(plot_ui, ref_l, "A ABS", track_len);
+                if let Some(b) = comp_lap {
+                    plot_abs(plot_ui, b, "B ABS", track_len);
+                }
             }
             if let Some(p) = plot_ui.pointer_coordinate() {
                 *hovered_x = Some(p.x);
@@ -2572,6 +2731,21 @@ fn lap_label_text(analysis: &DebriefAnalysis, lap_num: i32) -> String {
     } else {
         tag
     }
+}
+
+/// Track temperature (°C) and fuel (L) that Garage 61 lists for a lap.
+type Conditions = (Option<f64>, Option<f64>);
+
+fn set_conditions(lap: &mut LapSummary, (track_temp, fuel): Conditions) {
+    lap.track_temp_c = track_temp.map(|v| v as f32);
+    lap.fuel_start_liters = fuel.filter(|f| *f > 0.0).map(|v| v as f32);
+}
+
+/// " · 28 °C · 12 L": track temperature and fuel of a Garage 61 lap, as far as known.
+fn lap_conditions(lap: &G61LapSummary) -> String {
+    let part =
+        |v: Option<f64>, unit: &str| v.map_or(String::new(), |v| format!(" · {v:.0} {unit}"));
+    part(lap.track_temp_c, "°C") + &part(lap.fuel_liters.filter(|f| *f > 0.0), "L")
 }
 
 /// B against A: where the time went, then what was done differently.
