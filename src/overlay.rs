@@ -228,7 +228,7 @@ mod win32 {
     use windows_sys::Win32::Foundation::{GetLastError, SetLastError, HWND};
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, GetWindowThreadProcessId, SetLayeredWindowAttributes, SetWindowPos,
+        FindWindowExW, GetWindowThreadProcessId, SetLayeredWindowAttributes, SetWindowPos,
         GWL_EXSTYLE, HWND_TOPMOST, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
         SWP_NOSIZE, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
     };
@@ -245,14 +245,16 @@ mod win32 {
         let wide: Vec<u16> = title.encode_utf16().chain([0]).collect();
         // SAFETY: the title is NUL-terminated and pid is a valid out pointer.
         unsafe {
-            let hwnd = FindWindowW(ptr::null(), wide.as_ptr());
-            anyhow::ensure!(!hwnd.is_null(), "could not find the overlay window");
-            let mut pid = 0;
-            anyhow::ensure!(
-                GetWindowThreadProcessId(hwnd, &mut pid) != 0 && pid == GetCurrentProcessId(),
-                "the window titled {title:?} does not belong to this overlay process"
-            );
-            Ok(hwnd)
+            // The main window, or another overlay, can have the same title.
+            let mut hwnd = ptr::null_mut();
+            loop {
+                hwnd = FindWindowExW(ptr::null_mut(), hwnd, ptr::null(), wide.as_ptr());
+                anyhow::ensure!(!hwnd.is_null(), "could not find the overlay window");
+                let mut pid = 0;
+                if GetWindowThreadProcessId(hwnd, &mut pid) != 0 && pid == GetCurrentProcessId() {
+                    return Ok(hwnd);
+                }
+            }
         }
     }
 

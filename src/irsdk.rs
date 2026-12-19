@@ -350,7 +350,7 @@ impl LiveSample {
     pub fn from_buffer(vars: &VarMap, buf: &[u8]) -> Self {
         LiveSample {
             session_time: vars.f64(buf, "SessionTime").unwrap_or(0.0),
-            lap_dist_pct: at_line(vars.f32(buf, "LapDistPct").unwrap_or(0.0)),
+            lap_dist_pct: at_line(vars.f32(buf, "LapDistPct").unwrap_or(0.0).into()) as f32,
             speed: vars.f32(buf, "Speed").unwrap_or(0.0),
             brake: vars.f32(buf, "Brake").unwrap_or(0.0),
             throttle: vars.f32(buf, "Throttle").unwrap_or(0.0),

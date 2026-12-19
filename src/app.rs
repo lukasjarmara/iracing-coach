@@ -217,7 +217,11 @@ impl eframe::App for MainApp {
         if let UpdateState::Installed(exe) = shell.update_state() {
             shell.coach.shutdown();
             match update::restart(&exe) {
-                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                Ok(()) => {
+                    // One more update runs before the window closes; it must not start the app again.
+                    shell.set_update_state(UpdateState::Idle);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
                 Err(e) => shell.set_update_state(UpdateState::Failed(format!(
                     "Updated, but restarting failed ({e:#}). Start the app again."
                 ))),

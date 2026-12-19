@@ -971,6 +971,7 @@ pub fn analyze_g61_csv_laps(
             slide_deg: None,
             lat,
             lon,
+            dials: Default::default(),
         },
     };
 
@@ -1150,6 +1151,7 @@ pub fn overlay_g61_reference_lap(
             fuel_used_liters: None,
             fuel_start_liters: None,
             track_temp_c: None,
+            dials: Default::default(),
             max_speed_kph: max_spd,
             min_speed_kph: if min_spd.is_finite() { min_spd } else { 0.0 },
         },

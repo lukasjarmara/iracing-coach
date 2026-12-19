@@ -153,8 +153,13 @@ impl Supervisor {
                 let _ = child.wait();
                 let changed = std::fs::read(&sup.config).ok() != before;
                 if changed {
-                    sup.lock().settings_changed = true;
-                    if sup.state() == CoachState::Running {
+                    let retry = {
+                        let mut g = sup.lock();
+                        g.settings_changed = true;
+                        // Failed starts may be down to the old settings.
+                        g.enabled && (g.state == CoachState::Running || g.failures > 0)
+                    };
+                    if retry {
                         sup.restart();
                     }
                     on_change();
@@ -203,6 +208,9 @@ impl Supervisor {
         drop(g);
         let sim = irsdk::sim_connected();
         let mut g = self.lock();
+        if !g.enabled || g.shutdown {
+            return !g.shutdown;
+        }
         if sim {
             g.sim_last_seen = Some(now);
         }
@@ -215,7 +223,7 @@ impl Supervisor {
             g.hold = false;
             g.failures = 0;
             g.state = CoachState::WaitingForSim;
-        } else if g.child.is_none() && sim && !g.hold && !g.shutdown && g.enabled {
+        } else if g.child.is_none() && sim && !g.hold {
             match self.spawn_coach() {
                 Ok(child) => {
                     g.child = Some(child);

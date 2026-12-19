@@ -6,7 +6,7 @@ use memmap2::Mmap;
 
 use crate::debrief::ibt::types::{
     IbtDiskSubHeader, IbtHeader, IbtVarHeader, IrsdkVarType, ParsedIbt, RawTelemetryChannels,
-    SessionMeta,
+    SessionMeta, DIALS,
 };
 use crate::telemetry::at_line;
 
@@ -329,6 +329,7 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
         _ => None,
     };
     let vh_abs = get_vh("BrakeABSactive");
+    let vh_dials = DIALS.map(|(channel, ..)| get_vh(channel));
     let vh_flags = get_vh("SessionFlags");
     let vh_velocity = get_vh("VelocityX").zip(get_vh("VelocityY"));
 
@@ -353,6 +354,7 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
     let mut yaw_rate = vh_yaw_rate.map(|_| Vec::with_capacity(record_count));
     let mut wind_along_ms = vh_wind.map(|_| Vec::with_capacity(record_count));
     let mut wheel_speeds = vh_wheels.map(|_| Vec::with_capacity(record_count));
+    let mut dials = vh_dials.map(|v| v.map(|_| Vec::with_capacity(record_count)));
     let mut caution = vh_flags.map(|_| Vec::with_capacity(record_count));
     let mut abs_active = vh_abs.map(|_| Vec::with_capacity(record_count));
     let mut slide_deg = vh_velocity.map(|_| Vec::with_capacity(record_count));
@@ -376,7 +378,7 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
 
         session_time.push(read_var_f64(row, vh_time));
         lap.push(read_var_f64(row, vh_lap) as i32);
-        lap_dist_pct.push(at_line(read_var_f64(row, vh_dist) as f32));
+        lap_dist_pct.push(at_line(read_var_f64(row, vh_dist)) as f32);
         speed.push(read_var_f64(row, vh_speed) as f32);
 
         throttle.push(vh_throttle.map_or(0.0, |v| read_var_f64(row, v) as f32));
@@ -400,6 +402,11 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
 
         if let (Some(out), Some(vhs)) = (wheel_speeds.as_mut(), vh_wheels) {
             out.push(vhs.map(|v| read_var_f64(row, v) as f32));
+        }
+        for (out, vh) in dials.iter_mut().zip(vh_dials) {
+            if let (Some(out), Some(v)) = (out, vh) {
+                out.push(read_var_f64(row, v) as f32);
+            }
         }
         if let (Some(out), Some(v)) = (abs_active.as_mut(), vh_abs) {
             out.push(read_var_f64(row, v) != 0.0);
@@ -518,6 +525,7 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
         slide_deg,
         lat,
         lon,
+        dials,
     };
 
     Ok(ParsedIbt {
