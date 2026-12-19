@@ -45,10 +45,6 @@ pub struct TracePoint {
     /// Steering wheel angle (degrees).
     pub steer_deg: f32,
     pub speed_kmh: f32,
-    /// A wheel is locking (see `slip`).
-    pub lock: bool,
-    /// A wheel is spinning.
-    pub spin: bool,
 }
 
 /// HUD badge for the next cue: "T5 BRAKE · G3 · 140m".
@@ -648,8 +644,6 @@ fn draw_trace(ui: &mut egui::Ui, s: &LiveState, show_reference: bool) {
         .collect();
     painter.add(Shape::line(steer_line, Stroke::new(2.2_f32, cyan())));
 
-    draw_slip(&painter, s, plot, &to_x);
-
     // "Now" cursor.
     let xn = to_x(now);
     painter.line_segment(
@@ -678,43 +672,6 @@ fn draw_trace(ui: &mut egui::Ui, s: &LiveState, show_reference: bool) {
         FontId::monospace(10.0),
         grey(),
     );
-}
-
-/// Wheel lock (red, on the brake trace) and wheelspin (amber, on the throttle trace):
-/// a thick band over each stretch where it happened.
-fn draw_slip(painter: &egui::Painter, s: &LiveState, plot: Rect, to_x: &dyn Fn(f64) -> f32) {
-    let to_y = |v: f32| plot.bottom() - 2.0 - v.clamp(0.0, 1.05) * (plot.height() - 4.0);
-    let pts: Vec<&TracePoint> = s.trace.iter().collect();
-    for (flag, value, color) in [
-        (
-            (|p: &TracePoint| p.lock) as fn(&TracePoint) -> bool,
-            (|p: &TracePoint| p.brake) as fn(&TracePoint) -> f32,
-            red(),
-        ),
-        (
-            |p: &TracePoint| p.spin,
-            |p: &TracePoint| p.throttle,
-            amber(),
-        ),
-    ] {
-        for run in pts.chunk_by(|a, b| flag(a) == flag(b)) {
-            if !flag(run[0]) {
-                continue;
-            }
-            let line: Vec<egui::Pos2> = run
-                .iter()
-                .map(|p| pos2(to_x(p.pos), to_y(value(p))))
-                .collect();
-            if let [only] = line[..] {
-                painter.circle_filled(only, 3.5, color);
-            } else {
-                painter.add(Shape::line(
-                    line,
-                    Stroke::new(6.0_f32, with_alpha(color, 230)),
-                ));
-            }
-        }
-    }
 }
 
 /// Height of the beep-mark lane above the pedal traces.

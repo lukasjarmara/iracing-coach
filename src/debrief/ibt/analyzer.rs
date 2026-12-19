@@ -47,7 +47,7 @@ fn mean(values: &[f64]) -> f64 {
     values.iter().sum::<f64>() / values.len() as f64
 }
 
-fn median(values: &[f64]) -> f64 {
+pub(super) fn median(values: &[f64]) -> f64 {
     if values.is_empty() {
         return 0.0;
     }
@@ -63,7 +63,7 @@ fn median(values: &[f64]) -> f64 {
 
 /// Outlier-robust spread (1.4826·MAD ≈ σ for normal data): one battle lap
 /// with an early lift doesn't blow up the consistency number.
-fn robust_spread(values: &[f64]) -> f64 {
+pub(super) fn robust_spread(values: &[f64]) -> f64 {
     if values.len() < 2 {
         return 0.0;
     }
@@ -969,6 +969,19 @@ pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
         .and_then(|num| slice_by_lap.get(&num).copied())
         .and_then(|slice| build_track_outline(parsed, slice));
 
+    // An off or a tow from a car ahead doesn't rule a lap out: the lockup may be why it went off.
+    let paced: Vec<(i32, usize, usize)> = laps
+        .iter()
+        .filter(|l| {
+            l.exclude_reasons
+                .iter()
+                .all(|r| matches!(r, LapExcludeReason::Incident | LapExcludeReason::Slipstream))
+        })
+        .filter_map(|l| slice_by_lap.get(&l.lap_number))
+        .map(|s| (s.lap_number, s.start_idx, s.end_idx))
+        .collect();
+    let lockups = super::lockups::find_lockups(ch, &paced, &resampled_laps);
+
     let clean_lap_count = clean_lap_numbers.len();
     let excluded_lap_count = laps.len().saturating_sub(clean_lap_count);
     if clean_lap_count == 0 && !laps.is_empty() {
@@ -994,6 +1007,7 @@ pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
         track_outline,
         envelope,
         warnings,
+        lockups,
     }
 }
 
