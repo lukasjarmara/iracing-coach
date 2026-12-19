@@ -1546,6 +1546,7 @@ impl StintDebriefApp {
                     egui::ScrollArea::vertical()
                         .auto_shrink(false)
                         .show(ui, |ui| {
+                            ui.set_max_width(ui.available_width() - SCROLL_BAR);
                             self.corners_row(ui, analysis, a, b);
                             self.telemetry(ui, analysis, a, b, false);
                         });
@@ -1972,28 +1973,39 @@ impl StintDebriefApp {
                     .collect(),
                 scale: 1.0,
             };
-            plot_turn_labels(
-                ui,
-                charts.link,
-                charts.set_bounds,
-                &self.cached_segments,
-                track_len,
-            );
+            const TURNS_H: f32 = 20.0;
+            let mut width = ui.available_width();
             if fill {
                 let (n, plots) = self.charts.heights();
-                let room = ui.available_height() - PACE_H - n * charts::TITLE_H;
-                charts.scale = (room / plots.max(1.0)).clamp(0.8, 1.7);
-                egui::ScrollArea::vertical()
-                    .auto_shrink(false)
-                    .show(ui, |ui| {
-                        self.draw_charts(ui, &mut charts, gap_from, analysis);
-                        charts::distance_axis(ui, charts.link, charts.set_bounds, track_len);
-                        charts::lap_times(ui, analysis, self.cached_theo_best);
-                    });
-            } else {
+                let room = ui.available_height() - TURNS_H - PACE_H - n * charts::TITLE_H;
+                let scale = room / plots.max(1.0);
+                if scale < MIN_SCALE {
+                    width -= SCROLL_BAR;
+                }
+                charts.scale = scale.clamp(MIN_SCALE, 1.7);
+            }
+            ui.scope(|ui| {
+                ui.set_max_width(width);
+                plot_turn_labels(
+                    ui,
+                    charts.link,
+                    charts.set_bounds,
+                    &self.cached_segments,
+                    track_len,
+                );
+            });
+            let stack = |ui: &mut egui::Ui| {
+                ui.set_max_width(width);
                 self.draw_charts(ui, &mut charts, gap_from, analysis);
                 charts::distance_axis(ui, charts.link, charts.set_bounds, track_len);
                 charts::lap_times(ui, analysis, self.cached_theo_best);
+            };
+            if fill {
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| stack(ui));
+            } else {
+                stack(ui);
             }
             // The mouse wheel zooms and scrolls the charts without `zoom_to`.
             if let Some([from, to]) = charts.view {
@@ -2032,6 +2044,10 @@ const GAP: f32 = 10.0;
 const ROW_H: f32 = 21.0;
 /// From this width on, the open corner sits next to the corner table.
 const SIDE_BY_SIDE: f32 = 960.0;
+/// The scroll bar floats over the content, so content that scrolls leaves this free for it.
+const SCROLL_BAR: f32 = 10.0;
+/// Charts lower than this scroll instead.
+const MIN_SCALE: f32 = 0.7;
 /// Room the distance scale and the lap times take below the charts.
 const PACE_H: f32 = 136.0;
 
