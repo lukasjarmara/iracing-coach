@@ -29,8 +29,8 @@ pub const MAX_CSV_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_DOWNLOAD_ATTEMPTS: usize = 3;
 /// Maximum page size documented for `GET /laps`.
 const MAX_LAP_QUERY_RESULTS: usize = 1000;
-/// Give rolling age filters a chance to pick up new laps without querying every session.
-const FILTERED_CACHE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// Pick up new laps, or those of another account, without querying every session.
+const CACHE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Default wait after HTTP 429 without a usable `Retry-After`.
 const DEFAULT_RETRY_AFTER: Duration = Duration::from_secs(60);
 
@@ -91,7 +91,7 @@ fn cache_is_recent(path: &Path) -> bool {
         .and_then(|metadata| metadata.modified())
         .ok()
         .and_then(|modified| modified.elapsed().ok())
-        .is_some_and(|age| age < FILTERED_CACHE_MAX_AGE)
+        .is_some_and(|age| age < CACHE_MAX_AGE)
 }
 
 fn items(v: &Value) -> Vec<&Value> {
@@ -371,7 +371,7 @@ impl Garage61Client {
         let age = max_age.filter(|age| *age != 0);
         let destination = selection_cache_path(&self.cache_dir, car_id, track_id, rank, age);
         let has_cached_lap = Self::read_cached(&destination, hz);
-        if has_cached_lap && (!self.has_token() || age.is_none() || cache_is_recent(&destination)) {
+        if has_cached_lap && (!self.has_token() || cache_is_recent(&destination)) {
             return Ok(destination);
         }
 
@@ -694,7 +694,7 @@ mod tests {
             .write(true)
             .open(&reference)
             .unwrap()
-            .set_modified(SystemTime::now() - FILTERED_CACHE_MAX_AGE - Duration::from_secs(60))
+            .set_modified(SystemTime::now() - CACHE_MAX_AGE - Duration::from_secs(60))
             .unwrap();
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

@@ -623,12 +623,19 @@ pub fn extract_lift_cues(
     corners: &[Corner],
     min_brake_pct: f32,
 ) -> Vec<CornerCue> {
+    // Start at full throttle, so a lift over the start/finish line stays in one piece.
+    let Some(first) = samples.iter().position(|s| s.throttle >= 0.90) else {
+        return Vec::new();
+    };
     let n = samples.len();
+    let lap_s = samples[n - 1].elapsed_s;
+    let at = |k: usize| &samples[(first + k) % n];
+    let time = |k: usize| at(k).elapsed_s + if first + k >= n { lap_s } else { 0.0 };
     let mut out = Vec::new();
     let mut armed = false;
     let mut i = 0;
     while i < n {
-        let s = &samples[i];
+        let s = at(i);
         if s.throttle >= 0.90 {
             armed = true;
             i += 1;
@@ -638,31 +645,27 @@ pub fn extract_lift_cues(
             i += 1;
             continue;
         }
-        // Lift starts at i; ends when throttle is back to >= 90% (or the lap ends).
+        // Lift starts at i; ends when throttle is back to >= 90%.
         let mut j = i;
-        while j + 1 < n && samples[j].throttle < 0.90 {
+        while j < n && at(j).throttle < 0.90 {
             j += 1;
         }
         armed = false;
-        let dur = samples[j].elapsed_s - s.elapsed_s;
-        let braked = samples[i..=j]
-            .iter()
-            .any(|x| x.brake * 100.0 >= min_brake_pct);
+        let dur = time(j) - time(i);
+        let peak = (i..=j).map(|k| at(k).brake * 100.0).fold(0.0f32, f32::max);
         let min_dur = if corners.is_empty() { 0.30 } else { 0.20 };
         let near_corner = corners.is_empty()
             || corner_for(corners, s.dist, LIFT_TO_APEX_MAX_PCT, false).is_some();
-        if !braked && (min_dur..=4.0).contains(&dur) && near_corner {
-            let window: Vec<&Sample> = circular_window(samples, i, samples[j].dist + 0.02);
+        if peak < min_brake_pct && (min_dur..=4.0).contains(&dur) && near_corner {
+            let end_pct = at(j).dist;
+            let wrapped = if end_pct < s.dist { 1.0 } else { 0.0 };
+            let window = circular_window(samples, (first + i) % n, end_pct + wrapped + 0.02);
             let (target_gear, min_kmh) = gear_and_min_speed(&window);
-            let peak = samples[i..=j]
-                .iter()
-                .map(|x| x.brake * 100.0)
-                .fold(0.0f32, f32::max);
             out.push(CornerCue {
                 turn: 0,
                 kind: CueKind::Lift,
                 start_pct: s.dist,
-                end_pct: samples[j].dist,
+                end_pct,
                 peak_brake_pct: round1(peak),
                 target_gear,
                 min_speed_kmh: min_kmh,
@@ -1539,6 +1542,18 @@ mod tests {
         }
         let lifts = extract_lift_cues(&straight, &corners, 12.0);
         assert_eq!(lifts.len(), 1);
+
+        // Over the start/finish line: one lift, or none when it ends in braking.
+        let mut line = synthetic_lap(3000.0, &[], 1.0);
+        let n = line.len();
+        for k in (0..10).chain(n - 10..n) {
+            line[k].throttle = 0.3;
+        }
+        let lifts = extract_lift_cues(&line, &[], 12.0);
+        assert_eq!(lifts.len(), 1);
+        assert!(lifts[0].start_pct > 0.99 && lifts[0].end_pct < 0.01);
+        line[5].brake = 0.9;
+        assert!(extract_lift_cues(&line, &[], 12.0).is_empty());
     }
 
     #[test]

@@ -342,6 +342,16 @@ mod tests {
         let expected = time(&debrief);
         overlay_g61_reference_lap(&mut debrief, &over.join("\n")).unwrap();
         assert!((time(&debrief) - expected).abs() < 0.05);
+        // The same lap, as if driven one degree further north.
+        let north = lap3_csv.lines().enumerate().map(|(i, line)| {
+            let lat = if i == 0 { "Lat,Lon" } else { "51.0,6.0" };
+            format!("{line},{lat}")
+        });
+        let north = north.collect::<Vec<_>>().join("\n");
+        for lap in debrief.resampled_laps.values_mut() {
+            lap.pos = Some(vec![[50.0, 6.0]; lap.bins]);
+        }
+        assert!(overlay_g61_reference_lap(&mut debrief, &north).is_err());
         let cut = lap3_csv.lines().count() * 96 / 100;
         let cut: Vec<&str> = lap3_csv.lines().take(cut).collect();
         assert!(overlay_g61_reference_lap(&mut debrief, &cut.join("\n")).is_err());

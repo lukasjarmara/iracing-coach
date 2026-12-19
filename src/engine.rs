@@ -687,7 +687,15 @@ impl CoachEngine {
             }
         }
         if !s.is_on_track || !pct.is_finite() || pct < 0.0 {
-            self.reset_lap_tracking();
+            if self.last_pct.is_some() {
+                self.reset_lap_tracking();
+                let mut st = lock(&self.state);
+                st.speed_kmh = 0.0;
+                st.delta_s = None;
+                st.next_cue = None;
+                st.corner = None;
+                st.radio = None;
+            }
             return None;
         }
         if self.last_time == Some(s.session_time) && self.last_pct == Some(pct) {
@@ -695,9 +703,17 @@ impl CoachEngine {
             return None;
         }
 
+        // Tow / reset / teleport.
+        let jumped = self
+            .last_pct
+            .is_some_and(|last| (pct - last).abs() > 0.05 && !(last > 0.9 && pct < 0.1));
+
         // 1) Beeps first: nothing below can delay a cue.
         let mut cue = None;
         if let Some(sch) = &mut self.scheduler {
+            if jumped {
+                sch.reset();
+            }
             if let Some(ev) = sch.update(pct, s.speed, s.session_time) {
                 if !s.on_pit_road {
                     self.player.play(ev.tone);
@@ -756,15 +772,12 @@ impl CoachEngine {
                     self.dispatch_radio(cmp);
                 }
             }
-            Some(last) if (pct - last).abs() > 0.05 => {
-                // Tow / reset / teleport: this lap no longer counts.
+            _ if jumped => {
+                // This lap no longer counts.
                 self.new_lap_seq();
                 self.lap_valid = false;
                 self.lap_start = None;
                 self.lap_buf.clear();
-                if let Some(sch) = &mut self.scheduler {
-                    sch.reset();
-                }
             }
             // Not from a standstill: the time since the line is unknown there.
             None if pct < 0.02 && s.speed > 5.0 => {
@@ -1614,6 +1627,33 @@ mod tests {
         let hud = lock(&state);
         assert!(hud.delta_s.is_none(), "old lap delta: {:?}", hud.delta_s);
         assert!(hud.radio.is_none(), "old radio call: {:?}", hud.radio);
+    }
+
+    #[test]
+    fn jump_towards_a_cue_beeps_once_and_leaving_the_car_clears_the_overlay() {
+        let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
+        let cue = lap.iter().position(|s| s.brake > 0.5).unwrap();
+        for landing in cue - 120..cue {
+            let (mut e, state) = engine_with(&lap, true);
+            for s in &lap[..200] {
+                e.tick(&live(s, s.elapsed_s));
+            }
+            let shift = lap[200].elapsed_s - lap[landing].elapsed_s;
+            let mut steps: Vec<f64> = Vec::new();
+            for s in &lap[landing..cue + 5] {
+                steps.extend(e.tick(&live(s, s.elapsed_s + shift)).map(|ev| ev.step_s));
+            }
+            assert!(
+                steps.windows(2).all(|w| w[1] < w[0]),
+                "{landing}: {steps:?}"
+            );
+
+            let mut garage = live(&lap[cue + 5], lap[cue + 5].elapsed_s + shift);
+            garage.is_on_track = false;
+            e.tick(&garage);
+            let hud = lock(&state);
+            assert!(hud.next_cue.is_none() && hud.speed_kmh == 0.0);
+        }
     }
 
     #[test]

@@ -6,9 +6,9 @@ use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke, Vec2};
 use egui_plot::{HLine, Line, Plot, PlotBounds, PlotPoint, PlotPoints, Points, Polygon};
 
 use crate::debrief::garage61::{
-    analyze_g61_csv_laps, extract_lap_id, fetch_g61_lap_csv, g61_client_id, list_g61_fast_laps,
-    list_g61_laps, overlay_g61_reference_lap, parse_g61_csv_files, run_g61_oauth_pkce,
-    G61LapSummary,
+    analyze_g61_csv_laps, extract_lap_id, fetch_g61_lap_csv, g61_client_id, lap_is_from_car,
+    list_g61_fast_laps, list_g61_laps, overlay_g61_reference_lap, parse_g61_csv_files,
+    run_g61_oauth_pkce, G61LapSummary,
 };
 use crate::debrief::ibt::analyzer::{
     analyze_ibt, analyze_sessions, comparable_laps, compare_corner, compute_segments_and_envelope,
@@ -46,6 +46,8 @@ struct LoadedSession {
     /// of `sessions[session_idx]`. Empty for single-session sources such as Garage 61 CSVs.
     sessions: Vec<DebriefAnalysis>,
     session_idx: usize,
+    /// The imported Garage 61 lap is not known to be from this car.
+    g61_other_car: bool,
 }
 
 enum LoadResult {
@@ -54,6 +56,7 @@ enum LoadResult {
         label: String,
         csv: String,
         conditions: Conditions,
+        other_car: bool,
     },
     G61OAuthToken(String),
     G61LapList(Vec<G61LapSummary>),
@@ -215,6 +218,7 @@ impl StintDebriefApp {
             byte_len,
             sessions: Vec::new(),
             session_idx: 0,
+            g61_other_car: false,
         });
     }
 
@@ -227,6 +231,7 @@ impl StintDebriefApp {
             byte_len,
             sessions: Vec::new(),
             session_idx: 0,
+            g61_other_car: false,
         });
     }
 
@@ -263,6 +268,7 @@ impl StintDebriefApp {
                         byte_len,
                         sessions: Vec::new(),
                         session_idx: 0,
+                        g61_other_car: false,
                     }),
                     Err(msg) => LoadResult::Err(msg),
                 }
@@ -281,6 +287,7 @@ impl StintDebriefApp {
                             byte_len,
                             sessions,
                             session_idx,
+                            g61_other_car: false,
                         })
                     }
                     Err(msg) => LoadResult::Err(msg),
@@ -313,6 +320,7 @@ impl StintDebriefApp {
                         label,
                         csv,
                         conditions: (None, None),
+                        other_car: false,
                     },
                     Err(e) => LoadResult::Err(format!("Failed reading {}: {}", path.display(), e)),
                 }
@@ -334,6 +342,7 @@ impl StintDebriefApp {
                         byte_len,
                         sessions: Vec::new(),
                         session_idx: 0,
+                        g61_other_car: false,
                     }),
                     Err(msg) => LoadResult::Err(msg),
                 }
@@ -353,12 +362,14 @@ impl StintDebriefApp {
         let token = self.g61_token.clone();
         // The CSV itself has neither.
         let lap_id = extract_lap_id(&lap_input).ok();
-        let conditions = self
+        let listed = self
             .g61_laps
             .iter()
             .chain(&self.g61_fast_laps)
-            .find(|l| Some(&l.id) == lap_id.as_ref())
-            .map_or((None, None), |l| (l.track_temp_c, l.fuel_liters));
+            .find(|l| Some(&l.id) == lap_id.as_ref());
+        let conditions = listed.map_or((None, None), |l| (l.track_temp_c, l.fuel_liters));
+        let g61_car = listed.map(|l| l.car_id).filter(|id| *id > 0);
+        let combo = self.session.as_ref().and_then(|s| s.analysis.meta.combo);
         self.loading = true;
         self.error = None;
         let (tx, rx) = mpsc::channel();
@@ -368,10 +379,14 @@ impl StintDebriefApp {
             let res = match fetch_g61_lap_csv(&lap_input, &token) {
                 Ok((lap_id, csv)) => {
                     if overlay {
+                        let other_car = combo.is_some_and(|(car, _)| {
+                            lap_is_from_car(&lap_id, g61_car, car, &token) != Ok(true)
+                        });
                         LoadResult::OverlayG61Csv {
                             label: format!("G61 {}", lap_id),
                             csv,
                             conditions,
+                            other_car,
                         }
                     } else {
                         let byte_len = csv.len() as u64;
@@ -386,6 +401,7 @@ impl StintDebriefApp {
                                     byte_len,
                                     sessions: Vec::new(),
                                     session_idx: 0,
+                                    g61_other_car: false,
                                 })
                             }
                             Err(msg) => LoadResult::Err(msg),
@@ -474,6 +490,7 @@ impl StintDebriefApp {
                         byte_len,
                         sessions: Vec::new(),
                         session_idx: 0,
+                        g61_other_car: false,
                     })
                 }
                 Err(msg) => LoadResult::Err(msg),
@@ -612,14 +629,30 @@ impl StintDebriefApp {
                         label,
                         csv,
                         conditions,
+                        other_car,
                     } => {
                         if let Some(ref mut session) = self.session {
-                            match overlay_g61_reference_lap(&mut session.analysis, &csv) {
+                            let import = |analysis: &mut DebriefAnalysis| {
+                                let ref_num = overlay_g61_reference_lap(analysis, &csv)?;
+                                for l in &mut analysis.laps {
+                                    if l.lap_number == ref_num {
+                                        set_conditions(l, conditions);
+                                    }
+                                }
+                                Ok::<i32, String>(ref_num)
+                            };
+                            match import(&mut session.analysis) {
                                 Ok(ref_num) => {
-                                    for l in &mut session.analysis.laps {
-                                        if l.lap_number == ref_num {
-                                            set_conditions(l, conditions);
-                                        }
+                                    // Also there after switching to another session.
+                                    for other in &mut session.sessions {
+                                        let _ = import(other);
+                                    }
+                                    session.g61_other_car = other_car;
+                                    if self.comp_lap == Some(ref_num) {
+                                        self.comp_lap = self
+                                            .ref_lap
+                                            .filter(|n| *n != ref_num)
+                                            .or(session.analysis.default_comp_lap);
                                     }
                                     self.ref_lap = Some(ref_num);
                                     self.cached_segments = session.analysis.segments.clone();
@@ -1326,12 +1359,19 @@ impl StintDebriefApp {
                             });
                             ui.horizontal(|ui| {
                                 let a_label = lap_label_text(analysis, sel_a);
+                                let same_car = sel_a != G61_LAP || !session.g61_other_car;
                                 if self.overlay_choice.as_deref() != Some(a_label.as_str())
                                     && ui
-                                        .small_button("Use lap A")
+                                        .add_enabled(
+                                            same_car,
+                                            egui::Button::new("Use lap A").small(),
+                                        )
                                         .on_hover_text(
                                             "Shows lap A and its beeps on the in-car overlay \
                                              for this car and track",
+                                        )
+                                        .on_disabled_hover_text(
+                                            "Garage 61 does not confirm that lap A is from this car",
                                         )
                                         .clicked()
                                 {
