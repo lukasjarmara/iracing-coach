@@ -160,7 +160,7 @@ pub struct StintDebriefApp {
     playback_speed: f32,
     race_minutes: u32,
 
-    show_g61_panel: bool,
+    g61_open: bool,
     g61_lap_input: String,
     g61_token: String,
     /// The token last taken from the settings file.
@@ -224,7 +224,7 @@ impl StintDebriefApp {
             playing: false,
             playback_speed: 1.0,
             race_minutes: 45,
-            show_g61_panel: false,
+            g61_open: false,
             g61_lap_input: String::new(),
             g61_token: std::env::var("GARAGE61_TOKEN").unwrap_or_default(),
             settings_token: String::new(),
@@ -752,7 +752,10 @@ impl StintDebriefApp {
                 self.loading = false;
                 self.pending_rx = None;
                 match result {
-                    LoadResult::Ok(loaded) => self.apply_loaded(loaded),
+                    LoadResult::Ok(loaded) => {
+                        self.apply_loaded(loaded);
+                        self.g61_open = false;
+                    }
                     LoadResult::OverlayG61Csv {
                         label,
                         csv,
@@ -790,7 +793,7 @@ impl StintDebriefApp {
                                     let segments = session.analysis.segments.clone();
                                     self.cached_envelope = session.analysis.envelope.clone();
                                     self.cached_theo_best = session.analysis.theoretical_best_sec;
-                                    self.show_g61_panel = false;
+                                    self.g61_open = false;
                                     self.replace_segments(segments);
                                 }
                                 Err(msg) => {
@@ -892,16 +895,15 @@ impl StintDebriefApp {
         self.advance_playback(ctx);
 
         // Spacebar toggles playback when not typing in an input
-        if self.session.is_some()
+        let charts_in_reach = self.session.is_some() && !self.g61_open;
+        if charts_in_reach
             && !ctx.wants_keyboard_input()
             && ctx.input(|i| i.key_pressed(egui::Key::Space))
         {
             self.playing = !self.playing;
         }
 
-        if self.session.is_some()
-            && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1))
-        {
+        if charts_in_reach && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1)) {
             self.zoom_back();
             charts::cancel_drag_zoom(ctx);
         }
@@ -913,10 +915,12 @@ impl StintDebriefApp {
         }
 
         self.top_bar(ctx, app_bar);
-        if self.show_g61_panel {
-            self.garage61_panel(ctx);
+        if self.g61_open {
+            // It shows the errors itself: the bar would be out of reach behind it.
+            self.garage61_popup(ctx);
+        } else {
+            self.error_bar(ctx);
         }
-        self.error_bar(ctx);
 
         // Taken out while drawing, so the panels can change the rest of `self`.
         let Some(session) = self.session.take() else {
@@ -1030,7 +1034,7 @@ impl StintDebriefApp {
                             .add_enabled(!self.loading, egui::Button::new("Garage 61"))
                             .clicked()
                         {
-                            self.show_g61_panel = !self.show_g61_panel;
+                            self.open_g61(ctx);
                         }
                         ui.add_enabled_ui(!self.loading, |ui| {
                             ui.menu_button("Open ⏷", |ui| self.open_menu(ui));
@@ -1150,7 +1154,7 @@ impl StintDebriefApp {
                 .add(egui::Button::new("Garage 61 laps").min_size(Vec2::new(220.0, 30.0)))
                 .clicked()
             {
-                self.show_g61_panel = !self.show_g61_panel;
+                self.open_g61(ctx);
             }
             ui.add_space(6.0);
             if ui
@@ -1201,111 +1205,142 @@ impl StintDebriefApp {
         });
     }
 
-    fn garage61_panel(&mut self, ctx: &egui::Context) {
+    /// Opens the Garage 61 popup with your latest laps.
+    fn open_g61(&mut self, ctx: &egui::Context) {
+        self.g61_open = true;
+        self.g61_fast_laps.clear();
+        if !self.g61_token.trim().is_empty() {
+            self.spawn_list_g61_laps(ctx.clone());
+        }
+    }
+
+    fn garage61_popup(&mut self, ctx: &egui::Context) {
         let mut fetch: Option<(Option<String>, bool)> = None;
         let mut fast_combo: Option<(i64, i64)> = None;
+        let mut close = false;
         let can_set_a = self.session.is_some();
         let idle = !self.loading;
-        egui::TopBottomPanel::top("g61_panel")
-            .frame(bar_frame(SUBTLE_COLOR))
-            .show(ctx, |ui| {
-                ui.add_enabled_ui(idle, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        if self.g61_token.trim().is_empty() {
-                            let field = ui.add(
-                                egui::TextEdit::singleline(&mut self.g61_token_input)
-                                    .password(true)
-                                    .hint_text("Personal access token")
-                                    .desired_width(180.0),
-                            );
-                            let entered =
-                                field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            let typed = !self.g61_token_input.trim().is_empty();
-                            let connect = ui
-                                .add_enabled(typed, theme::primary_button("Connect"))
-                                .clicked();
-                            if typed && (connect || entered) {
-                                self.spawn_g61_connect(ctx.clone());
-                            }
-                            ui.hyperlink_to("Get a token", G61_TOKEN_PAGE);
-                        } else if ui.button("My recent laps").clicked() {
-                            self.spawn_list_g61_laps(ctx.clone());
-                        }
-                        ui.separator();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.g61_lap_input)
-                                .hint_text("Lap link or ID")
-                                .desired_width(230.0),
-                        );
-                        let has_lap = !self.g61_lap_input.trim().is_empty();
-                        ui.add_enabled_ui(has_lap, |ui| {
-                            if ui.button("Open lap").clicked() {
-                                fetch = Some((None, false));
-                            }
-                            if can_set_a && ui.button("Use as lap A").clicked() {
-                                fetch = Some((None, true));
-                            }
+        let connected = !self.g61_token.trim().is_empty();
+        let screen = ctx.screen_rect().size();
+        let popup = egui::Modal::new(egui::Id::new("g61_popup"))
+            .frame(egui::Frame::popup(&ctx.style()).inner_margin(16));
+        let modal = popup.show(ctx, |ui| {
+            ui.set_width((screen.x - 60.0).min(860.0));
+            ui.horizontal(|ui| {
+                let title = match self.g61_fast_laps.first() {
+                    _ if !connected => "Connect to Garage 61".to_string(),
+                    Some(lap) => format!(
+                        "Each driver's fastest lap: {}, {}",
+                        lap.track_name, lap.car_name
+                    ),
+                    None => "My recent laps".to_string(),
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = ui.button("Close").clicked();
+                    if !self.g61_fast_laps.is_empty() && ui.button("My recent laps").clicked() {
+                        self.g61_fast_laps.clear();
+                    }
+                    if !idle {
+                        ui.spinner();
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let title = RichText::new(title).size(16.0).strong();
+                        ui.add(egui::Label::new(title).truncate());
+                    });
+                });
+            });
+            ui.add_space(8.0);
+            if let Some(err) = &self.error {
+                ui.label(RichText::new(err).color(BRAKE_RED));
+                ui.add_space(8.0);
+            }
+            ui.add_enabled_ui(idle, |ui| {
+                if connected {
+                    let fastest = !self.g61_fast_laps.is_empty();
+                    let laps = match fastest {
+                        true => &self.g61_fast_laps,
+                        false => &self.g61_laps,
+                    };
+                    if laps.is_empty() && idle && self.error.is_none() {
+                        ui.label("Garage 61 has no laps of yours with telemetry.");
+                    }
+                    egui::ScrollArea::both()
+                        .id_salt(fastest)
+                        .auto_shrink([false, true])
+                        .max_height((screen.y - 260.0).max(120.0))
+                        .show(ui, |ui| {
+                            egui::Grid::new(("g61_laps", fastest))
+                                .spacing(Vec2::new(16.0, 6.0))
+                                .show(ui, |ui| {
+                                    for lap in laps {
+                                        g61_lap_row(
+                                            ui,
+                                            lap,
+                                            fastest,
+                                            can_set_a,
+                                            &mut fetch,
+                                            &mut fast_combo,
+                                        );
+                                        ui.end_row();
+                                    }
+                                });
                         });
-                        ui.separator();
-                        let csv = || rfd::FileDialog::new().add_filter("Garage 61 CSV", &["csv"]);
-                        if ui.button("Open CSV files…").clicked() {
-                            if let Some(paths) = csv().pick_files() {
-                                self.spawn_load_g61_csv_files(paths, false, ctx.clone());
-                            }
+                } else {
+                    ui.horizontal(|ui| {
+                        let field = ui.add(
+                            egui::TextEdit::singleline(&mut self.g61_token_input)
+                                .password(true)
+                                .hint_text("Personal access token")
+                                .desired_width(260.0),
+                        );
+                        let entered =
+                            field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let typed = !self.g61_token_input.trim().is_empty();
+                        let connect = ui
+                            .add_enabled(typed, theme::primary_button("Connect"))
+                            .clicked();
+                        if typed && (connect || entered) {
+                            self.spawn_g61_connect(ctx.clone());
                         }
-                        if can_set_a && ui.button("Use CSV as lap A…").clicked() {
-                            if let Some(path) = csv().pick_file() {
-                                self.spawn_load_g61_csv_files(vec![path], true, ctx.clone());
-                            }
+                        ui.hyperlink_to("Get a token", G61_TOKEN_PAGE);
+                    });
+                }
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.g61_lap_input)
+                            .hint_text("Lap link or ID")
+                            .desired_width(230.0),
+                    );
+                    let has_lap = !self.g61_lap_input.trim().is_empty();
+                    ui.add_enabled_ui(has_lap, |ui| {
+                        if ui.button("Open lap").clicked() {
+                            fetch = Some((None, false));
                         }
-                        if !idle {
-                            ui.spinner();
+                        if can_set_a && ui.button("Use as lap A").clicked() {
+                            fetch = Some((None, true));
                         }
                     });
-
-                    let lists = [
-                        ("g61_my_laps", &self.g61_laps),
-                        ("g61_fast_laps", &self.g61_fast_laps),
-                    ];
-                    for (id, laps) in lists {
-                        let Some(first) = laps.first() else {
-                            continue;
-                        };
-                        let fastest = id == "g61_fast_laps";
-                        ui.add_space(6.0);
-                        ui.separator();
-                        if fastest {
-                            ui.label(
-                                RichText::new(format!(
-                                    "Each driver's fastest lap: {}, {}",
-                                    first.track_name, first.car_name
-                                ))
-                                .strong(),
-                            );
+                    ui.separator();
+                    let csv = || rfd::FileDialog::new().add_filter("Garage 61 CSV", &["csv"]);
+                    if ui.button("Open CSV files…").clicked() {
+                        if let Some(paths) = csv().pick_files() {
+                            self.spawn_load_g61_csv_files(paths, false, ctx.clone());
                         }
-                        egui::ScrollArea::vertical()
-                            .id_salt(id)
-                            .max_height(140.0)
-                            .show(ui, |ui| {
-                                egui::Grid::new(id)
-                                    .spacing(Vec2::new(16.0, 4.0))
-                                    .show(ui, |ui| {
-                                        for lap in laps {
-                                            g61_lap_row(
-                                                ui,
-                                                lap,
-                                                fastest,
-                                                can_set_a,
-                                                &mut fetch,
-                                                &mut fast_combo,
-                                            );
-                                            ui.end_row();
-                                        }
-                                    });
-                            });
+                    }
+                    if can_set_a && ui.button("Use CSV as lap A…").clicked() {
+                        if let Some(path) = csv().pick_file() {
+                            self.spawn_load_g61_csv_files(vec![path], true, ctx.clone());
+                        }
                     }
                 });
             });
+        });
+        if close || modal.should_close() {
+            self.g61_open = false;
+        }
         if let Some((track_id, car_id)) = fast_combo {
             self.spawn_list_g61_fast_laps(track_id, car_id, ctx.clone());
         } else if let Some((id, as_lap_a)) = fetch {
