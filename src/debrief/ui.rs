@@ -2293,19 +2293,17 @@ impl StintDebriefApp {
                                     .allow_double_click_reset(false)
                                     .show(ui, |plot_ui| {
                                         drag_select_zoom(plot_ui);
-                                        if let Some([x0, x1]) = set_bounds {
-                                            let [y0, y1] = speed_y_bounds(
+                                        fit_y_bounds(
+                                            plot_ui,
+                                            set_bounds,
+                                            speed_y_bounds(
                                                 ref_l,
                                                 comp_lap,
                                                 self.show_envelope
                                                     .then_some(self.cached_envelope.as_ref())
                                                     .flatten(),
-                                            );
-                                            plot_ui.set_plot_bounds(PlotBounds::from_min_max(
-                                                [x0, y0],
-                                                [x1, y1],
-                                            ));
-                                        }
+                                            ),
+                                        );
                                         if self.show_envelope {
                                             if let Some(ref env) = self.cached_envelope {
                                                 let mut poly = Vec::with_capacity(env.bins * 2);
@@ -2374,22 +2372,19 @@ impl StintDebriefApp {
                                     .allow_double_click_reset(false)
                                     .show(ui, |plot_ui| {
                                         drag_select_zoom(plot_ui);
-                                        if let Some([x0, x1]) = set_bounds {
-                                            let max_gear = ref_l
-                                                .gear
-                                                .iter()
-                                                .chain(
-                                                    comp_lap.iter().flat_map(|cl| cl.gear.iter()),
-                                                )
-                                                .copied()
-                                                .max()
-                                                .unwrap_or(6)
-                                                .max(6);
-                                            plot_ui.set_plot_bounds(PlotBounds::from_min_max(
-                                                [x0, 0.5],
-                                                [x1, max_gear as f64 + 0.5],
-                                            ));
-                                        }
+                                        let max_gear = ref_l
+                                            .gear
+                                            .iter()
+                                            .chain(comp_lap.iter().flat_map(|cl| cl.gear.iter()))
+                                            .copied()
+                                            .max()
+                                            .unwrap_or(6)
+                                            .max(6);
+                                        fit_y_bounds(
+                                            plot_ui,
+                                            set_bounds,
+                                            [0.5, max_gear as f64 + 0.5],
+                                        );
                                         let rg: PlotPoints = (0..ref_l.bins)
                                             .map(|b| [x_m(b, ref_l.bins), ref_l.gear[b] as f64])
                                             .collect();
@@ -2703,6 +2698,33 @@ fn speed_y_bounds(
     }
 }
 
+/// Keeps y fitted to `[y0, y1]`, preserving the linked x bounds when `set_bounds` is `None`.
+fn fit_y_bounds(plot_ui: &mut egui_plot::PlotUi, set_bounds: Option<[f64; 2]>, [y0, y1]: [f64; 2]) {
+    let h = y1 - y0;
+    if !(y0.is_finite() && y1.is_finite() && h > 0.0) {
+        return;
+    }
+    if let Some([x0, x1]) = set_bounds {
+        plot_ui.set_plot_bounds(PlotBounds::from_min_max([x0, y0], [x1, y1]));
+        return;
+    }
+    let now = plot_ui.plot_bounds();
+    if now.height().is_finite()
+        && now.height() > 0.0
+        && (now.min()[1] - y0).abs().max((now.max()[1] - y1).abs()) > h * 0.001
+    {
+        // Only y: x belongs to the linked charts.
+        let mid = now.center();
+        let target_mid = 0.5 * (y0 + y1);
+        plot_ui.translate_bounds(egui::vec2(0.0, (target_mid - mid.y) as f32));
+        plot_ui.zoom_bounds(
+            egui::vec2(1.0, (now.height() / h) as f32),
+            PlotPoint::new(mid.x, target_mid),
+        );
+        plot_ui.ctx().request_repaint();
+    }
+}
+
 /// Keeps y symmetric around zero: at least `floor`, more when `peak` of the visible x needs it.
 fn fit_symmetric_y(
     plot_ui: &mut egui_plot::PlotUi,
@@ -2713,21 +2735,7 @@ fn fit_symmetric_y(
     let now = plot_ui.plot_bounds();
     let [x0, x1] = set_bounds.unwrap_or([now.min()[0], now.max()[0]]);
     let y = (peak(x0, x1) * 1.05).max(floor);
-    if set_bounds.is_some() {
-        plot_ui.set_plot_bounds(PlotBounds::from_min_max([x0, -y], [x1, y]));
-    } else if now.height().is_finite()
-        && now.height() > 0.0
-        && (now.max()[1] - y).abs().max((now.min()[1] + y).abs()) > y * 0.001
-    {
-        // Only y: x belongs to the linked charts.
-        let mid = now.center();
-        plot_ui.translate_bounds(egui::vec2(0.0, -mid.y as f32));
-        plot_ui.zoom_bounds(
-            egui::vec2(1.0, (now.height() / (2.0 * y)) as f32),
-            PlotPoint::new(mid.x, 0.0),
-        );
-        plot_ui.ctx().request_repaint();
-    }
+    fit_y_bounds(plot_ui, set_bounds, [-y, y]);
 }
 
 /// Zero and one round value each way, so a low chart still shows its scale.
