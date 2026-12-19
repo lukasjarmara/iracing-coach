@@ -173,6 +173,31 @@ pub fn parse_g61_csv<R: Read>(reader: R, hz: f64) -> Result<Vec<Sample>> {
     Ok(lap)
 }
 
+/// A lap in the format `parse_g61_csv` reads.
+pub fn lap_csv(samples: &[Sample]) -> String {
+    let mut s = String::from(
+        "Speed,LapDistPct,Brake,Throttle,SteeringWheelAngle,Gear,LatAccel,LapCurrentLapTime",
+    );
+    // Without the channel the column stays out: the coach must not read it as "no ABS used".
+    let abs = samples.iter().all(|x| x.abs_active.is_some());
+    s.push_str(if abs { ",ABSActive\n" } else { "\n" });
+    for x in samples {
+        s.push_str(&format!(
+            "{},{},{},{},{},{},{},{}",
+            x.speed_ms, x.dist, x.brake, x.throttle, x.steer_rad, x.gear, x.lat_accel, x.elapsed_s
+        ));
+        if abs {
+            s.push_str(if x.abs_active == Some(true) {
+                ",1"
+            } else {
+                ",0"
+            });
+        }
+        s.push('\n');
+    }
+    s
+}
+
 /// Trim samples from the previous lap (leading `dist > 0.5` before S/F) and the next
 /// lap (after the distance wraps back to ~0). Returns a `start..end` range.
 pub(crate) fn lap_bounds(dist: &[f64]) -> (usize, usize) {
@@ -1297,26 +1322,6 @@ pub(crate) mod testutil {
         }
         out
     }
-
-    pub fn to_csv(samples: &[Sample]) -> String {
-        let mut s = String::from(
-            "Speed,LapDistPct,Brake,Throttle,SteeringWheelAngle,Gear,LatAccel,ABSActive\n",
-        );
-        for x in samples {
-            s.push_str(&format!(
-                "{},{},{},{},{},{},{},{}\n",
-                x.speed_ms,
-                x.dist,
-                x.brake,
-                x.throttle,
-                x.steer_rad,
-                x.gear,
-                x.lat_accel,
-                x.abs_active == Some(true)
-            ));
-        }
-        s
-    }
 }
 
 #[cfg(test)]
@@ -1358,7 +1363,7 @@ mod tests {
     #[test]
     fn csv_roundtrip_and_track_length_estimate() {
         let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
-        let parsed = parse_g61_csv(to_csv(&lap).as_bytes(), 60.0).unwrap();
+        let parsed = parse_g61_csv(lap_csv(&lap).as_bytes(), 60.0).unwrap();
         assert_eq!(parsed.len(), lap.len());
         let est = estimate_track_length_m(&parsed);
         assert!((est - 3000.0).abs() < 30.0, "estimated {est}");
