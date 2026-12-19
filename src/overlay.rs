@@ -15,7 +15,8 @@ use crate::beeps::BeepMark;
 use crate::config::{Config, OverlayConfig};
 use crate::telemetry::{CueKind, RefLookup};
 use eframe::egui::{
-    self, pos2, Align, Align2, Color32, FontId, Layout, Rect, RichText, Sense, Shape, Stroke,
+    self, pos2, text::LayoutJob, Align, Align2, Color32, FontId, Layout, Rect, RichText, Sense,
+    Shape, Stroke,
 };
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -461,16 +462,39 @@ impl eframe::App for OverlayApp {
             if unlock {
                 self.unlock_controls(ctx, ui);
             }
-            draw_hud(ui, &snap);
-            ui.add_space(2.0);
-            draw_trace(ui, &snap, self.opts.overlay.show_reference);
+            draw_overlay(ui, &snap, self.opts.overlay.show_reference);
         });
         ctx.request_repaint_after(repaint_interval(snap.connected, self.opts.overlay.fps));
     }
 }
 
+/// Everything in the overlay window.
+fn draw_overlay(ui: &mut egui::Ui, s: &LiveState, show_reference: bool) {
+    if !s.connected {
+        ui.add(egui::Label::new(RichText::new(&s.status).size(16.0).color(grey())).truncate());
+        return;
+    }
+    draw_hud(ui, s);
+    // A radio call gets its own rows, so the next cue stays where it is.
+    if let Some(radio) = s.radio.as_deref() {
+        let font = FontId::proportional(15.0);
+        let mut job = LayoutJob::simple(radio.into(), font, amber(), ui.available_width());
+        job.wrap.max_rows = 2;
+        ui.label(job);
+    }
+    ui.add_space(2.0);
+    draw_trace(ui, s, show_reference);
+}
+
 fn draw_hud(ui: &mut egui::Ui, s: &LiveState) {
     ui.horizontal(|ui| {
+        if s.reference.is_none() {
+            // Why there are no cues and no delta.
+            ui.set_height(28.0);
+            let status = RichText::new(&s.status).size(14.0).color(grey());
+            ui.add(egui::Label::new(status).truncate());
+            return;
+        }
         let (text, color) = match s.delta_s {
             Some(d) => (format!("{d:+.2}s"), if d <= 0.0 { green() } else { red() }),
             None => ("--.--s".to_string(), grey()),
@@ -485,32 +509,21 @@ fn draw_hud(ui: &mut egui::Ui, s: &LiveState) {
         ui.add_space(6.0);
 
         if let Some(nc) = &s.next_cue {
-            let fill = with_alpha(cue_color(nc.kind), 80);
-            let text = nc.text();
             egui::Frame::NONE
-                .fill(fill)
+                .fill(with_alpha(cue_color(nc.kind), 80))
                 .corner_radius(4.0)
                 .inner_margin(egui::Margin::symmetric(6, 2))
                 .show(ui, |ui| {
                     ui.label(
-                        RichText::new(text)
+                        RichText::new(nc.text())
                             .monospace()
-                            .size(14.0)
+                            .size(15.0)
                             .color(Color32::WHITE),
                     );
                 });
         }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // A radio call takes the rest of the row while it is shown.
-            if let Some(radio) = s.radio.as_deref() {
-                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                    ui.add(
-                        egui::Label::new(RichText::new(radio).size(13.0).color(amber())).truncate(),
-                    );
-                });
-                return;
-            }
             if let Some((turn, d)) = s.corner {
                 ui.label(
                     RichText::new(format!("T{turn} {d:+.2}s"))
@@ -519,11 +532,10 @@ fn draw_hud(ui: &mut egui::Ui, s: &LiveState) {
                         .color(if d <= 0.0 { green() } else { red() }),
                 );
             }
-            let right = match s.last_lap_delta_s {
-                Some(d) => format!("last {d:+.2}s  {}", s.status),
-                None => s.status.clone(),
-            };
-            ui.add(egui::Label::new(RichText::new(right).small().color(grey())).truncate());
+            if let Some(d) = s.last_lap_delta_s {
+                let last = RichText::new(format!("last lap {d:+.2}s")).size(12.0);
+                ui.add(egui::Label::new(last.color(grey())).truncate());
+            }
         });
     });
 }
@@ -587,12 +599,25 @@ fn draw_trace(ui: &mut egui::Ui, s: &LiveState, show_reference: bool) {
         .filter(|v| v.is_finite())
         .fold(0.0f32, f32::max);
     let scale = steer_scale_deg(s.reference.as_ref().map(|r| r.max_abs_steer_deg), trace_max);
+    painter.text(
+        steer.left_top() + egui::vec2(5.0, 3.0),
+        Align2::LEFT_TOP,
+        format!("±{scale:.0}°"),
+        FontId::proportional(11.0),
+        Color32::from_white_alpha(150),
+    );
     let half = steer.height() / 2.0 - 2.0;
     let to_ys = |deg: f32| {
         let v = if deg.is_finite() { deg / scale } else { 0.0 };
         steer.center().y - v.clamp(-1.0, 1.0) * half
     };
 
+    // "Now", behind the marks and traces.
+    let xn = to_x(now);
+    painter.line_segment(
+        [pos2(xn, rect.top()), pos2(xn, rect.bottom())],
+        Stroke::new(1.0_f32, Color32::from_white_alpha(140)),
+    );
     if show_reference {
         draw_beeps(&painter, s, pedals, rect, x0, x1, &to_x);
     }
@@ -653,9 +678,7 @@ fn draw_trace(ui: &mut egui::Ui, s: &LiveState, show_reference: bool) {
     ));
     painter.add(Shape::line(line(|p| p.brake), Stroke::new(2.2_f32, red())));
     let trace: Vec<&TracePoint> = s.trace.iter().collect();
-    let mut abs_seen = false;
     for run in trace.chunk_by(|a, b| a.abs == b.abs).filter(|r| r[0].abs) {
-        abs_seen = true;
         let pts = run.iter().map(|p| pos2(to_x(p.pos), to_y(p.brake)));
         painter.add(Shape::line(pts.collect(), Stroke::new(3.0_f32, amber())));
     }
@@ -665,43 +688,10 @@ fn draw_trace(ui: &mut egui::Ui, s: &LiveState, show_reference: bool) {
         .map(|p| pos2(to_x(p.pos), to_ys(p.steer_deg)))
         .collect();
     painter.add(Shape::line(steer_line, Stroke::new(2.2_f32, cyan())));
-
-    // "Now" cursor.
-    let xn = to_x(now);
-    painter.line_segment(
-        [pos2(xn, rect.top()), pos2(xn, rect.bottom())],
-        Stroke::new(1.0_f32, Color32::from_white_alpha(140)),
-    );
-    painter.text(
-        pos2(pedals.left() + 4.0, pedals.bottom() - 4.0),
-        Align2::LEFT_BOTTOM,
-        format!(
-            "PEDALS{}{}",
-            if show_reference {
-                "  REF dashed  YOU solid"
-            } else {
-                ""
-            },
-            if abs_seen { "  ABS amber" } else { "" }
-        ),
-        FontId::monospace(10.0),
-        grey(),
-    );
-    painter.text(
-        pos2(steer.left() + 4.0, steer.bottom() - 2.0),
-        Align2::LEFT_BOTTOM,
-        if show_reference {
-            format!("STEER \u{b1}{scale:.0}\u{b0}  REF purple  YOU cyan")
-        } else {
-            format!("STEER \u{b1}{scale:.0}\u{b0}")
-        },
-        FontId::monospace(10.0),
-        grey(),
-    );
 }
 
 /// Height of the beep-mark lane above the pedal traces.
-const BEEP_LANE: f32 = 14.0;
+const BEEP_LANE: f32 = 18.0;
 
 /// Countdown beats: where the reference hears each one (tick, plus a line through both
 /// panels for the final BRAKE / LIFT) and where they sounded for you (dot). A dot on its
@@ -729,13 +719,14 @@ fn draw_beeps(
                     [pos2(x, rect.top()), pos2(x, rect.bottom())],
                     Stroke::new(1.0_f32, with_alpha(col, 60)),
                 );
-                painter.text(
-                    pos2(x + 6.0, row),
-                    Align2::LEFT_CENTER,
-                    format!("T{} G{}", b.turn, b.gear),
-                    FontId::monospace(10.0),
-                    with_alpha(col, 210),
-                );
+                let name = format!("T{} G{}", b.turn, b.gear);
+                let text = painter.layout_no_wrap(name, FontId::monospace(11.0), col);
+                let at = Align2::LEFT_CENTER.anchor_size(pos2(x + 9.0, row), text.size());
+                // It scrolls in from the right: shown once it fits.
+                if at.right() < rect.right() {
+                    painter.rect_filled(at.expand2(egui::vec2(2.0, 0.0)), 0.0, bg());
+                    painter.galley(at.min, text, col);
+                }
             }
             painter.line_segment(
                 [pos2(x, row - 5.0), pos2(x, row + 5.0)],

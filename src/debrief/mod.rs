@@ -1,5 +1,6 @@
 //! Post-session debrief: `.ibt` and Garage 61 lap analysis with its own window.
 
+mod charts;
 pub mod garage61;
 pub mod ibt;
 pub mod overlay_lap;

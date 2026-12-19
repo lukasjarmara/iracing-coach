@@ -2,6 +2,7 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use iracing_coach::config::Config;
 use iracing_coach::engine::Reference;
+use iracing_coach::theme;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 
@@ -9,7 +10,7 @@ pub fn run(config_path: PathBuf) -> Result<()> {
     let app = Setup::open(config_path)?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([520.0, 600.0])
+            .with_inner_size([520.0, 640.0])
             .with_min_inner_size([380.0, 300.0]),
         centered: true,
         ..Default::default()
@@ -18,17 +19,7 @@ pub fn run(config_path: PathBuf) -> Result<()> {
         "iRacing Coach Settings",
         options,
         Box::new(|creation| {
-            let mut style = (*creation.egui_ctx.style()).clone();
-            style
-                .text_styles
-                .insert(egui::TextStyle::Heading, egui::FontId::proportional(24.0));
-            for text_style in [egui::TextStyle::Body, egui::TextStyle::Button] {
-                style
-                    .text_styles
-                    .insert(text_style, egui::FontId::proportional(14.0));
-            }
-            style.spacing.interact_size.y = 25.0;
-            creation.egui_ctx.set_style(style);
+            theme::apply(&creation.egui_ctx);
             Ok(Box::new(app))
         }),
     )
@@ -132,100 +123,122 @@ impl Setup {
 
 impl eframe::App for Setup {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(22.0))
+        let frame = egui::Frame::new()
+            .fill(theme::SURFACE_COLOR)
+            .inner_margin(egui::Margin::symmetric(22, 14));
+        // Always in view, however small the window.
+        egui::TopBottomPanel::bottom("save")
+            .frame(frame)
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading("Settings");
-                    ui.add_space(12.0);
-
-                    ui.label(egui::RichText::new("Overlay").size(17.0).strong());
-                    ui.checkbox(
-                        &mut self.show_reference,
-                        "Show the reference lap and beep marks",
-                    );
-                    ui.label(
-                        "Ticks mark where the reference hears each beep, dots where you heard it.",
-                    );
-                    ui.checkbox(&mut self.enable_beeps, "Countdown beeps");
-                    ui.checkbox(&mut self.smooth, "Redraw at 60 fps")
-                        .on_hover_text("Matches iRacing's 60 Hz telemetry. Off redraws at 30 fps.");
-                    ui.add_space(16.0);
-                    ui.label(egui::RichText::new("Coach").size(17.0).strong());
-                    ui.add_space(4.0);
-
-                    let label = ui.horizontal(|ui| {
-                        let label = ui.strong("Garage 61 token");
-                        ui.hyperlink_to(
-                            "Get a token",
-                            "https://garage61.net/developer/getting-started",
-                        );
-                        label.id
-                    });
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.garage61_token)
-                            .password(true)
-                            .desired_width(f32::INFINITY),
-                    )
-                    .labelled_by(label.inner);
-                    ui.label("Downloads reference laps for your car and track.");
-                    ui.add_space(10.0);
-
-                    let label = ui.strong("Local reference CSV");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.reference_csv)
-                            .hint_text("Paste the path to your reference lap")
-                            .desired_width(f32::INFINITY),
-                    )
-                    .labelled_by(label.id);
-                    ui.label("Uses this lap in place of automatic downloads.");
-                    ui.add_space(10.0);
-
-                    let label = ui.horizontal(|ui| {
-                        let label = ui.strong("NVIDIA API key");
-                        ui.hyperlink_to("Get an API key", "https://build.nvidia.com/settings/keys");
-                        label.id
-                    });
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.nvidia_key)
-                            .password(true)
-                            .desired_width(f32::INFINITY),
-                    )
-                    .labelled_by(label.inner);
-                    ui.label("Leave blank to use the built-in radio coach.");
-                    ui.add_space(12.0);
-                    ui.separator();
+                if let Some(error) = &self.error {
+                    ui.colored_label(theme::BRAKE_RED, error);
                     ui.add_space(6.0);
-                    ui.label("Keys you enter are saved in your local config file.");
-                    ui.horizontal(|ui| {
-                        let save = egui::Button::new(
-                            egui::RichText::new("Save").color(egui::Color32::WHITE),
-                        )
-                        .fill(egui::Color32::from_rgb(28, 79, 131));
-                        if ui.add_sized([98.0, 28.0], save).clicked() {
-                            match self.save_settings() {
-                                Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-                                Err(error) => self.error = Some(format!("{error:#}")),
-                            }
+                }
+                ui.horizontal(|ui| {
+                    let size = egui::vec2(90.0, 30.0);
+                    if ui
+                        .add(theme::primary_button("Save").min_size(size))
+                        .clicked()
+                    {
+                        match self.save_settings() {
+                            Ok(()) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                            Err(error) => self.error = Some(format!("{error:#}")),
                         }
-                        if ui
-                            .add_sized([70.0, 28.0], egui::Button::new("Cancel"))
-                            .clicked()
-                        {
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        }
-                    });
-                    if let Some(error) = &self.error {
-                        let error_color = if ui.visuals().dark_mode {
-                            egui::Color32::from_rgb(255, 155, 146)
-                        } else {
-                            egui::Color32::from_rgb(151, 32, 27)
-                        };
-                        ui.colored_label(error_color, error);
+                    }
+                    if ui.add(egui::Button::new("Cancel").min_size(size)).clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 });
             });
+
+        egui::CentralPanel::default()
+            .frame(frame.fill(theme::BG_COLOR))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| self.fields(ui));
+            });
     }
+}
+
+impl Setup {
+    fn fields(&mut self, ui: &mut egui::Ui) {
+        let title = |ui: &mut egui::Ui, text: &str| {
+            ui.label(egui::RichText::new(text).size(17.0).strong());
+            ui.add_space(4.0);
+        };
+        let hint = |ui: &mut egui::Ui, text: &str| {
+            ui.label(egui::RichText::new(text).color(theme::INK_MUTED));
+        };
+
+        title(ui, "Beeps and overlay");
+        ui.checkbox(&mut self.enable_beeps, "Countdown beeps");
+        ui.checkbox(&mut self.show_reference, "Show the reference lap");
+        ui.indent("reference", |ui| {
+            hint(
+                ui,
+                "Dashed lines are the reference, with its speed in white. Solid lines are you, \
+                 amber while ABS works. Ticks show where the beeps belong, dots where you \
+                 heard them.",
+            );
+        });
+        ui.checkbox(&mut self.smooth, "Redraw at 60 fps")
+            .on_hover_text("Matches iRacing's 60 Hz telemetry. Off redraws at 30 fps.");
+        ui.add_space(18.0);
+
+        title(ui, "Reference lap");
+        secret_field(
+            ui,
+            "Garage 61 token",
+            (
+                "Get a token",
+                "https://garage61.net/developer/getting-started",
+            ),
+            &mut self.garage61_token,
+        );
+        hint(ui, "Downloads reference laps for your car and track.");
+        ui.add_space(10.0);
+        let label = ui.label("Your own CSV");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.reference_csv)
+                .hint_text("Path to a lap exported from Garage 61")
+                .margin(FIELD_MARGIN)
+                .desired_width(f32::INFINITY),
+        )
+        .labelled_by(label.id);
+        hint(ui, "Used instead of the downloaded laps.");
+        ui.add_space(18.0);
+
+        title(ui, "Radio coach");
+        secret_field(
+            ui,
+            "NVIDIA API key",
+            ("Get an API key", "https://build.nvidia.com/settings/keys"),
+            &mut self.nvidia_key,
+        );
+        hint(ui, "Leave blank to use the built-in radio coach.");
+        ui.add_space(18.0);
+        hint(ui, "The token and key are saved only on this PC.");
+    }
+}
+
+const FIELD_MARGIN: egui::Margin = egui::Margin::symmetric(8, 6);
+
+fn secret_field(ui: &mut egui::Ui, name: &str, (link, url): (&str, &str), value: &mut String) {
+    let label = ui.horizontal(|ui| {
+        let label = ui.label(name);
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.hyperlink_to(link, url);
+        });
+        label.id
+    });
+    ui.add(
+        egui::TextEdit::singleline(value)
+            .password(true)
+            .margin(FIELD_MARGIN)
+            .desired_width(f32::INFINITY),
+    )
+    .labelled_by(label.inner);
 }
 
 #[cfg(test)]

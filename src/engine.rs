@@ -370,7 +370,7 @@ pub struct EngineOptions {
     pub headless: bool,
 }
 
-const NO_REFERENCE: &str = "LIVE (no reference lap - your best lap will be it)";
+const NO_REFERENCE: &str = "No reference lap yet. Your best lap will be it.";
 /// Seconds a delivered radio call stays on the overlay.
 const RADIO_SHOW_S: f64 = 12.0;
 /// Seconds the time won or lost in a corner stays on the overlay.
@@ -1023,7 +1023,7 @@ pub fn run_live(
     let garage61 = Garage61Client::new(&cfg.garage61_token, &cfg.cache_dir);
     let mut combo = ComboTracker::default();
     let mut last_msg = String::new();
-    engine.set_status("waiting for iRacing...", false);
+    engine.set_status("Waiting for iRacing", false);
     println!("Waiting for iRacing (start a session and get in the car)...");
 
     while !stopping(&shutdown) {
@@ -1104,7 +1104,7 @@ pub fn run_live(
                                 engine.set_reference(None);
                                 engine.set_status(
                                     &format!(
-                                        "loading reference for {} @ {}...",
+                                        "Looking for a reference lap: {}, {}",
                                         si.car_screen_name, si.track_display_name
                                     ),
                                     true,
@@ -1114,7 +1114,7 @@ pub fn run_live(
                             }
                         }
                         None if combo.key.is_none() => {
-                            engine.set_status("waiting for iRacing car/track IDs...", true);
+                            engine.set_status("Waiting for the car and track", true);
                         }
                         None => {}
                     }
