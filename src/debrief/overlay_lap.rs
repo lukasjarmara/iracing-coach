@@ -10,12 +10,18 @@ use std::path::{Path, PathBuf};
 /// The lap in the coach's reference CSV format.
 pub fn lap_csv(lap: &ResampledLap) -> String {
     let mut out = String::from(
-        "Speed,LapDistPct,Brake,Throttle,SteeringWheelAngle,Gear,LatAccel,LapCurrentLapTime\n",
+        "Speed,LapDistPct,Brake,Throttle,SteeringWheelAngle,Gear,LatAccel,LapCurrentLapTime",
     );
+    // Without the channel the column stays out: the coach must not read it as "no ABS used".
+    out.push_str(if lap.abs_active.is_some() {
+        ",ABSActive\n"
+    } else {
+        "\n"
+    });
     let last = lap.bins.saturating_sub(1).max(1) as f64;
     for b in 0..lap.bins {
         out.push_str(&format!(
-            "{},{},{},{},{},{},{},{}\n",
+            "{},{},{},{},{},{},{},{}",
             lap.speed_kph[b] / 3.6,
             b as f64 / last,
             lap.brake_pct[b] / 100.0,
@@ -25,6 +31,10 @@ pub fn lap_csv(lap: &ResampledLap) -> String {
             lap.lat_g[b] * 9.80665,
             lap.elapsed_time[b],
         ));
+        if let Some(abs) = &lap.abs_active {
+            out.push_str(if abs[b] { ",1" } else { ",0" });
+        }
+        out.push('\n');
     }
     out
 }

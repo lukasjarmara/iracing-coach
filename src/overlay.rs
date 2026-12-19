@@ -45,6 +45,8 @@ pub struct TracePoint {
     /// Steering wheel angle (degrees).
     pub steer_deg: f32,
     pub speed_kmh: f32,
+    /// ABS working at this point.
+    pub abs: bool,
 }
 
 /// HUD badge for the next cue: "T5 BRAKE · G3 · 140m".
@@ -83,6 +85,8 @@ pub struct LiveState {
     /// Live delta to the reference lap (negative = faster).
     pub delta_s: Option<f64>,
     pub last_lap_delta_s: Option<f64>,
+    /// The corner just driven and the time won (negative) or lost in it.
+    pub corner: Option<(usize, f64)>,
     pub next_cue: Option<NextCueHud>,
     pub radio: Option<String>,
     pub last_cue: Option<String>,
@@ -107,6 +111,7 @@ impl Default for LiveState {
             speed_kmh: 0.0,
             delta_s: None,
             last_lap_delta_s: None,
+            corner: None,
             next_cue: None,
             radio: None,
             last_cue: None,
@@ -504,6 +509,14 @@ fn draw_hud(ui: &mut egui::Ui, s: &LiveState) {
                 });
                 return;
             }
+            if let Some((turn, d)) = s.corner {
+                ui.label(
+                    RichText::new(format!("T{turn} {d:+.2}s"))
+                        .monospace()
+                        .size(14.0)
+                        .color(if d <= 0.0 { green() } else { red() }),
+                );
+            }
             let right = match s.last_lap_delta_s {
                 Some(d) => format!("last {d:+.2}s  {}", s.status),
                 None => s.status.clone(),
@@ -637,6 +650,13 @@ fn draw_trace(ui: &mut egui::Ui, s: &LiveState, show_reference: bool) {
         Stroke::new(2.2_f32, green()),
     ));
     painter.add(Shape::line(line(|p| p.brake), Stroke::new(2.2_f32, red())));
+    let trace: Vec<&TracePoint> = s.trace.iter().collect();
+    let mut abs_seen = false;
+    for run in trace.chunk_by(|a, b| a.abs == b.abs).filter(|r| r[0].abs) {
+        abs_seen = true;
+        let pts = run.iter().map(|p| pos2(to_x(p.pos), to_y(p.brake)));
+        painter.add(Shape::line(pts.collect(), Stroke::new(3.0_f32, amber())));
+    }
     let steer_line: Vec<egui::Pos2> = s
         .trace
         .iter()
@@ -653,11 +673,15 @@ fn draw_trace(ui: &mut egui::Ui, s: &LiveState, show_reference: bool) {
     painter.text(
         pos2(pedals.left() + 4.0, pedals.bottom() - 4.0),
         Align2::LEFT_BOTTOM,
-        if show_reference {
-            "PEDALS  REF dashed  YOU solid"
-        } else {
-            "PEDALS"
-        },
+        format!(
+            "PEDALS{}{}",
+            if show_reference {
+                "  REF dashed  YOU solid"
+            } else {
+                ""
+            },
+            if abs_seen { "  ABS amber" } else { "" }
+        ),
         FontId::monospace(10.0),
         grey(),
     );

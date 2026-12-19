@@ -30,7 +30,8 @@ pub struct Sample {
     pub gear: i32,
     /// m/s^2
     pub lat_accel: f32,
-    pub abs_active: bool,
+    /// `None` when the recording has no ABS channel.
+    pub abs_active: Option<bool>,
     /// Seconds since the start of the lap.
     pub elapsed_s: f64,
 }
@@ -46,7 +47,41 @@ pub fn load_g61_csv(path: &Path, hz: f64) -> Result<Vec<Sample>> {
     parse_g61_csv(BufReader::new(f), hz).with_context(|| format!("parsing {}", path.display()))
 }
 
-fn parse_bool(s: &str) -> bool {
+/// Around the line iRacing's `LapDistPct` can be a hair under 0 or over 1. Both are the line;
+/// -1 still means the car is not on track.
+pub(crate) fn at_line(pct: f32) -> f32 {
+    if (-0.01..1.01).contains(&pct) {
+        pct.clamp(0.0, 1.0)
+    } else {
+        pct
+    }
+}
+
+/// Time left to cover `gap` of a lap when the last telemetry step covered `step` in `dt`.
+/// `None` when the line is more than a step away: the lap was not driven up to it.
+pub(crate) fn time_to_line(gap: f32, step: f32, dt: f64) -> Option<f64> {
+    (gap >= 0.0 && step > 0.0 && gap <= step * 1.5).then(|| f64::from(gap / step) * dt)
+}
+
+/// Lap points before the first sample and after the last one: from 0 at the line, and up to
+/// `lap_time`. `first` and `last` are (distance, elapsed time).
+pub(crate) fn fit_to_line(elapsed: &mut [f32], first: (f32, f64), last: (f32, f64), lap_time: f64) {
+    let n = elapsed.len().saturating_sub(1).max(1) as f32;
+    for (b, t) in elapsed.iter_mut().enumerate() {
+        let x = b as f32 / n;
+        if x < first.0 {
+            *t = (first.1 * f64::from(x / first.0)) as f32;
+        } else if x > last.0 {
+            let f = f64::from((x - last.0) / (1.0 - last.0));
+            *t = (last.1 + (lap_time - last.1) * f) as f32;
+        }
+    }
+    if let Some(t) = elapsed.last_mut() {
+        *t = lap_time as f32;
+    }
+}
+
+pub(crate) fn parse_bool(s: &str) -> bool {
     let s = s.trim();
     s.eq_ignore_ascii_case("true") || s.parse::<f64>().map(|v| v != 0.0).unwrap_or(false)
 }
@@ -98,10 +133,7 @@ pub fn parse_g61_csv<R: Read>(reader: R, hz: f64) -> Result<Vec<Sample>> {
             steer_rad: opt(i_steer).unwrap_or(0.0) as f32,
             gear: opt(i_gear).unwrap_or(0.0).round() as i32,
             lat_accel: opt(i_lat).unwrap_or(0.0) as f32,
-            abs_active: i_abs
-                .and_then(|i| rec.get(i))
-                .map(parse_bool)
-                .unwrap_or(false),
+            abs_active: i_abs.and_then(|i| rec.get(i)).map(parse_bool),
             elapsed_s: 0.0,
         });
         times.push(opt(i_time));
@@ -902,7 +934,7 @@ impl RefLookup {
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WindowSummary {
-    /// LapDistPct * 100 where brake first exceeds 10%, or -1.
+    /// LapDistPct * 100 where brake first rises above 10%, or -1.
     pub first_brake_pct: f64,
     pub peak_brake_pct: f64,
     /// Internal only (never sent to the LLM: no speedo numbers on the radio).
@@ -1043,17 +1075,28 @@ fn summarize_window(
     if seg.is_empty() {
         return None;
     }
-    let dt = 1.0 / hz;
-    let first_brake = seg.iter().find(|s| s.brake >= 0.10).map(|s| s.dist);
+    // Real time per sample: a picked debrief lap has ~11 samples/s, a live one 60.
+    let time_in = |active: &dyn Fn(&Sample) -> bool| -> f64 {
+        (0..seg.len())
+            .filter(|&i| active(seg[i]))
+            .map(|i| {
+                seg.get(i + 1)
+                    .map(|next| next.elapsed_s - seg[i].elapsed_s)
+                    .filter(|dt| (0.0..0.5).contains(dt))
+                    .unwrap_or(1.0 / hz)
+            })
+            .sum()
+    };
+    // Where the brake goes on, not where the window cuts into the previous corner's braking.
+    let first_brake = seg
+        .windows(2)
+        .find(|w| w[0].brake < 0.10 && w[1].brake >= 0.10)
+        .map(|w| w[1].dist);
     let peak = seg.iter().map(|s| s.brake).fold(0.0f32, f32::max) as f64 * 100.0;
     let min_kmh = seg.iter().map(|s| s.kmh()).fold(f32::INFINITY, f32::min) as f64;
     let exit_kmh = seg[seg.len() - 1].kmh() as f64;
-    let coast = seg
-        .iter()
-        .filter(|s| s.brake < 0.02 && s.throttle < 0.05)
-        .count() as f64
-        * dt;
-    let abs = seg.iter().filter(|s| s.abs_active).count() as f64 * dt;
+    let coast = time_in(&|s| s.brake < 0.02 && s.throttle < 0.05);
+    let abs = time_in(&|s| s.abs_active == Some(true));
     let min_gear = seg
         .iter()
         .filter(|s| s.gear > 0)
@@ -1084,8 +1127,31 @@ fn circular_diff(a: f64, b: f64) -> f64 {
     (a - b + 0.5).rem_euclid(1.0) - 0.5
 }
 
-/// Compare a driver lap with the reference lap turn by turn (one window per cue,
-/// ending before the next cue so a window never mixes two corners).
+/// Stretch of the lap that belongs to each cue, as unwrapped positions (one end may lie outside
+/// `0..=1`). Each ends where the next one starts at the latest, so no time or braking counts
+/// for two corners.
+pub fn cue_windows(cues: &[CornerCue]) -> Vec<(f64, f64)> {
+    let n = cues.len();
+    // Lap fraction from cue `i` to the one after it.
+    let to_next = |i: usize| {
+        if n > 1 {
+            (cues[(i + 1) % n].start_pct - cues[i].start_pct).rem_euclid(1.0)
+        } else {
+            1.0
+        }
+    };
+    // How far before cue `i` its window starts.
+    let lead = |i: usize| (to_next((i + n - 1) % n) / 2.0).min(0.025);
+    (0..n)
+        .map(|i| {
+            let start = cues[i].start_pct;
+            let end = start + (to_next(i) - lead((i + 1) % n)).min(0.10);
+            (start - lead(i), end)
+        })
+        .collect()
+}
+
+/// Compare a driver lap with the reference lap turn by turn (one window per cue).
 pub fn compare_laps(
     driver: &[Sample],
     reference: &[Sample],
@@ -1095,19 +1161,12 @@ pub fn compare_laps(
 ) -> Option<LapComparison> {
     let drv_lu = RefLookup::build(driver, track_length_m)?;
     let ref_lu = RefLookup::build(reference, track_length_m)?;
-    let n = cues.len();
+    let ref_has_abs = reference.iter().any(|s| s.abs_active.is_some());
     let mut diffs: Vec<TurnDelta> = cues
         .iter()
-        .enumerate()
-        .filter_map(|(i, z)| {
+        .zip(cue_windows(cues))
+        .filter_map(|(z, (d0, d1))| {
             // Windows are evaluated circularly, so a cue near S/F keeps its full window.
-            let to_next = if n > 1 {
-                (cues[(i + 1) % n].start_pct - z.start_pct).rem_euclid(1.0)
-            } else {
-                1.0
-            };
-            let d0 = z.start_pct - 0.025;
-            let d1 = z.start_pct + (to_next - 0.003).clamp(0.02, 0.10);
             let drv = summarize_window(driver, &drv_lu, d0, d1, hz)?;
             let rf = summarize_window(reference, &ref_lu, d0, d1, hz)?;
             let brake_diff_m = (z.kind != CueKind::Lift
@@ -1128,7 +1187,11 @@ pub fn compare_laps(
                 time_loss_s: round_to(drv.time_s - rf.time_s, 3),
                 brake_diff_m,
                 peak_brake_diff: round_to(drv.peak_brake_pct - rf.peak_brake_pct, 1),
-                abs_diff_s: round_to(drv.abs_s - rf.abs_s, 2),
+                abs_diff_s: if ref_has_abs {
+                    round_to(drv.abs_s - rf.abs_s, 2)
+                } else {
+                    0.0
+                },
                 unnecessary_brake: rf.peak_brake_pct < 5.0 && drv.peak_brake_pct >= 10.0,
                 coast_diff_s: round_to(drv.coast_s - rf.coast_s, 2),
                 throttle_double_pumps: drv.throttle_pumps.saturating_sub(rf.throttle_pumps),
@@ -1225,7 +1288,7 @@ pub(crate) mod testutil {
                 steer_rad: steer,
                 gear,
                 lat_accel: lat,
-                abs_active: brake > 0.9,
+                abs_active: Some(brake > 0.9),
                 elapsed_s: t,
             });
             dist += speed as f64 * dt / length_m;
@@ -1248,7 +1311,7 @@ pub(crate) mod testutil {
                 x.steer_rad,
                 x.gear,
                 x.lat_accel,
-                x.abs_active
+                x.abs_active == Some(true)
             ));
         }
         s
@@ -1278,8 +1341,8 @@ mod tests {
             "percent pedals scaled to 0..1"
         );
         assert!((s[0].throttle - 1.0).abs() < 1e-6);
-        assert!(s[1].abs_active);
-        assert!(!s[0].abs_active);
+        assert_eq!(s[1].abs_active, Some(true));
+        assert_eq!(s[0].abs_active, Some(false));
         assert_eq!(s[1].gear, 2);
         assert!((s[1].lat_accel + 2.0).abs() < 1e-6);
         assert!((s[2].elapsed_s - 2.0 / 60.0).abs() < 1e-9);
@@ -1650,6 +1713,35 @@ mod tests {
         let s_f = cues.iter().find(|c| c.start_pct > 0.9).unwrap();
         assert_eq!(s_f.turn, 1, "{cues:?}");
         assert_eq!(cues.iter().find(|c| c.start_pct < 0.5).unwrap().turn, 2);
+    }
+
+    #[test]
+    fn corner_windows_do_not_overlap() {
+        let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02), (0.36, 0.9, 0.02)], 1.0);
+        let w = cue_windows(&ref_cues(&lap));
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].1 <= w[1].0 + 1e-9, "{w:?}");
+    }
+
+    #[test]
+    fn abs_is_not_compared_with_a_reference_that_lacks_the_channel() {
+        let mut reference = synthetic_lap(3000.0, &[(0.4, 0.5, 0.02)], 1.0);
+        let mut drv = reference.clone();
+        for s in &mut drv {
+            s.abs_active = Some(s.brake > 0.1);
+        }
+        let cues = ref_cues(&reference);
+        let diff = |r: &[Sample]| {
+            compare_laps(&drv, r, &cues, 3000.0, 60.0)
+                .unwrap()
+                .worst_turns[0]
+                .abs_diff_s
+        };
+        assert!(diff(&reference) > 0.3);
+        for s in &mut reference {
+            s.abs_active = None;
+        }
+        assert_eq!(diff(&reference), 0.0);
     }
 
     #[test]

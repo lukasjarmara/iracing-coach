@@ -8,6 +8,7 @@ use crate::debrief::ibt::types::{
     IbtDiskSubHeader, IbtHeader, IbtVarHeader, IrsdkVarType, ParsedIbt, RawTelemetryChannels,
     SessionMeta,
 };
+use crate::telemetry::at_line;
 
 const HEADER_SIZE: usize = 112;
 const DISK_SUBHEADER_SIZE: usize = 32;
@@ -125,59 +126,6 @@ pub fn extract_session_types(yaml: &str) -> Vec<(i32, String)> {
     out
 }
 
-fn extract_player_car_and_driver(yaml: &str) -> (String, String) {
-    let player_idx = extract_yaml_field(yaml, "DriverCarIdx")
-        .and_then(|s| s.parse::<i32>().ok())
-        .unwrap_or(0);
-
-    if let Some((_, drivers_part)) = yaml.split_once("\nDrivers:") {
-        let mut current_idx: Option<i32> = None;
-        let mut car_name: Option<String> = None;
-        let mut driver_name: Option<String> = None;
-
-        for line in drivers_part.lines() {
-            let trimmed = line.trim_start();
-            if !line.starts_with(' ') && !trimmed.is_empty() && !trimmed.starts_with('-') {
-                break;
-            }
-            if let Some(rest) = trimmed.strip_prefix("- CarIdx:") {
-                if current_idx == Some(player_idx) {
-                    return (
-                        car_name.unwrap_or_else(|| "Unknown car".to_string()),
-                        driver_name.unwrap_or_else(|| "Driver".to_string()),
-                    );
-                }
-                current_idx = rest.trim().parse::<i32>().ok();
-                car_name = None;
-                driver_name = None;
-            } else if current_idx == Some(player_idx) {
-                if let Some(rest) = trimmed.strip_prefix("CarScreenName:") {
-                    car_name = Some(rest.trim().trim_matches('"').to_string());
-                } else if car_name.is_none() {
-                    if let Some(rest) = trimmed.strip_prefix("CarPath:") {
-                        car_name = Some(rest.trim().trim_matches('"').to_string());
-                    }
-                }
-                if let Some(rest) = trimmed.strip_prefix("UserName:") {
-                    driver_name = Some(rest.trim().trim_matches('"').to_string());
-                }
-            }
-        }
-
-        if current_idx == Some(player_idx) {
-            return (
-                car_name.unwrap_or_else(|| "Unknown car".to_string()),
-                driver_name.unwrap_or_else(|| "Driver".to_string()),
-            );
-        }
-    }
-
-    (
-        extract_yaml_field(yaml, "CarScreenName").unwrap_or_else(|| "Unknown car".to_string()),
-        extract_yaml_field(yaml, "UserName").unwrap_or_else(|| "Driver".to_string()),
-    )
-}
-
 fn parse_track_length_meters(raw: Option<String>) -> f64 {
     let Some(s) = raw else { return 5000.0 };
     let lower = s.to_ascii_lowercase();
@@ -290,11 +238,8 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
         && session_info_len > 0
         && (session_info_offset as usize) + (session_info_len as usize) <= data.len()
     {
-        read_cstr(
-            data,
-            session_info_offset as usize,
-            session_info_len as usize,
-        )
+        let start = session_info_offset as usize;
+        crate::irsdk::decode_session_yaml(&data[start..start + session_info_len as usize])
     } else {
         String::new()
     };
@@ -382,6 +327,7 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
         [Some(a), Some(b), Some(c), Some(d)] => Some([a, b, c, d]),
         _ => None,
     };
+    let vh_abs = get_vh("BrakeABSactive");
     let vh_velocity = get_vh("VelocityX").zip(get_vh("VelocityY"));
 
     let mut session_time = Vec::with_capacity(record_count);
@@ -404,6 +350,7 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
     let mut yaw_rate = vh_yaw_rate.map(|_| Vec::with_capacity(record_count));
     let mut wind_along_ms = vh_wind.map(|_| Vec::with_capacity(record_count));
     let mut wheel_speeds = vh_wheels.map(|_| Vec::with_capacity(record_count));
+    let mut abs_active = vh_abs.map(|_| Vec::with_capacity(record_count));
     let mut slide_deg = vh_velocity.map(|_| Vec::with_capacity(record_count));
     let mut max_ffb_nm = 0.0f32;
 
@@ -425,7 +372,7 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
 
         session_time.push(read_var_f64(row, vh_time));
         lap.push(read_var_f64(row, vh_lap) as i32);
-        lap_dist_pct.push(read_var_f64(row, vh_dist) as f32);
+        lap_dist_pct.push(at_line(read_var_f64(row, vh_dist) as f32));
         speed.push(read_var_f64(row, vh_speed) as f32);
 
         throttle.push(vh_throttle.map_or(0.0, |v| read_var_f64(row, v) as f32));
@@ -446,6 +393,9 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
 
         if let (Some(out), Some(vhs)) = (wheel_speeds.as_mut(), vh_wheels) {
             out.push(vhs.map(|v| read_var_f64(row, v) as f32));
+        }
+        if let (Some(out), Some(v)) = (abs_active.as_mut(), vh_abs) {
+            out.push(read_var_f64(row, v) != 0.0);
         }
         if let (Some(out), Some((x, y))) = (slide_deg.as_mut(), vh_velocity) {
             let angle = read_var_f64(row, y).atan2(read_var_f64(row, x));
@@ -482,7 +432,11 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
     let track_config = extract_yaml_field(&session_yaml, "TrackConfigName").unwrap_or_default();
     let track_length_meters =
         parse_track_length_meters(extract_yaml_field(&session_yaml, "TrackLength"));
-    let (car_name, driver_name) = extract_player_car_and_driver(&session_yaml);
+    let player = crate::irsdk::SessionInfo::parse(&session_yaml);
+    let combo = player.combo();
+    let or = |v: String, unknown: &str| if v.is_empty() { unknown.to_string() } else { v };
+    let car_name = or(player.car_screen_name, "Unknown car");
+    let driver_name = or(player.user_name, "Driver");
     let session_types = extract_session_types(&session_yaml);
     let last_num = session_num.last().copied().unwrap_or(0);
     let session_type = session_types
@@ -522,7 +476,7 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
         missing_optional_channels,
         max_ffb_nm,
         steer_force_estimated,
-        combo: crate::irsdk::SessionInfo::parse(&session_yaml).combo(),
+        combo,
     };
 
     let channels = RawTelemetryChannels {
@@ -547,6 +501,7 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
         yaw_rate,
         wind_along_ms,
         wheel_speeds,
+        abs_active,
         slide_deg,
         lat,
         lon,

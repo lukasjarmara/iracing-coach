@@ -10,13 +10,14 @@ use crate::debrief::garage61::{
     overlay_g61_reference_lap, parse_g61_csv_files, run_g61_oauth_pkce, G61LapSummary,
 };
 use crate::debrief::ibt::analyzer::{
-    analyze_ibt, analyze_sessions, compute_segments_and_envelope, sector_times_4,
+    analyze_ibt, analyze_sessions, comparable_laps, compare_corner, compute_segments_and_envelope,
+    is_complete, sector_times_4, CornerCompare,
 };
 use crate::debrief::ibt::lockups::Lockup;
 use crate::debrief::ibt::parser::{parse_ibt_bytes, parse_ibt_file};
 use crate::debrief::ibt::sample::generate_sample_ibt_bytes;
 use crate::debrief::ibt::types::{
-    CornerSegment, DebriefAnalysis, ResampledLap, StintEnvelope, TrackPoint2D,
+    CornerSegment, DebriefAnalysis, ResampledLap, StintEnvelope, TrackPoint2D, G61_LAP,
 };
 use crate::debrief::ibt::{format_bytes, format_delta, format_lap_time};
 use crate::debrief::overlay_lap;
@@ -125,6 +126,8 @@ pub struct StintDebriefApp {
     show_g61_panel: bool,
     g61_lap_input: String,
     g61_token: String,
+    /// The token last taken from the settings file.
+    settings_token: String,
     g61_laps: Vec<G61LapSummary>,
     g61_fast_laps: Vec<G61LapSummary>,
 
@@ -180,6 +183,7 @@ impl StintDebriefApp {
             show_g61_panel: false,
             g61_lap_input: String::new(),
             g61_token: std::env::var("GARAGE61_TOKEN").unwrap_or_default(),
+            settings_token: String::new(),
             g61_laps: Vec::new(),
             g61_fast_laps: Vec::new(),
             overlay_cache: None,
@@ -525,18 +529,7 @@ impl StintDebriefApp {
         let Some(ref session) = self.session else {
             return;
         };
-        let clean_nums: Vec<i32> = session
-            .analysis
-            .laps
-            .iter()
-            .filter(|l| l.is_clean && session.analysis.resampled_laps.contains_key(&l.lap_number))
-            .map(|l| l.lap_number)
-            .collect();
-        let fallback: Vec<i32> = if clean_nums.is_empty() {
-            session.analysis.resampled_laps.keys().copied().collect()
-        } else {
-            clean_nums
-        };
+        let fallback = comparable_laps(&session.analysis.laps, &session.analysis.resampled_laps);
         let (segs, env, theo) = compute_segments_and_envelope(
             &session.analysis.resampled_laps,
             new_ref,
@@ -629,11 +622,14 @@ impl StintDebriefApp {
         self.render_ui_with(ctx, &mut |_| {});
     }
 
-    /// Uses the coach's Garage 61 token when none was given via `GARAGE61_TOKEN`.
-    pub fn use_g61_token_if_unset(&mut self, token: &str) {
-        if self.g61_token.trim().is_empty() {
-            self.g61_token = token.trim().to_string();
+    /// Uses the Garage 61 token from the settings, unless `GARAGE61_TOKEN`, a login or the
+    /// token field gave another one.
+    pub fn set_settings_token(&mut self, token: &str) {
+        let token = token.trim();
+        if self.g61_token.trim().is_empty() || self.g61_token == self.settings_token {
+            self.g61_token = token.to_string();
         }
+        self.settings_token = token.to_string();
     }
 
     /// Stops lap playback (it repaints every frame while running).
@@ -684,6 +680,7 @@ impl StintDebriefApp {
                     );
 
                     let mut switch_session: Option<usize> = None;
+                    let mut file_label: Option<String> = None;
                     if let Some(ref session) = self.session {
                         ui.separator();
                         if session.sessions.len() > 1 {
@@ -712,16 +709,11 @@ impl StintDebriefApp {
                         );
                         ui.label(RichText::new("/").color(BORDER_COLOR));
                         ui.label(RichText::new(&session.analysis.meta.car_name).color(INK_MUTED));
-                        ui.label(
-                            RichText::new(format!(
-                                "{} ({})",
-                                session.file_name,
-                                format_bytes(session.byte_len)
-                            ))
-                            .monospace()
-                            .size(11.5)
-                            .color(INK_MUTED),
-                        );
+                        file_label = Some(format!(
+                            "{} ({})",
+                            session.file_name,
+                            format_bytes(session.byte_len)
+                        ));
                     }
                     if let Some(i) = switch_session {
                         self.switch_session(i);
@@ -769,6 +761,17 @@ impl StintDebriefApp {
                             {
                                 self.spawn_load_file(path, ctx.clone());
                             }
+                        }
+                        // The file name gets the room that is left.
+                        if let Some(text) = file_label {
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    let text =
+                                        RichText::new(text).monospace().size(11.5).color(INK_MUTED);
+                                    ui.add(egui::Label::new(text).truncate());
+                                },
+                            );
                         }
                     });
                 });
@@ -1087,7 +1090,17 @@ impl StintDebriefApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.small_button("Swap A and B").clicked() {
+                                    let b_can_be_a = valid_laps.iter().any(|l| {
+                                        Some(l.lap_number) == self.comp_lap && is_complete(l)
+                                    });
+                                    if ui
+                                        .add_enabled(
+                                            b_can_be_a,
+                                            egui::Button::new("Swap A and B").small(),
+                                        )
+                                        .on_disabled_hover_text("B is not a complete lap")
+                                        .clicked()
+                                    {
                                         do_swap = true;
                                     }
                                 },
@@ -1100,10 +1113,13 @@ impl StintDebriefApp {
                         ui.horizontal(|ui| {
                             badge_box(ui, "A", REF_BLUE);
                             egui::ComboBox::from_id_salt("lap_a_combo")
-                                .selected_text(lap_label_text(analysis, sel_a))
+                                .selected_text(
+                                    self.ref_lap
+                                        .map_or("–".to_string(), |n| lap_label_text(analysis, n)),
+                                )
                                 .width(206.0)
                                 .show_ui(ui, |ui| {
-                                    for l in &valid_laps {
+                                    for l in valid_laps.iter().filter(|l| is_complete(l)) {
                                         if ui
                                             .selectable_value(
                                                 &mut sel_a,
@@ -1125,7 +1141,10 @@ impl StintDebriefApp {
                         ui.horizontal(|ui| {
                             badge_box(ui, "B", COMP_ORANGE);
                             egui::ComboBox::from_id_salt("lap_b_combo")
-                                .selected_text(lap_label_text(analysis, sel_b))
+                                .selected_text(
+                                    self.comp_lap
+                                        .map_or("–".to_string(), |n| lap_label_text(analysis, n)),
+                                )
                                 .width(206.0)
                                 .show_ui(ui, |ui| {
                                     for l in &valid_laps {
@@ -1345,14 +1364,11 @@ impl StintDebriefApp {
 
                     // 5. Compact Stint Metrics
                     panel_frame().show(ui, |ui| {
-                        let ref_summary = analysis
-                            .laps
-                            .iter()
-                            .find(|l| Some(l.lap_number) == self.ref_lap);
-                        let potential_gain = match (ref_summary, self.cached_theo_best) {
-                            (Some(r), Some(theo)) => Some((r.lap_time_sec - theo).max(0.0)),
-                            _ => None,
-                        };
+                        // From your own best lap, whichever lap is A.
+                        let potential_gain = analysis
+                            .best_clean_lap_sec
+                            .zip(self.cached_theo_best)
+                            .map(|(best, theo)| (best - theo).max(0.0));
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("Theoretical best")
@@ -1379,7 +1395,7 @@ impl StintDebriefApp {
                                     ui.label(
                                         RichText::new(
                                             potential_gain
-                                                .map(|g| format!("-{:.3}s", g))
+                                                .map(|g| format_delta(Some(-g), 3))
                                                 .unwrap_or_else(|| "—".to_string()),
                                         )
                                         .monospace()
@@ -1466,10 +1482,17 @@ impl StintDebriefApp {
 
                     let ref_lap = self.ref_lap.and_then(|n| analysis.resampled_laps.get(&n));
                     let comp_lap = self.comp_lap.and_then(|n| analysis.resampled_laps.get(&n));
+                    if ref_lap.is_none() {
+                        ui.label(
+                            RichText::new("No complete lap in this recording").color(INK_MUTED),
+                        );
+                        return;
+                    }
 
                     // Top row: Telemetry-colored 2D Track Map + Corner Losses Table side-by-side
                     let mut toggle_segment: Option<CornerSegment> = None;
                     let mut open_lockup: Option<Lockup> = None;
+                    let mut open_best: Option<i32> = None;
                     let playing_mut = &mut self.playing;
                     let playback_spd_mut = &mut self.playback_speed;
                     let sort_mode_mut = &mut self.sort_mode;
@@ -1634,6 +1657,39 @@ impl StintDebriefApp {
                                         });
                                 });
 
+                            let open = active_seg_id
+                                .as_deref()
+                                .and_then(|id| cached_segs.iter().find(|s| s.id == id));
+                            if let Some(seg) = open {
+                                ui.separator();
+                                let other = comp_lap.filter(|b| {
+                                    ref_lap.is_some_and(|a| a.lap_number != b.lap_number)
+                                });
+                                if let (Some(a), Some(b)) = (ref_lap, other) {
+                                    let c = compare_corner(a, b, cached_segs, seg, track_len);
+                                    for line in corner_lines(&c) {
+                                        ui.label(RichText::new(line).monospace().size(11.5));
+                                    }
+                                }
+                                if let Some(n) = seg.faster_lap {
+                                    let text = RichText::new(format!(
+                                        "Fastest through {}: lap {n}",
+                                        seg.label
+                                    ))
+                                    .size(11.5);
+                                    if ui
+                                        .selectable_label(
+                                            comp_lap.is_some_and(|l| l.lap_number == n),
+                                            text,
+                                        )
+                                        .on_hover_text("Sets B to this lap")
+                                        .clicked()
+                                    {
+                                        open_best = Some(n);
+                                    }
+                                }
+                            }
+
                             ui.separator();
                             match &analysis.lockups {
                                 Err(why) => {
@@ -1678,6 +1734,9 @@ impl StintDebriefApp {
                         });
                     });
 
+                    if let Some(n) = open_best {
+                        self.comp_lap = Some(n);
+                    }
                     if let Some(l) = open_lockup {
                         self.comp_lap = Some(l.lap_number);
                         self.active_segment_id = None;
@@ -1793,10 +1852,23 @@ impl StintDebriefApp {
                             });
                             ui.add_space(6.0);
 
+                            let gap_from = self
+                                .active_segment_id
+                                .as_deref()
+                                .and_then(|id| self.cached_segments.iter().find(|s| s.id == id))
+                                .map(|s| (s.start_pct, s.label.clone()));
                             let link_group = ui.id().with("studio_link");
                             let x_m =
                                 |b: usize, bins: usize| (b as f64 / (bins - 1) as f64) * track_len;
                             let mut hovered_x: Option<f64> = None;
+
+                            plot_turn_labels(
+                                ui,
+                                link_group,
+                                set_bounds,
+                                &self.cached_segments,
+                                track_len,
+                            );
 
                             // Pedals (combined or split)
                             if self.charts.pedals {
@@ -1806,6 +1878,7 @@ impl StintDebriefApp {
                                         .link_axis(link_group, [true, false])
                                         .link_cursor(link_group, [true, false])
                                         .show_axes([false, true])
+                                        .y_axis_min_width(Y_AXIS_WIDTH)
                                         .allow_boxed_zoom(false)
                                         .allow_drag(false)
                                         .allow_zoom([true, false])
@@ -1843,6 +1916,20 @@ impl StintDebriefApp {
                                                     ]
                                                 })
                                                 .collect();
+                                            let r_brk: PlotPoints = (0..ref_l.bins)
+                                                .map(|b| {
+                                                    [x_m(b, ref_l.bins), ref_l.brake_pct[b] as f64]
+                                                })
+                                                .collect();
+                                            plot_ui.line(
+                                                Line::new(r_brk)
+                                                    .name("A Brake %")
+                                                    .color(brk_col.gamma_multiply(0.75))
+                                                    .style(egui_plot::LineStyle::Dashed {
+                                                        length: 6.0,
+                                                    })
+                                                    .width(1.2),
+                                            );
                                             plot_ui.line(
                                                 Line::new(r_thr)
                                                     .name("A Throttle %")
@@ -1876,6 +1963,7 @@ impl StintDebriefApp {
                                         link_group,
                                         set_bounds,
                                         [-4.0, 105.0],
+                                        false,
                                         ref_l,
                                         comp_lap,
                                         track_len,
@@ -1892,6 +1980,7 @@ impl StintDebriefApp {
                                         link_group,
                                         set_bounds,
                                         [-4.0, 105.0],
+                                        false,
                                         ref_l,
                                         comp_lap,
                                         track_len,
@@ -1912,6 +2001,7 @@ impl StintDebriefApp {
                                     link_group,
                                     set_bounds,
                                     [-45.0, 45.0],
+                                    true,
                                     ref_l,
                                     comp_lap,
                                     track_len,
@@ -1929,6 +2019,7 @@ impl StintDebriefApp {
                                     .link_axis(link_group, [true, false])
                                     .link_cursor(link_group, [true, false])
                                     .show_axes([false, true])
+                                    .y_axis_min_width(Y_AXIS_WIDTH)
                                     .allow_boxed_zoom(false)
                                     .allow_drag(false)
                                     .allow_zoom([true, false])
@@ -1990,6 +2081,7 @@ impl StintDebriefApp {
                                     .link_axis(link_group, [true, false])
                                     .link_cursor(link_group, [true, false])
                                     .show_axes([false, true])
+                                    .y_axis_min_width(Y_AXIS_WIDTH)
                                     .allow_boxed_zoom(false)
                                     .allow_drag(false)
                                     .allow_zoom([true, false])
@@ -2063,6 +2155,7 @@ impl StintDebriefApp {
                                     .link_axis(link_group, [true, false])
                                     .link_cursor(link_group, [true, false])
                                     .show_axes([false, true])
+                                    .y_axis_min_width(Y_AXIS_WIDTH)
                                     .allow_boxed_zoom(false)
                                     .allow_drag(false)
                                     .allow_zoom([true, false])
@@ -2108,6 +2201,7 @@ impl StintDebriefApp {
                                     link_group,
                                     set_bounds,
                                     [-15.0, 15.0],
+                                    false,
                                     ref_l,
                                     comp_lap,
                                     track_len,
@@ -2127,6 +2221,7 @@ impl StintDebriefApp {
                                     link_group,
                                     set_bounds,
                                     [-45.0, 45.0],
+                                    false,
                                     ref_l,
                                     comp_lap,
                                     track_len,
@@ -2146,6 +2241,7 @@ impl StintDebriefApp {
                                     link_group,
                                     set_bounds,
                                     [-2.5, 2.5],
+                                    false,
                                     ref_l,
                                     comp_lap,
                                     track_len,
@@ -2165,6 +2261,7 @@ impl StintDebriefApp {
                                     link_group,
                                     set_bounds,
                                     [-90.0, 90.0],
+                                    false,
                                     ref_l,
                                     comp_lap,
                                     track_len,
@@ -2181,6 +2278,7 @@ impl StintDebriefApp {
                                     .link_axis(link_group, [true, false])
                                     .link_cursor(link_group, [true, false])
                                     .show_axes([true, true])
+                                    .y_axis_min_width(Y_AXIS_WIDTH)
                                     .x_axis_label("Distance (m)")
                                     .allow_boxed_zoom(false)
                                     .allow_drag(false)
@@ -2197,18 +2295,26 @@ impl StintDebriefApp {
                                         }
                                         plot_ui.hline(HLine::new(0.0).color(BORDER_COLOR));
                                         if let Some(cl) = comp_lap {
+                                            let gap = |b: usize| {
+                                                f64::from(
+                                                    cl.elapsed_time[b] - ref_l.elapsed_time[b],
+                                                )
+                                            };
+                                            // With a corner open the gap starts from zero there.
+                                            let (zero, name) = match &gap_from {
+                                                Some((pct, turn)) => (
+                                                    gap((pct * (ref_l.bins - 1) as f64).round()
+                                                        as usize),
+                                                    format!("Gap B − A from {turn} (s)"),
+                                                ),
+                                                None => (0.0, "Gap B − A (s)".to_string()),
+                                            };
                                             let pts: PlotPoints = (0..ref_l.bins)
-                                                .map(|b| {
-                                                    [
-                                                        x_m(b, ref_l.bins),
-                                                        (cl.elapsed_time[b] - ref_l.elapsed_time[b])
-                                                            as f64,
-                                                    ]
-                                                })
+                                                .map(|b| [x_m(b, ref_l.bins), gap(b) - zero])
                                                 .collect();
                                             plot_ui.line(
                                                 Line::new(pts)
-                                                    .name("Gap B − A (s)")
+                                                    .name(name)
                                                     .color(COMP_ORANGE)
                                                     .width(1.8),
                                             );
@@ -2250,7 +2356,7 @@ impl StintDebriefApp {
                                 let clean_line: PlotPoints = analysis
                                     .laps
                                     .iter()
-                                    .filter(|l| l.is_clean)
+                                    .filter(|l| l.is_clean && l.lap_number != G61_LAP)
                                     .map(|l| [l.lap_number as f64, l.lap_time_sec])
                                     .collect();
                                 plot_ui.line(
@@ -2262,7 +2368,7 @@ impl StintDebriefApp {
                                 let pts: Vec<PlotPoint> = analysis
                                     .laps
                                     .iter()
-                                    .filter(|l| l.is_clean)
+                                    .filter(|l| l.is_clean && l.lap_number != G61_LAP)
                                     .map(|l| PlotPoint::new(l.lap_number as f64, l.lap_time_sec))
                                     .collect();
                                 plot_ui.points(
@@ -2295,6 +2401,58 @@ impl eframe::App for StintDebriefApp {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// The same for every chart, so a spot on the track is at the same x in all of them.
+const Y_AXIS_WIDTH: f32 = 48.0;
+
+/// Turn names above the charts, moving and zooming with them.
+fn plot_turn_labels(
+    ui: &mut egui::Ui,
+    link_group: egui::Id,
+    set_bounds: Option<[f64; 2]>,
+    segments: &[CornerSegment],
+    track_len: f64,
+) {
+    Plot::new("p_turns")
+        .height(16.0)
+        .link_axis(link_group, [true, false])
+        .show_axes([false, true])
+        .y_axis_min_width(Y_AXIS_WIDTH)
+        .y_axis_formatter(|_, _| String::new())
+        .show_grid(false)
+        .show_background(false)
+        .show_x(false)
+        .show_y(false)
+        .allow_boxed_zoom(false)
+        .allow_drag(false)
+        .allow_zoom(false)
+        .allow_scroll(false)
+        .allow_double_click_reset(false)
+        .show(ui, |plot_ui| {
+            if let Some([x0, x1]) = set_bounds {
+                plot_ui.set_plot_bounds(PlotBounds::from_min_max([x0, 0.0], [x1, 1.0]));
+            }
+            let m_per_px = plot_ui.transform().dvalue_dpos()[0];
+            let mut free_from = f64::NEG_INFINITY;
+            let mut in_order: Vec<&CornerSegment> = segments.iter().collect();
+            in_order.sort_by(|a, b| a.apex_pct.total_cmp(&b.apex_pct));
+            for s in in_order {
+                let x = s.apex_pct * track_len;
+                let half = s.label.chars().count() as f64 * 3.6 * m_per_px;
+                if x - half < free_from {
+                    continue;
+                }
+                free_from = x + half + 4.0 * m_per_px;
+                plot_ui.text(
+                    egui_plot::Text::new(
+                        PlotPoint::new(x, 0.5),
+                        RichText::new(&s.label).size(11.0),
+                    )
+                    .color(INK_MUTED),
+                );
+            }
+        });
+}
+
 fn plot_dual_channel(
     ui: &mut egui::Ui,
     id: &str,
@@ -2303,6 +2461,7 @@ fn plot_dual_channel(
     link_group: egui::Id,
     set_bounds: Option<[f64; 2]>,
     y_bounds: [f64; 2],
+    fit_y: bool,
     ref_l: &ResampledLap,
     comp_lap: Option<&ResampledLap>,
     track_len: f64,
@@ -2317,6 +2476,7 @@ fn plot_dual_channel(
         .link_axis(link_group, [true, false])
         .link_cursor(link_group, [true, false])
         .show_axes([false, true])
+        .y_axis_min_width(Y_AXIS_WIDTH)
         .allow_boxed_zoom(false)
         .allow_drag(false)
         .allow_zoom([true, false])
@@ -2329,6 +2489,36 @@ fn plot_dual_channel(
                     [x0, y_bounds[0]],
                     [x1, y_bounds[1]],
                 ));
+            }
+            if fit_y {
+                // Symmetric around zero and wide enough for what is on screen.
+                let now = plot_ui.plot_bounds();
+                let [x0, x1] = set_bounds.unwrap_or([now.min()[0], now.max()[0]]);
+                let peak = std::iter::once(ref_l)
+                    .chain(comp_lap)
+                    .flat_map(|l| {
+                        get_vec(l)
+                            .iter()
+                            .enumerate()
+                            .filter(|(b, _)| (x0..=x1).contains(&x_m(*b, l.bins)))
+                    })
+                    .map(|(_, v)| f64::from(v.abs()) * 1.05)
+                    .fold(y_bounds[1], f64::max);
+                if set_bounds.is_some() {
+                    plot_ui.set_plot_bounds(PlotBounds::from_min_max([x0, -peak], [x1, peak]));
+                } else if now.height().is_finite()
+                    && now.height() > 0.0
+                    && (now.max()[1] - peak).abs().max((now.min()[1] + peak).abs()) > peak * 0.001
+                {
+                    // Only y: x belongs to the linked charts.
+                    let mid = now.center();
+                    plot_ui.translate_bounds(egui::vec2(0.0, -mid.y as f32));
+                    plot_ui.zoom_bounds(
+                        egui::vec2(1.0, (now.height() / (2.0 * peak)) as f32),
+                        egui_plot::PlotPoint::new(mid.x, 0.0),
+                    );
+                    plot_ui.ctx().request_repaint();
+                }
             }
             if y_bounds[0] < 0.0 && y_bounds[1] > 0.0 {
                 plot_ui.hline(HLine::new(0.0).color(BORDER_COLOR));
@@ -2362,7 +2552,7 @@ fn plot_dual_channel(
 }
 
 fn lap_label_text(analysis: &DebriefAnalysis, lap_num: i32) -> String {
-    let tag = if lap_num == 0 {
+    let tag = if lap_num == G61_LAP {
         "G61".to_string()
     } else {
         format!("Lap {}", lap_num)
@@ -2382,6 +2572,39 @@ fn lap_label_text(analysis: &DebriefAnalysis, lap_num: i32) -> String {
     } else {
         tag
     }
+}
+
+/// B against A: where the time went, then what was done differently.
+fn corner_lines(c: &CornerCompare) -> Vec<String> {
+    let t = |v: f64| format_delta(Some(v), 2);
+    let shift = |what: &str, m: Option<f64>| match m.map(|m| m.round()) {
+        None => String::new(),
+        // One chart point is 3-7 m on most tracks; less than that isn't a difference.
+        Some(m) if m.abs() < 5.0 => format!("{what} same point · "),
+        Some(m) => format!(
+            "{what} {:.0} m {} · ",
+            m.abs(),
+            if m > 0.0 { "later" } else { "earlier" }
+        ),
+    };
+    let mut lines = vec![
+        format!(
+            "B − A: entry {} · exit {} · straight after {}",
+            t(c.entry_sec),
+            t(c.exit_sec),
+            t(c.straight_sec)
+        ),
+        format!(
+            "{}{}min speed {:+.1} km/h",
+            shift("Brake", c.brake_m),
+            shift("Throttle", c.throttle_m),
+            c.min_speed_kph
+        ),
+    ];
+    if let Some((a, b)) = c.abs_sec.filter(|(a, b)| a.max(*b) >= 0.05) {
+        lines.push(format!("ABS: A {a:.1}s · B {b:.1}s"));
+    }
+    lines
 }
 
 /// "Lap 7 · T3 · +0.60s · FL locked 0.97s". Braking often starts before the corner's

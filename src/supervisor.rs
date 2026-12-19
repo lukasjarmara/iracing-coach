@@ -46,6 +46,7 @@ struct Inner {
     failures: u32,
     sim_last_seen: Option<Instant>,
     shutdown: bool,
+    settings_changed: bool,
 }
 
 #[derive(Clone)]
@@ -67,6 +68,7 @@ impl Supervisor {
                 failures: 0,
                 sim_last_seen: None,
                 shutdown: false,
+                settings_changed: false,
             })),
             exe,
             config,
@@ -131,8 +133,14 @@ impl Supervisor {
         self.config.with_file_name("coach.log")
     }
 
+    /// True once after the settings window saved a change.
+    pub fn take_settings_changed(&self) -> bool {
+        std::mem::take(&mut self.lock().settings_changed)
+    }
+
     /// Opens the coach settings window; restarts a running coach if the settings changed.
-    pub fn open_setup(&self) {
+    /// `on_change` runs after a change was saved.
+    pub fn open_setup(&self, on_change: impl Fn() + Send + 'static) {
         let before = std::fs::read(&self.config).ok();
         let mut cmd = Command::new(&self.exe);
         cmd.arg("--setup").arg("--config").arg(&self.config);
@@ -144,8 +152,12 @@ impl Supervisor {
             .spawn(move || {
                 let _ = child.wait();
                 let changed = std::fs::read(&sup.config).ok() != before;
-                if changed && sup.state() == CoachState::Running {
-                    sup.restart();
+                if changed {
+                    sup.lock().settings_changed = true;
+                    if sup.state() == CoachState::Running {
+                        sup.restart();
+                    }
+                    on_change();
                 }
             });
     }

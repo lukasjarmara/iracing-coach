@@ -141,8 +141,10 @@ fn turn_advice(z: &TurnDelta) -> String {
             acts.push(format!("brake {:.0} meters {dir}", bd.abs()));
         }
     }
-    if z.peak_brake_diff >= 12.0 || z.abs_diff_s >= 0.30 {
+    if z.abs_diff_s >= 0.30 {
         acts.push("ease the initial brake pressure off ABS".to_string());
+    } else if z.peak_brake_diff >= 12.0 {
+        acts.push("ease the initial brake pressure".to_string());
     } else if z.peak_brake_diff <= -12.0 && z.kind == CueKind::Brake && z.driver.abs_s < 0.30 {
         acts.push("hit the brake harder at the start".to_string());
     }

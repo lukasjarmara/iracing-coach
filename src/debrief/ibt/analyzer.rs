@@ -1,8 +1,11 @@
+use crate::telemetry::{
+    detect_corners, fit_to_line, time_to_line, Corner, Sample, DEFAULT_CORNER_MIN_LAT_G, G,
+};
 use std::collections::BTreeMap;
 
 use crate::debrief::ibt::types::{
-    CornerSegment, DebriefAnalysis, LapExcludeReason, LapSummary, ParsedIbt, ResampledLap,
-    StintEnvelope, TrackPoint2D,
+    CornerSegment, DebriefAnalysis, LapExcludeReason, LapSummary, ParsedIbt, RawTelemetryChannels,
+    ResampledLap, StintEnvelope, TrackPoint2D, G61_LAP,
 };
 
 pub const RESAMPLE_BINS: usize = 1000;
@@ -106,6 +109,51 @@ struct RawLapSlice {
     lap_number: i32,
     start_idx: usize,
     end_idx: usize,
+    /// Session time at the line. `None` when the recording does not have the car crossing it.
+    start_line: Option<f64>,
+    end_line: Option<f64>,
+}
+
+impl RawLapSlice {
+    fn new(ch: &RawTelemetryChannels, lap_number: i32, start_idx: usize, end_idx: usize) -> Self {
+        let (t, pct) = (&ch.session_time, &ch.lap_dist_pct);
+        // Between two laps, unless telemetry is missing there (or the laps are separate files).
+        let crossing = |i: usize| {
+            let (to, past) = (1.0 - pct[i - 1], pct[i]);
+            let dt = t[i] - t[i - 1];
+            let wraps = (0.0..0.1).contains(&to) && (0.0..0.1).contains(&past);
+            (wraps && (0.0..0.5).contains(&dt)).then(|| {
+                let f = if to + past > 0.0 {
+                    to / (to + past)
+                } else {
+                    1.0
+                };
+                t[i - 1] + dt * f64::from(f)
+            })
+        };
+        let step = |i: usize| (pct[i] - pct[i - 1], t[i] - t[i - 1]);
+        let start_line = (start_idx > 0)
+            .then(|| crossing(start_idx))
+            .flatten()
+            .or_else(|| {
+                let (d, dt) = step(start_idx + 1);
+                Some(t[start_idx] - time_to_line(pct[start_idx], d, dt)?)
+            });
+        let end_line = (end_idx + 1 < ch.sample_count)
+            .then(|| crossing(end_idx + 1))
+            .flatten()
+            .or_else(|| {
+                let (d, dt) = step(end_idx);
+                Some(t[end_idx] + time_to_line(1.0 - pct[end_idx], d, dt)?)
+            });
+        Self {
+            lap_number,
+            start_idx,
+            end_idx,
+            start_line,
+            end_line,
+        }
+    }
 }
 
 fn segment_laps(parsed: &ParsedIbt) -> Vec<RawLapSlice> {
@@ -123,17 +171,13 @@ fn segment_laps(parsed: &ParsedIbt) -> Vec<RawLapSlice> {
     let lap_counter_static = ch.lap.iter().all(|&l| l == ch.lap[0]);
 
     for i in 1..ch.sample_count {
-        let lap_changed = ch.lap[i] != current_lap;
+        let lap_changed = !lap_counter_static && ch.lap[i] != current_lap;
         let dist_wrapped =
             lap_counter_static && ch.lap_dist_pct[i - 1] > 0.85 && ch.lap_dist_pct[i] < 0.15;
 
         if lap_changed || dist_wrapped {
             if i - start >= 10 {
-                slices.push(RawLapSlice {
-                    lap_number: current_lap,
-                    start_idx: start,
-                    end_idx: i - 1,
-                });
+                slices.push(RawLapSlice::new(ch, current_lap, start, i - 1));
             }
             start = i;
             current_lap = if lap_changed {
@@ -145,14 +189,34 @@ fn segment_laps(parsed: &ParsedIbt) -> Vec<RawLapSlice> {
     }
 
     if ch.sample_count - start >= 10 {
-        slices.push(RawLapSlice {
-            lap_number: current_lap,
-            start_idx: start,
-            end_idx: ch.sample_count - 1,
-        });
+        slices.push(RawLapSlice::new(
+            ch,
+            current_lap,
+            start,
+            ch.sample_count - 1,
+        ));
     }
 
-    slices
+    // After a reset the sim can count the same lap again. Laps are looked up by number, so
+    // keep the attempt that got furthest.
+    let covered = |s: &RawLapSlice| {
+        let pct = &ch.lap_dist_pct[s.start_idx..=s.end_idx];
+        let (lo, hi) = pct
+            .iter()
+            .filter(|&&d| d >= 0.0) // -1 while the car is off the track
+            .fold((1.0f32, 0.0f32), |(lo, hi), &d| (lo.min(d), hi.max(d)));
+        hi - lo
+    };
+    let mut best: BTreeMap<i32, RawLapSlice> = BTreeMap::new();
+    for s in slices {
+        if best
+            .get(&s.lap_number)
+            .is_none_or(|b| covered(&s) > covered(b))
+        {
+            best.insert(s.lap_number, s);
+        }
+    }
+    best.into_values().collect()
 }
 
 /// Computes derived vehicle dynamics channels (`yaw_rate_deg_s`, `lat_g`, `balance_index`, `rotation_deg_s2`)
@@ -246,7 +310,7 @@ fn resample_lap(parsed: &ParsedIbt, slice: RawLapSlice, lap_time_sec: f64) -> Re
     let mut dists = Vec::with_capacity(slice.end_idx - slice.start_idx + 1);
     let mut idxs = Vec::with_capacity(slice.end_idx - slice.start_idx + 1);
     let mut max_dist = -1.0f32;
-    let t0 = ch.session_time[slice.start_idx];
+    let t0 = slice.start_line.unwrap_or(ch.session_time[slice.start_idx]);
 
     for i in slice.start_idx..=slice.end_idx {
         let d = ch.lap_dist_pct[i];
@@ -269,6 +333,7 @@ fn resample_lap(parsed: &ParsedIbt, slice: RawLapSlice, lap_time_sec: f64) -> Re
     let mut gear = vec![0i8; bins];
     let mut resampled_la = ch.lat_accel.as_ref().map(|_| vec![0.0f32; bins]);
     let mut resampled_yr = ch.yaw_rate.as_ref().map(|_| vec![0.0f32; bins]);
+    let mut abs_active = ch.abs_active.as_ref().map(|_| vec![false; bins]);
     let mut wind_along_ms = ch.wind_along_ms.as_ref().map(|_| vec![0.0f32; bins]);
 
     if dists.len() < 2 {
@@ -289,6 +354,7 @@ fn resample_lap(parsed: &ParsedIbt, slice: RawLapSlice, lap_time_sec: f64) -> Re
             rpm,
             gear,
             wind_along_ms: None,
+            abs_active: None,
         };
     }
 
@@ -311,11 +377,7 @@ fn resample_lap(parsed: &ParsedIbt, slice: RawLapSlice, lap_time_sec: f64) -> Re
         };
         let a64 = alpha as f64;
         let t = (ch.session_time[i0] - t0) * (1.0 - a64) + (ch.session_time[i1] - t0) * a64;
-        elapsed_time[b] = if b == bins - 1 {
-            t.max(lap_time_sec) as f32
-        } else {
-            t as f32
-        };
+        elapsed_time[b] = t as f32;
         let spd_ms = ch.speed[i0] * (1.0 - alpha) + ch.speed[i1] * alpha;
         let thr_01 = (ch.throttle[i0] * (1.0 - alpha) + ch.throttle[i1] * alpha).clamp(0.0, 1.0);
         let brk_01 = (ch.brake[i0] * (1.0 - alpha) + ch.brake[i1] * alpha).clamp(0.0, 1.0);
@@ -350,10 +412,16 @@ fn resample_lap(parsed: &ParsedIbt, slice: RawLapSlice, lap_time_sec: f64) -> Re
         if let (Some(out), Some(src)) = (resampled_yr.as_mut(), ch.yaw_rate.as_ref()) {
             out[b] = src[i0] * (1.0 - alpha) + src[i1] * alpha;
         }
+        if let (Some(out), Some(src)) = (abs_active.as_mut(), ch.abs_active.as_ref()) {
+            out[b] = src[if alpha < 0.5 { i0 } else { i1 }];
+        }
         if let (Some(out), Some(src)) = (wind_along_ms.as_mut(), ch.wind_along_ms.as_ref()) {
             out[b] = src[i0] * (1.0 - alpha) + src[i1] * alpha;
         }
     }
+
+    let at = |k: usize| (dists[k], ch.session_time[idxs[k]] - t0);
+    fit_to_line(&mut elapsed_time, at(0), at(dists.len() - 1), lap_time_sec);
 
     let (yaw_rate_deg_s, lat_g, balance_index, rotation_deg_s2) = compute_dynamics_channels(
         &elapsed_time,
@@ -382,6 +450,7 @@ fn resample_lap(parsed: &ParsedIbt, slice: RawLapSlice, lap_time_sec: f64) -> Re
         rpm,
         gear,
         wind_along_ms,
+        abs_active,
     }
 }
 
@@ -452,7 +521,7 @@ struct DetectedWindow {
     end_bin: usize,
 }
 
-fn detect_corner_windows(ref_lap: &ResampledLap) -> Vec<DetectedWindow> {
+fn detect_corner_windows(ref_lap: &ResampledLap, corners: &[Corner]) -> Vec<DetectedWindow> {
     let bins = ref_lap.bins;
     let mut smooth = vec![0.0f32; bins];
     let half = 6usize;
@@ -495,6 +564,30 @@ fn detect_corner_windows(ref_lap: &ResampledLap) -> Vec<DetectedWindow> {
         merged.push((bin, drop));
     }
 
+    if merged.is_empty() && !corners.is_empty() {
+        // Flat out everywhere (ovals): take the corners themselves.
+        let bin = |pct: f64| (pct * (bins - 1) as f64).round() as usize;
+        return corners
+            .iter()
+            .map(|c| {
+                let apex_bin = bin(c.apex_pct);
+                // One that crosses the line only counts on its apex's side.
+                DetectedWindow {
+                    start_bin: if c.start_pct <= c.apex_pct {
+                        bin(c.start_pct)
+                    } else {
+                        0
+                    },
+                    apex_bin,
+                    end_bin: if c.end_pct >= c.apex_pct {
+                        bin(c.end_pct)
+                    } else {
+                        bins - 1
+                    },
+                }
+            })
+            .collect();
+    }
     if merged.is_empty() {
         let count = 6usize;
         let step = bins / count;
@@ -555,6 +648,94 @@ fn detect_corner_windows(ref_lap: &ResampledLap) -> Vec<DetectedWindow> {
     windows
 }
 
+/// Your laps whose times can be compared: the clean ones, or without any, every complete lap.
+pub fn comparable_laps(laps: &[LapSummary], resampled: &BTreeMap<i32, ResampledLap>) -> Vec<i32> {
+    let pick = |ok: &dyn Fn(&LapSummary) -> bool| -> Vec<i32> {
+        laps.iter()
+            .filter(|l| l.lap_number != G61_LAP && ok(l) && resampled.contains_key(&l.lap_number))
+            .map(|l| l.lap_number)
+            .collect()
+    };
+    let clean = pick(&|l| l.is_clean);
+    if !clean.is_empty() {
+        return clean;
+    }
+    pick(&is_complete)
+}
+
+/// Driven from line to line, so it can be a reference.
+pub fn is_complete(lap: &LapSummary) -> bool {
+    !lap.exclude_reasons
+        .iter()
+        .any(|r| matches!(r, LapExcludeReason::Partial | LapExcludeReason::Towed))
+}
+
+/// Corners numbered the way the beeps and the radio number them.
+fn live_corners(lap: &ResampledLap) -> Vec<Corner> {
+    let last = lap.bins.saturating_sub(1).max(1) as f64;
+    let samples: Vec<Sample> = (0..lap.bins)
+        .map(|b| Sample {
+            dist: b as f64 / last,
+            speed_ms: lap.speed_kph[b] / 3.6,
+            brake: lap.brake_pct[b] / 100.0,
+            throttle: lap.throttle_pct[b] / 100.0,
+            steer_rad: lap.steering_deg[b].to_radians(),
+            gear: i32::from(lap.gear[b]),
+            lat_accel: lap.lat_g[b] * G,
+            abs_active: None,
+            elapsed_s: f64::from(lap.elapsed_time[b]),
+        })
+        .collect();
+    detect_corners(&samples, DEFAULT_CORNER_MIN_LAT_G)
+}
+
+/// "T4", or "T4–5" when one window spans several turns: from the first turn after the brakes
+/// go on to the one at minimum speed. `None` without cornering data.
+fn turn_label(corners: &[Corner], w: &DetectedWindow, lap: &ResampledLap) -> Option<String> {
+    let last_bin = (lap.bins - 1) as f64;
+    let apex = w.apex_bin as f64 / last_bin;
+    let last = corners.iter().min_by(|a, b| {
+        // Around the lap: a corner on the line can have its slowest point before it.
+        let d = |c: &Corner| {
+            let d = (c.apex_pct - apex).abs();
+            d.min(1.0 - d)
+        };
+        d(a).total_cmp(&d(b))
+    })?;
+    let brake_bin = (w.start_bin..=w.apex_bin)
+        .find(|&b| lap.brake_pct[b] >= 8.0)
+        .unwrap_or(w.apex_bin);
+    let first = corners
+        .iter()
+        .find(|c| c.apex_pct >= brake_bin as f64 / last_bin)
+        .map_or(last.turn, |c| c.turn.min(last.turn));
+    Some(if first < last.turn {
+        format!("T{first}\u{2013}{}", last.turn)
+    } else {
+        format!("T{}", last.turn)
+    })
+}
+
+/// One label per window. Windows sharing a turn get "T5a", "T5b"; without cornering data they
+/// are numbered in lap order.
+fn turn_labels(corners: &[Corner], windows: &[DetectedWindow], lap: &ResampledLap) -> Vec<String> {
+    let base: Vec<String> = windows
+        .iter()
+        .enumerate()
+        .map(|(i, w)| turn_label(corners, w, lap).unwrap_or_else(|| format!("T{}", i + 1)))
+        .collect();
+    base.iter()
+        .enumerate()
+        .map(|(i, label)| {
+            if base.iter().filter(|l| *l == label).count() < 2 {
+                return label.clone();
+            }
+            let nth = base[..i].iter().filter(|l| *l == label).count() as u8;
+            format!("{label}{}", char::from(b'a' + nth.min(25)))
+        })
+        .collect()
+}
+
 pub fn compute_segments_and_envelope(
     resampled_laps: &BTreeMap<i32, ResampledLap>,
     ref_lap_number: i32,
@@ -568,9 +749,11 @@ pub fn compute_segments_and_envelope(
     let valid_clean: Vec<i32> = clean_lap_numbers
         .iter()
         .copied()
-        .filter(|n| resampled_laps.contains_key(n))
+        .filter(|&n| n != G61_LAP && resampled_laps.contains_key(&n))
         .collect();
-    let windows = detect_corner_windows(ref_lap);
+    let corners = live_corners(ref_lap);
+    let windows = detect_corner_windows(ref_lap, &corners);
+    let labels = turn_labels(&corners, &windows, ref_lap);
     let bins_denom = (ref_lap.bins - 1) as f64;
 
     let segments: Vec<CornerSegment> = windows
@@ -581,6 +764,7 @@ pub fn compute_segments_and_envelope(
                 (ref_lap.elapsed_time[w.end_bin] - ref_lap.elapsed_time[w.start_bin]) as f64;
 
             let mut clean_times = Vec::new();
+            let mut best_other: Option<(i32, f64)> = None;
             let mut clean_losses = Vec::new();
             let mut brake_pts_m = Vec::new();
             let mut apex_speeds = Vec::new();
@@ -593,6 +777,9 @@ pub fn compute_segments_and_envelope(
                 clean_times.push(seg_time);
                 if lap_num != ref_lap_number {
                     clean_losses.push(loss);
+                    if best_other.is_none_or(|(_, t)| seg_time < t) {
+                        best_other = Some((lap_num, seg_time));
+                    }
                 }
 
                 for b in w.start_bin..=w.apex_bin {
@@ -661,13 +848,16 @@ pub fn compute_segments_and_envelope(
             CornerSegment {
                 id: format!("seg-{}", idx + 1),
                 index: idx + 1,
-                label: format!("T{}", idx + 1),
+                label: labels[idx].clone(),
                 start_pct,
                 end_pct,
                 apex_pct,
                 start_meters: (start_pct * track_length_meters).round(),
                 end_meters: (end_pct * track_length_meters).round(),
                 best_time_sec,
+                faster_lap: best_other
+                    .filter(|&(_, t)| t < ref_time_sec)
+                    .map(|(n, _)| n),
                 ref_time_sec,
                 median_loss_sec,
                 max_loss_sec,
@@ -681,12 +871,25 @@ pub fn compute_segments_and_envelope(
         })
         .collect();
 
-    let ref_lap_total = ref_lap.elapsed_time[ref_lap.bins - 1] as f64;
-    let recoverable: f64 = segments
+    // The driver's own best: their fastest lap with their fastest run through every corner,
+    // whichever lap is the reference.
+    let own_best = valid_clean
         .iter()
-        .map(|s| (s.ref_time_sec - s.best_time_sec).max(0.0))
+        .map(|n| &resampled_laps[n])
+        .min_by(|a, b| a.elapsed_time[a.bins - 1].total_cmp(&b.elapsed_time[b.bins - 1]))
+        .unwrap_or(ref_lap);
+    let recoverable: f64 = windows
+        .iter()
+        .map(|w| {
+            let time = |l: &ResampledLap| {
+                f64::from(l.elapsed_time[w.end_bin] - l.elapsed_time[w.start_bin])
+            };
+            let best = valid_clean.iter().map(|n| time(&resampled_laps[n]));
+            time(own_best) - best.fold(time(own_best), f64::min)
+        })
         .sum();
-    let theoretical_best_sec = (ref_lap_total - recoverable).max(0.0);
+    let theoretical_best_sec =
+        (f64::from(own_best.elapsed_time[own_best.bins - 1]) - recoverable).max(0.0);
 
     let envelope = if valid_clean.len() >= 2 {
         let bins = ref_lap.bins;
@@ -709,6 +912,85 @@ pub fn compute_segments_and_envelope(
     };
 
     (segments, envelope, Some(theoretical_best_sec))
+}
+
+/// Lap B against lap A through one corner. Times are B − A in seconds, so positive is lost.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CornerCompare {
+    /// From the window's start to A's minimum-speed point.
+    pub entry_sec: f64,
+    /// From there to the window's end.
+    pub exit_sec: f64,
+    /// From there to the next corner's window (or the finish line).
+    pub straight_sec: f64,
+    /// Positive = B later. `None` when either lap doesn't do it here.
+    pub brake_m: Option<f64>,
+    pub throttle_m: Option<f64>,
+    pub min_speed_kph: f64,
+    /// Seconds with ABS working, A then B, when both laps have the channel.
+    pub abs_sec: Option<(f64, f64)>,
+}
+
+pub fn compare_corner(
+    a: &ResampledLap,
+    b: &ResampledLap,
+    segments: &[CornerSegment],
+    seg: &CornerSegment,
+    track_length_meters: f64,
+) -> CornerCompare {
+    let last = (a.bins - 1) as f64;
+    let bin = |pct: f64| (pct * last).round() as usize;
+    let (start, apex, end) = (bin(seg.start_pct), bin(seg.apex_pct), bin(seg.end_pct));
+    let next = segments
+        .iter()
+        .find(|s| s.index == seg.index + 1)
+        .map_or(a.bins - 1, |s| bin(s.start_pct).max(end));
+    let lost = |from: usize, to: usize| {
+        let t = |l: &ResampledLap| f64::from(l.elapsed_time[to] - l.elapsed_time[from]);
+        t(b) - t(a)
+    };
+    // The slowest point of a lap in this corner.
+    let slowest = |l: &ResampledLap| {
+        (start..=end)
+            .min_by(|&x, &y| l.speed_kph[x].total_cmp(&l.speed_kph[y]))
+            .unwrap_or(apex)
+    };
+    let (slow_a, slow_b) = (slowest(a), slowest(b));
+    // Where the pedal rises through `level`, between bins.
+    let rises = |v: &[f32], from: usize, to: usize, level: f32| {
+        (from.max(1)..=to)
+            .find(|&i| v[i - 1] < level && v[i] >= level)
+            .map(|i| (i - 1) as f64 + f64::from((level - v[i - 1]) / (v[i] - v[i - 1])))
+    };
+    let meters = |a: Option<f64>, b: Option<f64>| Some((b? - a?) / last * track_length_meters);
+    // Braking often starts before the window, at the end of the straight.
+    let from = segments
+        .iter()
+        .find(|s| s.index + 1 == seg.index)
+        .map_or(0, |s| bin(s.end_pct).min(start));
+    let abs = |l: &ResampledLap| {
+        let on = l.abs_active.as_ref()?;
+        let bins = (from + 1..=end).filter(|&i| on[i]);
+        Some(
+            bins.map(|i| f64::from(l.elapsed_time[i] - l.elapsed_time[i - 1]))
+                .sum(),
+        )
+    };
+    CornerCompare {
+        abs_sec: abs(a).zip(abs(b)),
+        entry_sec: lost(start, apex),
+        exit_sec: lost(apex, end),
+        straight_sec: lost(end, next),
+        brake_m: meters(
+            rises(&a.brake_pct, from, slow_a, 12.0),
+            rises(&b.brake_pct, from, slow_b, 12.0),
+        ),
+        throttle_m: meters(
+            rises(&a.throttle_pct, slow_a, end, 55.0),
+            rises(&b.throttle_pct, slow_b, end, 55.0),
+        ),
+        min_speed_kph: f64::from(b.speed_kph[slow_b] - a.speed_kph[slow_a]),
+    }
 }
 
 pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
@@ -747,9 +1029,8 @@ pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
     let mut slice_by_lap = BTreeMap::new();
 
     for slice in slices {
-        let start_dist = ch.lap_dist_pct[slice.start_idx];
-        let end_dist = ch.lap_dist_pct[slice.end_idx];
-        let lap_time_sec = ch.session_time[slice.end_idx] - ch.session_time[slice.start_idx];
+        let lap_time_sec = slice.end_line.unwrap_or(ch.session_time[slice.end_idx])
+            - slice.start_line.unwrap_or(ch.session_time[slice.start_idx]);
 
         let mut max_dist = 0.0f32;
         let mut min_dist = 1.0f32;
@@ -804,8 +1085,8 @@ pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
         }
         // Unfinished lap (DNF): recording began or ended mid-lap away from the pits, e.g. the
         // driver quit to the garage in practice/qualifying, or the lap simply doesn't cover the track.
-        let started_mid_lap = !start_on_pit && start_dist > 0.08 && start_dist < 0.92;
-        let ended_mid_lap = !end_on_pit && end_dist < 0.92 && end_dist > 0.08;
+        let started_mid_lap = slice.start_line.is_none();
+        let ended_mid_lap = slice.end_line.is_none();
         if (started_mid_lap || ended_mid_lap || coverage < 0.90 || lap_time_sec < 15.0) && !towed {
             exclude_reasons.push(LapExcludeReason::Partial);
         }
@@ -860,13 +1141,11 @@ pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
         .to_ascii_lowercase()
         .contains("race")
     {
-        if let Some(first) = laps
-            .iter_mut()
-            .find(|l| !l.exclude_reasons.contains(&LapExcludeReason::Partial))
-        {
-            if !first.exclude_reasons.contains(&LapExcludeReason::Outlap) {
-                first.exclude_reasons.push(LapExcludeReason::Start);
-                first.is_clean = false;
+        // Lap 0 is the pace lap or the way to the grid.
+        for l in laps.iter_mut().filter(|l| (0..=1).contains(&l.lap_number)) {
+            if !l.exclude_reasons.contains(&LapExcludeReason::Partial) {
+                l.exclude_reasons.push(LapExcludeReason::Start);
+                l.is_clean = false;
             }
         }
     }
@@ -885,19 +1164,11 @@ pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
         }
     }
 
-    let clean_lap_numbers: Vec<i32> = laps
+    let clean_lap_count = candidates
         .iter()
-        .filter(|l| l.is_clean && resampled_laps.contains_key(&l.lap_number))
-        .map(|l| l.lap_number)
-        .collect();
-    let fallback_numbers: Vec<i32> = if !clean_lap_numbers.is_empty() {
-        clean_lap_numbers.clone()
-    } else {
-        laps.iter()
-            .filter(|l| resampled_laps.contains_key(&l.lap_number))
-            .map(|l| l.lap_number)
-            .collect()
-    };
+        .filter(|n| laps.iter().any(|l| l.lap_number == **n && l.is_clean))
+        .count();
+    let fallback_numbers = comparable_laps(&laps, &resampled_laps);
 
     let best_lap = fallback_numbers
         .iter()
@@ -982,11 +1253,10 @@ pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
         .collect();
     let lockups = super::lockups::find_lockups(ch, &paced, &resampled_laps);
 
-    let clean_lap_count = clean_lap_numbers.len();
     let excluded_lap_count = laps.len().saturating_sub(clean_lap_count);
     if clean_lap_count == 0 && !laps.is_empty() {
         warnings.push(
-            "No clean complete laps detected; falling back to all resampled laps.".to_string(),
+            "No clean complete laps detected; falling back to all complete laps.".to_string(),
         );
     }
 
