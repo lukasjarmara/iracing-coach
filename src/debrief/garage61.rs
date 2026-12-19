@@ -8,9 +8,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -34,6 +34,7 @@ pub const G61_REDIRECT_ADDR: &str = "127.0.0.1:41661";
 pub const G61_REDIRECT_URI: &str = "http://127.0.0.1:41661/callback";
 const G61_AUTH_URL: &str = "https://garage61.net/app/account/oauth";
 const G61_TOKEN_URL: &str = "https://garage61.net/api/oauth/token";
+const G61_OAUTH_TIMEOUT: Duration = Duration::from_secs(120);
 const DEFAULT_TRACK_LEN_METERS: f64 = 5000.0;
 
 #[derive(Debug, Clone)]
@@ -157,6 +158,29 @@ pub fn parse_oauth_callback_query(request_line: &str) -> HashMap<String, String>
     map
 }
 
+fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> Result<TcpStream, String> {
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("Failed configuring callback listener: {}", e))?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                return Ok(stream);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    return Err("Garage 61 sign-in timed out — please try again.".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(100).min(rem));
+            }
+            Err(e) => return Err(format!("OAuth callback accept failed: {}", e)),
+        }
+    }
+}
+
 /// Runs an OAuth2 Authorization Code + PKCE (S256) login flow against Garage 61.
 /// Opens the user's default browser and listens on `127.0.0.1:41661/callback`.
 pub fn run_g61_oauth_pkce(client_id: &str) -> Result<String, String> {
@@ -192,13 +216,7 @@ pub fn run_g61_oauth_pkce(client_id: &str) -> Result<String, String> {
     webbrowser::open(&auth_url)
         .map_err(|e| format!("Failed to open browser for Garage 61 sign-in: {}", e))?;
 
-    listener
-        .set_nonblocking(false)
-        .map_err(|e| format!("Failed configuring callback listener: {}", e))?;
-
-    let (mut stream, _) = listener
-        .accept()
-        .map_err(|e| format!("OAuth callback accept failed: {}", e))?;
+    let mut stream = accept_with_timeout(&listener, G61_OAUTH_TIMEOUT)?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
 
     let mut req_buf = [0u8; 4096];
@@ -1253,3 +1271,15 @@ pub fn lap_to_g61_csv(lap: &ResampledLap) -> String {
 
 #[allow(dead_code)]
 pub fn _unused_keep_btreemap(_: &BTreeMap<i32, ResampledLap>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_callback_times_out_when_browser_is_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let err = accept_with_timeout(&listener, Duration::from_millis(60)).unwrap_err();
+        assert!(err.contains("timed out"), "{err}");
+    }
+}

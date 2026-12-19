@@ -1,6 +1,6 @@
 [package]
 name = "iracing-coach"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Ultra-lightweight iRacing career pace coach (brake/lift beeps, live overlay, NVIDIA NIM race engineer) with a post-session .ibt / Garage 61 debrief and in-app updates."
@@ -45,6 +45,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Threading",
     "Win32_Media",
     "Win32_Media_Audio",
+    # Where Documents is: SHGetKnownFolderPath, CoTaskMemFree.
+    "Win32_System_Com",
+    "Win32_UI_Shell",
     # Print to the terminal the exe was started from (GUI-subsystem exe).
     "Win32_System_Console",
     # Overlay HWND: FindWindowExW, Get/SetWindowLongPtrW, SetLayeredWindowAttributes,

@@ -1178,8 +1178,10 @@ pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
 
         for i in slice.start_idx..=slice.end_idx {
             let d = ch.lap_dist_pct[i];
-            max_dist = max_dist.max(d);
-            min_dist = min_dist.min(d);
+            if d >= 0.0 {
+                max_dist = max_dist.max(d);
+                min_dist = min_dist.min(d);
+            }
             let spd = ch.speed[i] * 3.6;
             max_speed = max_speed.max(spd);
             min_speed = min_speed.min(spd);
@@ -1203,7 +1205,7 @@ pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
             }
         }
 
-        let coverage = max_dist - min_dist;
+        let coverage = (max_dist - min_dist).max(0.0);
         let mut exclude_reasons = Vec::new();
         let start_on_pit = ch.on_pit_road[slice.start_idx] != 0;
         let end_on_pit = ch.on_pit_road[slice.end_idx] != 0;
@@ -1690,5 +1692,21 @@ mod tests {
         brake[55..80].fill(24.0); // the corner's braking, on before its window opens at 60
         assert_eq!(brake_point(&brake, 10, 60, 90), Some(54.5));
         assert_eq!(brake_point(&brake, 10, 40, 90), Some(54.5));
+    }
+
+    #[test]
+    fn garage_lap_with_negative_dist_is_not_resampled() {
+        let mut p = parse_ibt_bytes(&generate_sample_ibt_bytes(3)).unwrap();
+        // Make lap 1 spend >= 10 s in the garage / towed with minimal real distance.
+        for i in 0..p.channels.sample_count {
+            if p.channels.lap[i] == 1 {
+                p.channels.lap_dist_pct[i] = if i % 2 == 0 { -1.0 } else { 0.05 };
+            }
+        }
+        let a = super::analyze_ibt(&p);
+        assert!(
+            !a.resampled_laps.contains_key(&1),
+            "lap with -1.0 dist and 0.0 coverage must not be resampled"
+        );
     }
 }
