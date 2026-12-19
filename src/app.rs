@@ -2,10 +2,11 @@
 //! top bar. Minimized, it draws nothing; only the coach process does any work.
 
 use crate::config::Config;
-use crate::debrief::ui::{StintDebriefApp, BRAKE_RED, GAIN_GREEN, INK_COLOR, INK_MUTED};
+use crate::debrief::ui::StintDebriefApp;
 use crate::supervisor::{CoachState, Supervisor};
+use crate::theme::{self, BRAKE_RED, GAIN_GREEN, INK_MUTED};
 use crate::update::{self, Release};
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -100,6 +101,13 @@ fn apply_settings(debrief: &mut StintDebriefApp, config: &Path) {
     debrief.set_overlay_cache(base.join(cfg.cache_dir));
 }
 
+fn save_token(config: &Path, token: &str) -> anyhow::Result<()> {
+    Config::edit_file(config, true, |fields| {
+        fields.insert("garage61_token".into(), token.into());
+        Ok(())
+    })
+}
+
 impl Shell {
     fn update_state(&self) -> UpdateState {
         self.update
@@ -136,14 +144,8 @@ impl Shell {
         }
         match self.update_state() {
             UpdateState::Available(release) => {
-                let button = egui::Button::new(
-                    RichText::new(format!("Update to {}", release.tag))
-                        .strong()
-                        .color(Color32::BLACK),
-                )
-                .fill(GAIN_GREEN);
                 if ui
-                    .add(button)
+                    .button(format!("Update to {}", release.tag))
                     .on_hover_text("Downloads the new version and restarts the app and the coach")
                     .clicked()
                 {
@@ -184,13 +186,16 @@ impl Shell {
             CoachState::Exited(_) | CoachState::NeedsSetup => BRAKE_RED,
             CoachState::WaitingForSim | CoachState::Elsewhere | CoachState::Off => INK_MUTED,
         };
-        ui.menu_button(RichText::new(state.label()).color(INK_COLOR), |ui| {
+        ui.menu_button(format!("{} ⏷", state.label()), |ui| {
             if let CoachState::Exited(why) = &state {
                 ui.label(RichText::new(why).color(INK_MUTED));
                 ui.separator();
             }
             let mut on = self.coach.enabled();
-            if ui.checkbox(&mut on, "Run with iRacing").changed() {
+            if ui
+                .add(theme::checkbox(&mut on, "Run with iRacing"))
+                .changed()
+            {
                 self.coach.set_enabled(on);
             }
             if matches!(state, CoachState::Running | CoachState::Exited(_))
@@ -207,7 +212,7 @@ impl Shell {
         // Right-to-left layout: the dot lands left of the status.
         let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
         ui.painter().circle_filled(dot_rect.center(), 4.0, dot);
-        ui.separator();
+        ui.add_space(8.0);
     }
 }
 
@@ -250,6 +255,14 @@ impl eframe::App for MainApp {
         }
         self.debrief
             .render_ui_with(ctx, &mut |ui: &mut egui::Ui| shell.app_bar(ui));
+        if let Some(token) = self.debrief.take_g61_token_to_save() {
+            match save_token(shell.coach.config_path(), &token) {
+                Ok(()) => shell.coach.use_new_settings(),
+                Err(e) => self
+                    .debrief
+                    .show_error(format!("Could not save the Garage 61 token: {e:#}")),
+            }
+        }
         if self.debrief.take_overlay_changed() && shell.coach.state() == CoachState::Running {
             shell.coach.restart();
         }

@@ -209,6 +209,11 @@ pub fn candidate_order(len: usize, rank: usize) -> Vec<usize> {
     (start..len).chain((0..start).rev()).collect()
 }
 
+/// False for a token that can't go into a header: ureq's error would quote it in full.
+pub fn token_is_sendable(token: &str) -> bool {
+    token.bytes().all(|b| b.is_ascii_graphic())
+}
+
 /// Read at most `cap` bytes; error (instead of silently truncating) when there is more.
 pub fn read_capped<R: Read>(reader: R, cap: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -314,6 +319,11 @@ impl Garage61Client {
         let remaining = self.with_rate_limit(|window| remaining_wait(*window, Instant::now()));
         if !remaining.is_zero() {
             return Err(anyhow!(RateLimited(remaining)));
+        }
+        if !token_is_sendable(&self.token) {
+            return Err(anyhow!(
+                "the Garage 61 token has a character that can't be in a token"
+            ));
         }
         let url = format!("{}{path}", self.api_base);
         let mut req = self

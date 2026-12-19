@@ -12,4 +12,5 @@ pub mod nim;
 pub mod overlay;
 pub mod supervisor;
 pub mod telemetry;
+pub mod theme;
 pub mod update;

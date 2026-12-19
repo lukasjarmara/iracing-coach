@@ -1,5 +1,6 @@
 //! Post-session debrief: `.ibt` and Garage 61 lap analysis with its own window.
 
+mod charts;
 pub mod garage61;
 pub mod ibt;
 pub mod overlay_lap;
@@ -148,15 +149,12 @@ pub fn print_cli_debrief(args: &[String]) -> Result<(), String> {
             s.apex_speed_spread_kph,
         );
     }
-    println!();
-    match &d.lockups {
-        Err(why) => println!("Lockups not checked: {why}"),
-        Ok(found) if found.is_empty() => println!("No lockups with clear time loss"),
-        Ok(found) => {
-            for l in found {
-                println!("{}", ui::lockup_text(l, &d.segments));
-            }
-        }
+    let lockups = d.lockups.as_deref().unwrap_or(&[]);
+    if !lockups.is_empty() {
+        println!();
+    }
+    for l in lockups {
+        println!("{}", ui::lockup_text(l, &d.segments));
     }
     Ok(())
 }
@@ -358,19 +356,7 @@ mod tests {
         assert!(debrief.resampled_laps.contains_key(&G61_LAP));
         assert_eq!(debrief.default_ref_lap, Some(G61_LAP));
 
-        // OAuth PKCE S256 & /laps JSON parser
-        use crate::debrief::garage61::{
-            parse_g61_laps_json, parse_oauth_callback_query, pkce_challenge_s256,
-        };
-        // RFC 7636 Appendix B test vector
-        assert_eq!(
-            pkce_challenge_s256("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"),
-            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
-        );
-        let q = parse_oauth_callback_query("GET /callback?code=abc123&state=xyz HTTP/1.1");
-        assert_eq!(q.get("code").map(String::as_str), Some("abc123"));
-        assert_eq!(q.get("state").map(String::as_str), Some("xyz"));
-
+        use crate::debrief::garage61::parse_g61_laps_json;
         let sample_json = r#"{"items":[{"id":"01LAP","lapTime":133.133,"lapNumber":3,"clean":true,"car":{"name":"Porsche 911 GT3 R (992)"},"track":{"name":"Circuit de Spa-Francorchamps","variant":"Grand Prix Pits"},"startTime":"2026-12-14T20:00:00Z"}],"total":1}"#;
         let listed = parse_g61_laps_json(sample_json).unwrap();
         assert_eq!(listed.len(), 1);

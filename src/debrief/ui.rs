@@ -3,12 +3,11 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
 use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke, Vec2};
-use egui_plot::{HLine, Line, Plot, PlotBounds, PlotPoint, PlotPoints, Points, Polygon};
 
+use crate::debrief::charts::{self, plot_turn_labels, Charts, DRAG_ZOOM_REQ, Y};
 use crate::debrief::garage61::{
-    analyze_g61_csv_laps, extract_lap_id, fetch_g61_lap_csv, g61_client_id, lap_is_from_car,
-    list_g61_fast_laps, list_g61_laps, overlay_g61_reference_lap, parse_g61_csv_files,
-    run_g61_oauth_pkce, G61LapSummary,
+    analyze_g61_csv_laps, check_g61_token, fetch_g61_lap_csv, lap_is_from_car, list_g61_fast_laps,
+    list_g61_laps, overlay_g61_reference_lap, parse_g61_csv_files, G61LapSummary, G61_TOKEN_PAGE,
 };
 use crate::debrief::ibt::analyzer::{
     analyze_ibt, analyze_sessions, comparable_laps, compare_corner, compute_segments_and_envelope,
@@ -25,18 +24,7 @@ use crate::debrief::ibt::{format_bytes, format_delta, format_lap_time};
 use crate::debrief::overlay_lap;
 use crate::debrief::watcher::IbtFolderWatcher;
 use crate::engine::{load_turns, save_turns};
-
-pub(crate) const BG_COLOR: Color32 = Color32::from_rgb(0x0D, 0x10, 0x13);
-pub(crate) const SURFACE_COLOR: Color32 = Color32::from_rgb(0x14, 0x19, 0x1E);
-const SUBTLE_COLOR: Color32 = Color32::from_rgb(0x1B, 0x21, 0x27);
-pub(crate) const BORDER_COLOR: Color32 = Color32::from_rgb(0x28, 0x31, 0x3A);
-pub(crate) const INK_COLOR: Color32 = Color32::from_rgb(0xEB, 0xF0, 0xF4);
-pub(crate) const INK_MUTED: Color32 = Color32::from_rgb(0x8E, 0x99, 0xA4);
-pub(crate) const REF_BLUE: Color32 = Color32::from_rgb(0x4E, 0x8B, 0xFF);
-pub(crate) const COMP_ORANGE: Color32 = Color32::from_rgb(0xFF, 0x7A, 0x3D);
-pub(crate) const GAIN_GREEN: Color32 = Color32::from_rgb(0x2B, 0xD4, 0x94);
-pub(crate) const BRAKE_RED: Color32 = Color32::from_rgb(0xF0, 0x4E, 0x5A);
-const ABS_AMBER: Color32 = Color32::from_rgb(0xFF, 0xC8, 0x3D);
+use crate::theme::{self, *};
 
 struct LoadedSession {
     analysis: DebriefAnalysis,
@@ -58,7 +46,7 @@ enum LoadResult {
         conditions: Conditions,
         other_car: bool,
     },
-    G61OAuthToken(String),
+    G61Connected(String),
     G61LapList(Vec<G61LapSummary>),
     G61FastLaps(Vec<G61LapSummary>),
     Err(String),
@@ -91,6 +79,34 @@ struct ChartSelection {
     rotation: bool,
     line: bool,
     gap: bool,
+}
+
+impl ChartSelection {
+    /// How many charts are on and how high their plots are together, at scale 1.
+    fn heights(&self) -> (f32, f32) {
+        let pedals = if self.pedals_combined {
+            [112.0, 0.0]
+        } else {
+            [80.0, 80.0]
+        };
+        [
+            (self.gap, 86.0),
+            (self.speed, 112.0),
+            (self.pedals, pedals[0]),
+            (self.pedals && pedals[1] > 0.0, pedals[1]),
+            (self.steering, 104.0),
+            (self.steer_force, 104.0),
+            (self.gear, 78.0),
+            (self.balance, 90.0),
+            (self.yaw_rate, 86.0),
+            (self.lat_g, 86.0),
+            (self.rotation, 86.0),
+            (self.line, 86.0),
+        ]
+        .into_iter()
+        .filter(|(on, _)| *on)
+        .fold((0.0, 0.0), |(n, sum), (_, h)| (n + 1.0, sum + h))
+    }
 }
 
 impl Default for ChartSelection {
@@ -127,7 +143,13 @@ pub struct StintDebriefApp {
 
     active_segment_id: Option<String>,
     pending_x_bounds: Option<[f64; 2]>,
-    show_envelope: bool,
+    /// The stretch of track (m) the charts show.
+    zoomed: [f64; 2],
+    /// Earlier zoom levels with the corner open then, for the mouse's back button. The first
+    /// is the full lap and stays.
+    zoom_history: Vec<([f64; 2], Option<String>)>,
+    /// When the wheel last zoomed (s): one turn of it is one zoom level, not one per frame.
+    wheel_zoomed_at: f64,
     sort_mode: SortMode,
     track_trace: TrackTraceMode,
     charts: ChartSelection,
@@ -137,11 +159,14 @@ pub struct StintDebriefApp {
     playback_speed: f32,
     race_minutes: u32,
 
-    show_g61_panel: bool,
-    g61_lap_input: String,
+    g61_open: bool,
     g61_token: String,
     /// The token last taken from the settings file.
     settings_token: String,
+    /// What is typed in the panel's token field.
+    g61_token_input: String,
+    /// A token entered here, for the app to save to the settings.
+    g61_token_to_save: Option<String>,
     g61_laps: Vec<G61LapSummary>,
     g61_fast_laps: Vec<G61LapSummary>,
 
@@ -169,7 +194,7 @@ impl StintDebriefApp {
     }
 
     pub fn new_headless(ctx: &egui::Context) -> Self {
-        apply_pitwall_theme(ctx);
+        theme::apply(ctx);
 
         let watcher = IbtFolderWatcher::default_iracing_telemetry_dir()
             .and_then(|dir| IbtFolderWatcher::start(dir, ctx.clone()).ok());
@@ -187,7 +212,9 @@ impl StintDebriefApp {
             cached_theo_best: None,
             active_segment_id: None,
             pending_x_bounds: None,
-            show_envelope: true,
+            zoomed: [0.0, f64::MAX],
+            zoom_history: Vec::new(),
+            wheel_zoomed_at: f64::NEG_INFINITY,
             sort_mode: SortMode::BiggestLoss,
             track_trace: TrackTraceMode::Pedals,
             charts: ChartSelection::default(),
@@ -195,10 +222,11 @@ impl StintDebriefApp {
             playing: false,
             playback_speed: 1.0,
             race_minutes: 45,
-            show_g61_panel: false,
-            g61_lap_input: String::new(),
+            g61_open: false,
             g61_token: std::env::var("GARAGE61_TOKEN").unwrap_or_default(),
             settings_token: String::new(),
+            g61_token_input: String::new(),
+            g61_token_to_save: None,
             g61_laps: Vec::new(),
             g61_fast_laps: Vec::new(),
             overlay_cache: None,
@@ -237,12 +265,101 @@ impl StintDebriefApp {
         });
     }
 
-    fn throttle_color(&self) -> Color32 {
-        GAIN_GREEN
-    }
-
-    fn brake_color(&self) -> Color32 {
-        BRAKE_RED
+    fn draw_charts(
+        &self,
+        ui: &mut egui::Ui,
+        c: &mut Charts,
+        gap_from: Option<(f64, String)>,
+        analysis: &DebriefAnalysis,
+    ) {
+        let show = &self.charts;
+        if show.gap {
+            if let Some(b) = c.b {
+                let mut gap: Vec<f32> = std::iter::zip(&b.elapsed_time, &c.a.elapsed_time)
+                    .map(|(b, a)| b - a)
+                    .collect();
+                let mut title = "Gap (s), above 0: B is behind".to_string();
+                // With a corner open the gap starts from zero there.
+                if let Some((pct, turn)) = gap_from.filter(|_| !gap.is_empty()) {
+                    let zero = gap[(pct * (gap.len() - 1) as f64).round() as usize];
+                    gap.iter_mut().for_each(|g| *g -= zero);
+                    title = format!("Gap from {turn} (s), above 0: B is slower");
+                }
+                c.difference(ui, "p_gap", &title, 3, "s", 0.1, &gap);
+            }
+        }
+        if show.speed {
+            c.speed(ui, self.cached_envelope.as_ref(), compared_laps(analysis));
+        }
+        if show.pedals {
+            if show.pedals_combined {
+                c.pedals(ui, "Throttle / brake (%)", true, true);
+            } else {
+                c.pedals(ui, "Throttle (%)", true, false);
+                c.pedals(ui, "Brake (%)", false, true);
+            }
+        }
+        if show.steering {
+            let y = Y::AroundZero(45.0);
+            c.channel(ui, "p_steer", "Steering (°)", 104.0, 0, y, None, |l| {
+                &l.steering_deg
+            });
+        }
+        if show.steer_force {
+            let max = f64::from(analysis.meta.max_ffb_nm);
+            let (title, limit) = if analysis.meta.steer_force_estimated {
+                ("Steering force (N·m), estimated".to_string(), None)
+            } else {
+                (
+                    format!("Steering force (N·m), dashed: max force {max:.0}"),
+                    Some(max),
+                )
+            };
+            let y = Y::AroundZero(10.0);
+            c.channel(ui, "p_force", &title, 104.0, 1, y, limit, |l| {
+                &l.steer_force_nm
+            });
+        }
+        if show.gear {
+            c.gear(ui);
+        }
+        if show.balance && (has_balance(Some(c.a)) || has_balance(c.b)) {
+            let title = "Balance (°), + oversteer, − understeer";
+            let y = Y::AroundZero(15.0);
+            c.channel(ui, "p_balance", title, 90.0, 0, y, None, |l| {
+                l.balance_deg.as_deref().unwrap_or(&[])
+            });
+        }
+        if show.yaw_rate {
+            let y = Y::AroundZero(20.0);
+            c.channel(ui, "p_yaw", "Yaw rate (°/s)", 86.0, 0, y, None, |l| {
+                &l.yaw_rate_deg_s
+            });
+        }
+        if show.lat_g {
+            let y = Y::AroundZero(1.0);
+            c.channel(ui, "p_latg", "Lateral g", 86.0, 2, y, None, |l| &l.lat_g);
+        }
+        if show.rotation {
+            let y = Y::AroundZero(45.0);
+            c.channel(
+                ui,
+                "p_rotation",
+                "Rotation (°/s²)",
+                86.0,
+                0,
+                y,
+                None,
+                |l| &l.rotation_deg_s2,
+            );
+        }
+        if show.line {
+            if let Some(off) = c.b.and_then(|b| line_offset(c.a, b)) {
+                let off: Vec<f32> = off.iter().map(|m| *m as f32).collect();
+                let title = "Line (m), above 0: B is left of A";
+                c.difference(ui, "p_line", title, 1, "m", 1.0, &off);
+            }
+        }
     }
 
     fn spawn_load_file(&mut self, path: PathBuf, ctx: egui::Context) {
@@ -272,7 +389,7 @@ impl StintDebriefApp {
                         session_idx: 0,
                         g61_other_car: false,
                     }),
-                    Err(msg) => LoadResult::Err(msg),
+                    Err(msg) => LoadResult::Err(format!("{file_name}: {msg}")),
                 }
             } else {
                 match parse_ibt_file(&path) {
@@ -292,7 +409,7 @@ impl StintDebriefApp {
                             g61_other_car: false,
                         })
                     }
-                    Err(msg) => LoadResult::Err(msg),
+                    Err(msg) => LoadResult::Err(format!("{file_name}: {msg}")),
                 }
             };
             let _ = tx.send(res);
@@ -354,21 +471,14 @@ impl StintDebriefApp {
         });
     }
 
-    fn spawn_fetch_g61_api(
-        &mut self,
-        lap_override: Option<String>,
-        overlay: bool,
-        ctx: egui::Context,
-    ) {
-        let lap_input = lap_override.unwrap_or_else(|| self.g61_lap_input.clone());
+    fn spawn_fetch_g61_api(&mut self, lap_id: String, overlay: bool, ctx: egui::Context) {
         let token = self.g61_token.clone();
         // The CSV itself has neither.
-        let lap_id = extract_lap_id(&lap_input).ok();
         let listed = self
             .g61_laps
             .iter()
             .chain(&self.g61_fast_laps)
-            .find(|l| Some(&l.id) == lap_id.as_ref());
+            .find(|l| l.id == lap_id);
         let conditions = listed.map_or((None, None), |l| (l.track_temp_c, l.fuel_liters));
         let g61_car = listed.map(|l| l.car_id).filter(|id| *id > 0);
         let combo = self.session.as_ref().and_then(|s| s.analysis.meta.combo);
@@ -378,7 +488,7 @@ impl StintDebriefApp {
         self.pending_rx = Some(rx);
 
         thread::spawn(move || {
-            let res = match fetch_g61_lap_csv(&lap_input, &token) {
+            let res = match fetch_g61_lap_csv(&lap_id, &token) {
                 Ok((lap_id, csv)) => {
                     if overlay {
                         let other_car = combo.is_some_and(|(car, _)| {
@@ -417,16 +527,16 @@ impl StintDebriefApp {
         });
     }
 
-    fn spawn_g61_oauth_login(&mut self, ctx: egui::Context) {
-        let cid = g61_client_id();
+    fn spawn_g61_connect(&mut self, ctx: egui::Context) {
+        let token = self.g61_token_input.trim().to_string();
         self.loading = true;
         self.error = None;
         let (tx, rx) = mpsc::channel();
         self.pending_rx = Some(rx);
 
         thread::spawn(move || {
-            let res = match run_g61_oauth_pkce(&cid) {
-                Ok(token) => LoadResult::G61OAuthToken(token),
+            let res = match check_g61_token(&token) {
+                Ok(()) => LoadResult::G61Connected(token),
                 Err(msg) => LoadResult::Err(msg),
             };
             let _ = tx.send(res);
@@ -436,6 +546,8 @@ impl StintDebriefApp {
 
     fn spawn_list_g61_laps(&mut self, ctx: egui::Context) {
         let token = self.g61_token.clone();
+        // If this fails, the old list may be another account's.
+        self.g61_laps.clear();
         self.loading = true;
         self.error = None;
         let (tx, rx) = mpsc::channel();
@@ -509,7 +621,10 @@ impl StintDebriefApp {
         self.cached_envelope = loaded.analysis.envelope.clone();
         self.cached_theo_best = loaded.analysis.theoretical_best_sec;
         self.active_segment_id = None;
-        self.pending_x_bounds = Some([0.0, loaded.analysis.meta.track_length_meters]);
+        self.zoomed = [0.0, loaded.analysis.meta.track_length_meters];
+        self.zoom_history = vec![(self.zoomed, None)];
+        self.wheel_zoomed_at = f64::NEG_INFINITY;
+        self.pending_x_bounds = Some(self.zoomed);
         self.cursor_meters = Some(loaded.analysis.meta.track_length_meters * 0.055);
         self.playing = false;
         self.session = Some(loaded);
@@ -534,8 +649,11 @@ impl StintDebriefApp {
     }
 
     fn overlay_combo(&self) -> Option<(&std::path::Path, (i32, i32))> {
-        let combo = self.session.as_ref()?.analysis.meta.combo?;
-        Some((self.overlay_cache.as_deref()?, combo))
+        self.overlay_combo_of(self.session.as_ref()?)
+    }
+
+    fn overlay_combo_of(&self, session: &LoadedSession) -> Option<(&std::path::Path, (i32, i32))> {
+        Some((self.overlay_cache.as_deref()?, session.analysis.meta.combo?))
     }
 
     fn refresh_overlay_choice(&mut self) {
@@ -603,9 +721,9 @@ impl StintDebriefApp {
             &session.analysis.turns,
             session.analysis.meta.track_length_meters,
         );
-        self.cached_segments = segs;
         self.cached_envelope = env;
         self.cached_theo_best = theo;
+        self.replace_segments(segs);
     }
 
     fn poll_background(&mut self, ctx: &egui::Context) {
@@ -626,7 +744,10 @@ impl StintDebriefApp {
                 self.loading = false;
                 self.pending_rx = None;
                 match result {
-                    LoadResult::Ok(loaded) => self.apply_loaded(loaded),
+                    LoadResult::Ok(loaded) => {
+                        self.apply_loaded(loaded);
+                        self.g61_open = false;
+                    }
                     LoadResult::OverlayG61Csv {
                         label,
                         csv,
@@ -661,10 +782,11 @@ impl StintDebriefApp {
                                             .or(session.analysis.default_comp_lap);
                                     }
                                     self.ref_lap = Some(ref_num);
-                                    self.cached_segments = session.analysis.segments.clone();
+                                    let segments = session.analysis.segments.clone();
                                     self.cached_envelope = session.analysis.envelope.clone();
                                     self.cached_theo_best = session.analysis.theoretical_best_sec;
-                                    self.show_g61_panel = false;
+                                    self.g61_open = false;
+                                    self.replace_segments(segments);
                                 }
                                 Err(msg) => {
                                     self.error = Some(format!("{} overlay failed: {}", label, msg));
@@ -672,8 +794,14 @@ impl StintDebriefApp {
                             }
                         }
                     }
-                    LoadResult::G61OAuthToken(token) => {
-                        self.g61_token = token;
+                    LoadResult::G61Connected(token) => {
+                        self.g61_token_input.clear();
+                        // Settings may have given a newer one meanwhile.
+                        if self.g61_token.trim().is_empty() {
+                            self.g61_token = token.clone();
+                            self.settings_token = token.clone();
+                            self.g61_token_to_save = Some(token);
+                        }
                         self.spawn_list_g61_laps(ctx.clone());
                     }
                     LoadResult::G61LapList(laps) => {
@@ -687,7 +815,8 @@ impl StintDebriefApp {
             }
         }
 
-        if !self.loading {
+        // A new recording waits until the Garage 61 popup is closed.
+        if !self.loading && !self.g61_open {
             if let Some(ref watcher) = self.watcher {
                 if let Some(path) = watcher.try_recv_ready() {
                     self.spawn_load_file(path, ctx.clone());
@@ -730,8 +859,16 @@ impl StintDebriefApp {
         self.render_ui_with(ctx, &mut |_| {});
     }
 
-    /// Uses the Garage 61 token from the settings, unless `GARAGE61_TOKEN`, a login or the
-    /// token field gave another one.
+    /// A token that was entered here and accepted by Garage 61, once.
+    pub fn take_g61_token_to_save(&mut self) -> Option<String> {
+        self.g61_token_to_save.take()
+    }
+
+    pub fn show_error(&mut self, message: String) {
+        self.error = Some(message);
+    }
+
+    /// Uses the Garage 61 token from the settings, unless `GARAGE61_TOKEN` gave another one.
     pub fn set_settings_token(&mut self, token: &str) {
         let token = token.trim();
         if self.g61_token.trim().is_empty() || self.g61_token == self.settings_token {
@@ -751,1931 +888,1253 @@ impl StintDebriefApp {
         self.advance_playback(ctx);
 
         // Spacebar toggles playback when not typing in an input
-        if self.session.is_some()
+        let charts_in_reach = self.session.is_some() && !self.g61_open;
+        if charts_in_reach
             && !ctx.wants_keyboard_input()
             && ctx.input(|i| i.key_pressed(egui::Key::Space))
         {
             self.playing = !self.playing;
         }
 
+        if charts_in_reach && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1)) {
+            self.zoom_back();
+            charts::cancel_drag_zoom(ctx);
+        }
+
         // Drag-and-drop .ibt or Garage 61 .csv
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .filter_map(|f| f.path.clone())
-                .collect()
-        });
-        if let Some(path) = dropped.into_iter().next() {
+        let dropped = ctx.input(|i| i.raw.dropped_files.iter().find_map(|f| f.path.clone()));
+        if let Some(path) = dropped.filter(|_| !self.loading) {
             self.spawn_load_file(path, ctx.clone());
         }
 
-        // Top bar
+        self.top_bar(ctx, app_bar);
+        if self.g61_open {
+            // It shows the errors itself: the bar would be out of reach behind it.
+            self.garage61_popup(ctx);
+        } else {
+            self.error_bar(ctx);
+        }
+
+        // Taken out while drawing, so the panels can change the rest of `self`.
+        let Some(session) = self.session.take() else {
+            self.start_screen(ctx);
+            return;
+        };
+        let mut asked = Asked::default();
+        let analysis = &session.analysis;
+        if let Some(a) = self.ref_lap.and_then(|n| analysis.resampled_laps.get(&n)) {
+            self.sidebar(ctx, &session, a, &mut asked);
+            self.workspace(ctx, analysis, a);
+        } else {
+            self.no_lap_screen(ctx);
+        }
+        self.session = Some(session);
+
+        if let Some(action) = asked.overlay {
+            self.apply_overlay_action(action);
+        }
+        if let Some(a) = asked.lap_a {
+            self.recompute_for_ref_lap(a);
+        }
+    }
+
+    /// Undoes the last zoom, down to the full lap.
+    fn zoom_back(&mut self) {
+        let last = match self.zoom_history.len() {
+            0 | 1 => self.zoom_history.first().cloned(),
+            _ => self.zoom_history.pop(),
+        };
+        if let Some((range, corner)) = last {
+            self.zoomed = range;
+            self.pending_x_bounds = Some(range);
+            self.active_segment_id = corner;
+        }
+        self.wheel_zoomed_at = f64::NEG_INFINITY;
+    }
+
+    /// Another lap A can split the lap into other corners under the same ids, so the open corner
+    /// and the remembered ones are found again by name.
+    fn replace_segments(&mut self, segments: Vec<CornerSegment>) {
+        let old = std::mem::replace(&mut self.cached_segments, segments);
+        let new = &self.cached_segments;
+        let remembered = self.zoom_history.iter_mut().map(|(_, corner)| corner);
+        for corner in remembered.chain([&mut self.active_segment_id]) {
+            *corner = corner.take().and_then(|id| {
+                let was = old.iter().find(|s| s.id == id)?;
+                Some(new.iter().find(|s| s.label == was.label)?.id.clone())
+            });
+        }
+    }
+
+    fn remember_zoom(&mut self) {
+        self.zoom_history
+            .push((self.zoomed, self.active_segment_id.clone()));
+    }
+
+    /// The full lap is where going back ends, however it was reached.
+    fn forget_zooms_at_full_lap(&mut self, range: [f64; 2]) {
+        if matches!(self.zoom_history.first(), Some((full, _)) if !differs(*full, range, 0.5)) {
+            self.zoom_history.truncate(1);
+        }
+    }
+
+    fn zoom_to(&mut self, range: [f64; 2]) {
+        let [from, to] = self.zoomed;
+        if differs(self.zoomed, range, 0.5) {
+            self.remember_zoom();
+        }
+        self.forget_zooms_at_full_lap(range);
+        // Zooming in further on an open corner keeps it open.
+        let narrower = range[1] - range[0] < (to - from) * 0.999;
+        let closer = narrower && range[0] >= from && range[1] <= to;
+        if !closer {
+            self.active_segment_id = None;
+        }
+        self.zoomed = range;
+        self.pending_x_bounds = Some(range);
+        self.wheel_zoomed_at = f64::NEG_INFINITY;
+    }
+
+    fn pick_recording(&mut self, ctx: &egui::Context) {
+        if let Some(path) = rfd::FileDialog::new()
+            .add_filter("Telemetry (.ibt, Garage 61 .csv)", &["ibt", "csv"])
+            .pick_file()
+        {
+            self.spawn_load_file(path, ctx.clone());
+        }
+    }
+
+    fn pick_watch_folder(&mut self, ctx: &egui::Context) {
+        if let Some(dir) = rfd::FileDialog::new().pick_folder() {
+            match IbtFolderWatcher::start(dir, ctx.clone()) {
+                Ok(w) => self.watcher = Some(w),
+                Err(e) => self.error = Some(e),
+            }
+        }
+    }
+
+    fn top_bar(&mut self, ctx: &egui::Context, app_bar: &mut dyn FnMut(&mut egui::Ui)) {
+        let frame = bar_frame(SURFACE_COLOR);
         egui::TopBottomPanel::top("topbar")
-            .frame(
-                egui::Frame::new()
-                    .fill(SURFACE_COLOR)
-                    .inner_margin(egui::Margin::symmetric(16, 10))
-                    .stroke(Stroke::new(1.0, BORDER_COLOR)),
-            )
+            .frame(frame)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("iRacing Coach")
-                            .font(FontId::proportional(17.0))
-                            .strong()
-                            .color(INK_COLOR),
-                    );
-
-                    let mut switch_session: Option<usize> = None;
-                    let mut file_label: Option<String> = None;
-                    if let Some(ref session) = self.session {
-                        ui.separator();
-                        if session.sessions.len() > 1 {
-                            for (i, a) in session.sessions.iter().enumerate() {
-                                if ui
-                                    .selectable_label(
-                                        i == session.session_idx,
-                                        format!("{} · {}", a.meta.session_type, a.clean_lap_count),
-                                    )
-                                    .on_hover_text(format!(
-                                        "{} laps, {} clean",
-                                        a.laps.len(),
-                                        a.clean_lap_count
-                                    ))
-                                    .clicked()
-                                {
-                                    switch_session = Some(i);
-                                }
-                            }
-                            ui.separator();
-                        }
-                        ui.label(
-                            RichText::new(&session.analysis.meta.track_name)
-                                .strong()
-                                .color(INK_COLOR),
-                        );
-                        ui.label(RichText::new("/").color(BORDER_COLOR));
-                        ui.label(RichText::new(&session.analysis.meta.car_name).color(INK_MUTED));
-                        file_label = Some(format!(
-                            "{} ({})",
-                            session.file_name,
-                            format_bytes(session.byte_len)
-                        ));
-                    }
-                    if let Some(i) = switch_session {
-                        self.switch_session(i);
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        app_bar(ui);
-                        if ui
-                            .add_enabled(!self.loading, egui::Button::new("Load sample"))
-                            .clicked()
-                        {
-                            self.spawn_load_sample(ctx.clone());
-                        }
-
-                        let watch_label = if self.watcher.is_some() {
-                            "Watching folder"
-                        } else {
-                            "Watch folder"
-                        };
-                        if ui.button(watch_label).clicked() {
-                            if self.watcher.is_some() {
-                                self.watcher = None;
-                            } else if let Some(dir) = rfd::FileDialog::new().pick_folder() {
-                                match IbtFolderWatcher::start(dir, ctx.clone()) {
-                                    Ok(w) => self.watcher = Some(w),
-                                    Err(e) => self.error = Some(e),
-                                }
-                            }
-                        }
-
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.set_height(28.0);
+                    theme::quiet_buttons(ui);
+                    app_bar(ui);
+                    // Without a recording the start screen has these.
+                    if self.session.is_some() {
                         if ui
                             .add_enabled(!self.loading, egui::Button::new("Garage 61"))
                             .clicked()
                         {
-                            self.show_g61_panel = !self.show_g61_panel;
+                            self.open_g61(ctx);
                         }
-
-                        if ui
-                            .add_enabled(!self.loading, egui::Button::new("Open .ibt / .csv"))
-                            .clicked()
-                        {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("Telemetry (.ibt, Garage 61 .csv)", &["ibt", "csv"])
-                                .pick_file()
-                            {
-                                self.spawn_load_file(path, ctx.clone());
-                            }
+                        ui.add_enabled_ui(!self.loading, |ui| {
+                            ui.menu_button("Open ⏷", |ui| self.open_menu(ui));
+                        });
+                        if self.loading {
+                            ui.spinner();
                         }
-                        // The file name gets the room that is left.
-                        if let Some(text) = file_label {
-                            ui.with_layout(
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    let text =
-                                        RichText::new(text).monospace().size(11.5).color(INK_MUTED);
-                                    ui.add(egui::Label::new(text).truncate());
-                                },
-                            );
-                        }
+                    }
+                    // What is open gets the room that is left.
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        self.open_recording_label(ui);
                     });
                 });
             });
+    }
 
-        // Garage 61 slide-down panel
-        if self.show_g61_panel {
-            egui::TopBottomPanel::top("g61_panel")
-                .frame(
-                    egui::Frame::new()
-                        .fill(SUBTLE_COLOR)
-                        .inner_margin(egui::Margin::symmetric(16, 10))
-                        .stroke(Stroke::new(1.0, BORDER_COLOR)),
-                )
-                .show(ctx, |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(RichText::new("Garage 61").strong().color(INK_COLOR));
-                        if ui
-                            .add_enabled(!self.loading, egui::Button::new("Sign in with Garage 61"))
-                            .clicked()
-                        {
-                            self.spawn_g61_oauth_login(ctx.clone());
-                        }
-                        if ui
-                            .add_enabled(
-                                !self.loading && !self.g61_token.trim().is_empty(),
-                                egui::Button::new("My recent laps"),
-                            )
-                            .clicked()
-                        {
-                            self.spawn_list_g61_laps(ctx.clone());
-                        }
-                        ui.separator();
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.g61_lap_input)
-                                .hint_text("Lap ID or https://garage61.net/.../laps/<id>")
-                                .desired_width(240.0),
-                        );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.g61_token)
-                                .password(true)
-                                .hint_text("Token (OAuth or PAT)")
-                                .desired_width(160.0),
-                        );
-                        if ui
-                            .add_enabled(!self.loading, egui::Button::new("Fetch API"))
-                            .clicked()
-                        {
-                            self.spawn_fetch_g61_api(None, false, ctx.clone());
-                        }
-                        if self.session.is_some()
-                            && ui
-                                .add_enabled(!self.loading, egui::Button::new("Overlay as Ref A"))
-                                .clicked()
-                        {
-                            self.spawn_fetch_g61_api(None, true, ctx.clone());
-                        }
-                        ui.separator();
-                        if ui
-                            .add_enabled(!self.loading, egui::Button::new("Import CSV(s)"))
-                            .clicked()
-                        {
-                            if let Some(paths) = rfd::FileDialog::new()
-                                .add_filter("Garage 61 CSV", &["csv"])
-                                .pick_files()
-                            {
-                                self.spawn_load_g61_csv_files(paths, false, ctx.clone());
-                            }
-                        }
-                        if self.session.is_some()
-                            && ui
-                                .add_enabled(!self.loading, egui::Button::new("Overlay CSV Ref"))
-                                .clicked()
-                        {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .add_filter("Garage 61 CSV", &["csv"])
-                                .pick_file()
-                            {
-                                self.spawn_load_g61_csv_files(vec![path], true, ctx.clone());
-                            }
-                        }
-                    });
-
-                    if !self.g61_laps.is_empty() {
-                        ui.add_space(6.0);
-                        let mut open_id: Option<String> = None;
-                        let mut overlay_id: Option<String> = None;
-                        let mut fast_combo: Option<(i64, i64)> = None;
-                        egui::ScrollArea::vertical()
-                            .id_salt("g61_my_laps")
-                            .max_height(130.0)
-                            .show(ui, |ui| {
-                                for lap in &self.g61_laps {
-                                    ui.horizontal(|ui| {
-                                        ui.label(
-                                            RichText::new(format_lap_time(Some(lap.lap_time_sec)))
-                                                .monospace()
-                                                .strong()
-                                                .color(if lap.clean { GAIN_GREEN } else { INK_MUTED }),
-                                        );
-                                        ui.label(RichText::new(&lap.track_name).color(INK_COLOR));
-                                        if !lap.track_variant.is_empty() {
-                                            ui.label(
-                                                RichText::new(&lap.track_variant)
-                                                    .size(11.5)
-                                                    .color(INK_MUTED),
-                                            );
-                                        }
-                                        ui.label(
-                                            RichText::new(format!("· {}{}", lap.car_name, lap_conditions(lap)))
-                                                .size(11.5)
-                                                .color(INK_MUTED),
-                                        );
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                if ui.small_button("Open").clicked() {
-                                                    open_id = Some(lap.id.clone());
-                                                }
-                                                if self.session.is_some()
-                                                    && ui.small_button("Overlay A").clicked()
-                                                {
-                                                    overlay_id = Some(lap.id.clone());
-                                                }
-                                                if lap.track_id > 0
-                                                    && lap.car_id > 0
-                                                    && ui
-                                                        .small_button("Fastest laps")
-                                                        .on_hover_text(
-                                                            "Fastest Garage 61 lap per driver on this car and track",
-                                                        )
-                                                        .clicked()
-                                                {
-                                                    fast_combo = Some((lap.track_id, lap.car_id));
-                                                }
-                                            },
-                                        );
-                                    });
-                                }
-                            });
-                        if !self.g61_fast_laps.is_empty() {
-                            ui.add_space(6.0);
-                            ui.separator();
-                            egui::ScrollArea::vertical()
-                                .id_salt("g61_fast_laps")
-                                .max_height(150.0)
-                                .show(ui, |ui| {
-                                    for lap in &self.g61_fast_laps {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(format_lap_time(Some(
-                                                    lap.lap_time_sec,
-                                                )))
-                                                .monospace()
-                                                .strong()
-                                                .color(INK_COLOR),
-                                            );
-                                            ui.label(
-                                                RichText::new(if lap.driver_name.is_empty() {
-                                                    "Unknown driver"
-                                                } else {
-                                                    lap.driver_name.as_str()
-                                                })
-                                                .color(INK_COLOR),
-                                            );
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} · {}{}",
-                                                    lap.track_name,
-                                                    lap.car_name,
-                                                    lap_conditions(lap)
-                                                ))
-                                                .size(11.5)
-                                                .color(INK_MUTED),
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if self.session.is_some()
-                                                        && ui.small_button("Overlay A").clicked()
-                                                    {
-                                                        overlay_id = Some(lap.id.clone());
-                                                    }
-                                                },
-                                            );
-                                        });
-                                    }
-                                });
-                        }
-                        if let Some((track_id, car_id)) = fast_combo {
-                            self.spawn_list_g61_fast_laps(track_id, car_id, ctx.clone());
-                        } else if let Some(id) = open_id {
-                            self.spawn_fetch_g61_api(Some(id), false, ctx.clone());
-                        } else if let Some(id) = overlay_id {
-                            self.spawn_fetch_g61_api(Some(id), true, ctx.clone());
-                        }
-                    }
-                });
+    fn open_menu(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        if ui.button("Recording or CSV…").clicked() {
+            ui.close_menu();
+            self.pick_recording(&ctx);
         }
-
-        if let Some(ref err) = self.error {
-            egui::TopBottomPanel::top("error_bar")
-                .frame(
-                    egui::Frame::new()
-                        .fill(Color32::from_rgb(0x2E, 0x15, 0x15))
-                        .inner_margin(egui::Margin::symmetric(16, 8)),
-                )
-                .show(ctx, |ui| {
-                    ui.colored_label(Color32::from_rgb(0xFF, 0x8A, 0x80), err);
-                });
+        if ui.button("Sample recording").clicked() {
+            ui.close_menu();
+            self.spawn_load_sample(ctx.clone());
         }
+        ui.separator();
+        if let Some(w) = &self.watcher {
+            let dir = w.watch_dir.display().to_string();
+            if ui
+                .button("Stop opening new recordings")
+                .on_hover_text(dir)
+                .clicked()
+            {
+                ui.close_menu();
+                self.watcher = None;
+            }
+        } else if ui.button("Open new recordings from a folder…").clicked() {
+            ui.close_menu();
+            self.pick_watch_folder(&ctx);
+        }
+    }
 
-        if self.session.is_none() {
-            egui::CentralPanel::default()
-                .frame(egui::Frame::new().fill(BG_COLOR))
-                .show(ctx, |ui| {
-                    let avail = ui.available_size();
-                    let top_pad = ((avail.y - 220.0) * 0.42).max(24.0);
-                    ui.add_space(top_pad);
-                    ui.vertical_centered(|ui| {
-                        egui::Frame::new()
-                            .fill(SURFACE_COLOR)
-                            .stroke(Stroke::new(1.0, BORDER_COLOR))
-                            .corner_radius(CornerRadius::same(10))
-                            .inner_margin(egui::Margin::same(32))
-                            .show(ui, |ui| {
-                                ui.set_max_width(540.0);
-                                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                                    ui.label(
-                                        RichText::new("Local iRacing .ibt & Garage 61 telemetry studio")
-                                            .size(22.0)
-                                            .strong()
-                                            .color(INK_COLOR),
-                                    );
-                                    ui.add_space(8.0);
-                                    ui.label(
-                                        RichText::new(
-                                            "Drop an .ibt or Garage 61 .csv file, sign in with Garage 61, or watch Documents\\iRacing\\telemetry.",
-                                        )
-                                        .color(INK_MUTED),
-                                    );
-                                    ui.add_space(18.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        if ui
-                                            .add_enabled(
-                                                !self.loading,
-                                                egui::Button::new("Choose .ibt / .csv"),
-                                            )
-                                            .clicked()
-                                        {
-                                            if let Some(path) = rfd::FileDialog::new()
-                                                .add_filter(
-                                                    "Telemetry (.ibt, Garage 61 .csv)",
-                                                    &["ibt", "csv"],
-                                                )
-                                                .pick_file()
-                                            {
-                                                self.spawn_load_file(path, ctx.clone());
-                                            }
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                !self.loading,
-                                                egui::Button::new("Load 9-lap Spa GT3 sample"),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.spawn_load_sample(ctx.clone());
-                                        }
-                                        if ui
-                                            .add_enabled(
-                                                !self.loading,
-                                                egui::Button::new("Sign in with Garage 61"),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.show_g61_panel = true;
-                                            self.spawn_g61_oauth_login(ctx.clone());
-                                        }
-                                    });
-                                });
-                            });
-                    });
-                });
+    /// Track, car and the recording's sessions.
+    fn open_recording_label(&mut self, ui: &mut egui::Ui) {
+        let Some(session) = &self.session else {
             return;
+        };
+        let meta = &session.analysis.meta;
+        let file = format!("{} ({})", session.file_name, format_bytes(session.byte_len));
+        let mut switch_to = None;
+        if session.sessions.len() > 1 {
+            for (i, a) in session.sessions.iter().enumerate() {
+                if ui
+                    .selectable_label(i == session.session_idx, &a.meta.session_type)
+                    .on_hover_text(format!(
+                        "{} laps, {} clean",
+                        a.laps.len(),
+                        a.clean_lap_count
+                    ))
+                    .clicked()
+                {
+                    switch_to = Some(i);
+                }
+            }
+            ui.separator();
         }
+        let track = RichText::new(&meta.track_name).size(15.0).strong();
+        ui.add(egui::Label::new(track).truncate())
+            .on_hover_text(&file);
+        if ui.available_width() > 40.0 {
+            let car = RichText::new(&meta.car_name).color(INK_MUTED);
+            ui.add(egui::Label::new(car).truncate()).on_hover_text(file);
+        }
+        if let Some(i) = switch_to {
+            self.switch_session(i);
+        }
+    }
 
-        // LEFT SIDEBAR (Almeida Racing Academy studio layout)
-        let mut new_ref_lap: Option<i32> = None;
-        let mut new_comp_lap: Option<i32> = None;
-        let mut do_swap = false;
-        let mut zoom_sector: Option<usize> = None;
-        let mut overlay_action: Option<OverlayAction> = None;
-        let can_pick_overlay = self.overlay_combo().is_some();
-
-        egui::SidePanel::left("studio_sidebar")
-            .default_width(284.0)
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(BG_COLOR)
-                    .inner_margin(egui::Margin::same(10)),
-            )
+    fn error_bar(&mut self, ctx: &egui::Context) {
+        let Some(err) = self.error.clone() else {
+            return;
+        };
+        egui::TopBottomPanel::top("error_bar")
+            .frame(bar_frame(Color32::from_rgb(0x3A, 0x18, 0x1B)))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let session = self.session.as_ref().unwrap();
-                    let analysis = &session.analysis;
-                    let valid_laps: Vec<_> = analysis
-                        .laps
-                        .iter()
-                        .filter(|l| analysis.resampled_laps.contains_key(&l.lap_number))
-                        .collect();
-
-                    // 1. Laps A / B Selector + Swap
-                    panel_frame().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Laps").strong().color(INK_COLOR));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let b_can_be_a = valid_laps.iter().any(|l| {
-                                        Some(l.lap_number) == self.comp_lap && is_complete(l)
-                                    });
-                                    if ui
-                                        .add_enabled(
-                                            b_can_be_a,
-                                            egui::Button::new("Swap A and B").small(),
-                                        )
-                                        .on_disabled_hover_text("B is not a complete lap")
-                                        .clicked()
-                                    {
-                                        do_swap = true;
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(6.0);
-
-                        // Lap A (Reference)
-                        let mut sel_a = self.ref_lap.unwrap_or(0);
-                        ui.horizontal(|ui| {
-                            badge_box(ui, "A", REF_BLUE);
-                            egui::ComboBox::from_id_salt("lap_a_combo")
-                                .selected_text(
-                                    self.ref_lap
-                                        .map_or("–".to_string(), |n| lap_label_text(analysis, n)),
-                                )
-                                .width(206.0)
-                                .show_ui(ui, |ui| {
-                                    for l in valid_laps.iter().filter(|l| is_complete(l)) {
-                                        if ui
-                                            .selectable_value(
-                                                &mut sel_a,
-                                                l.lap_number,
-                                                lap_label_text(analysis, l.lap_number),
-                                            )
-                                            .changed()
-                                        {
-                                            new_ref_lap = Some(sel_a);
-                                        }
-                                    }
-                                });
-                        });
-
-                        ui.add_space(4.0);
-
-                        // Lap B (Comparison)
-                        let mut sel_b = self.comp_lap.unwrap_or(sel_a);
-                        ui.horizontal(|ui| {
-                            badge_box(ui, "B", COMP_ORANGE);
-                            egui::ComboBox::from_id_salt("lap_b_combo")
-                                .selected_text(
-                                    self.comp_lap
-                                        .map_or("–".to_string(), |n| lap_label_text(analysis, n)),
-                                )
-                                .width(206.0)
-                                .show_ui(ui, |ui| {
-                                    for l in &valid_laps {
-                                        if ui
-                                            .selectable_value(
-                                                &mut sel_b,
-                                                l.lap_number,
-                                                lap_label_text(analysis, l.lap_number),
-                                            )
-                                            .changed()
-                                        {
-                                            new_comp_lap = Some(sel_b);
-                                        }
-                                    }
-                                });
-                        });
-
-                        // B vs A summary delta
-                        if let (Some(la), Some(lb)) = (
-                            analysis
-                                .laps
-                                .iter()
-                                .find(|l| Some(l.lap_number) == self.ref_lap),
-                            analysis
-                                .laps
-                                .iter()
-                                .find(|l| Some(l.lap_number) == self.comp_lap),
-                        ) {
-                            let diff = lb.lap_time_sec - la.lap_time_sec;
-                            ui.add_space(6.0);
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("B vs A").size(11.5).color(INK_MUTED));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format_delta(Some(diff), 3))
-                                                .monospace()
-                                                .strong()
-                                                .color(if diff > 0.005 {
-                                                    COMP_ORANGE
-                                                } else if diff < -0.005 {
-                                                    GAIN_GREEN
-                                                } else {
-                                                    INK_COLOR
-                                                }),
-                                        );
-                                    },
-                                );
-                            });
-                            // Conditions that explain part of a gap between two laps.
-                            let mut rows = vec![
-                                ("Track temp", la.track_temp_c, lb.track_temp_c, "°C"),
-                                ("Fuel", la.fuel_start_liters, lb.fuel_start_liters, "L"),
-                            ];
-                            rows.retain(|(_, a, b, _)| a.is_some() || b.is_some());
-                            // Settings only when the driver changed them in between.
-                            for (i, (_, what, unit)) in DIALS.into_iter().enumerate() {
-                                if let (Some(a), Some(b)) = (la.dials[i], lb.dials[i]) {
-                                    if (a - b).abs() > 0.05 {
-                                        rows.push((what, Some(a), Some(b), unit));
-                                    }
-                                }
-                            }
-                            for (what, a, b, unit) in rows {
-                                let decimals = usize::from(what == "Brake bias");
-                                let v = |x: Option<f32>| {
-                                    x.map_or_else(
-                                        || "—".to_string(),
-                                        |x| format!("{x:.decimals$}"),
-                                    )
-                                };
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(what).size(11.5).color(INK_MUTED));
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "A {} · B {} {unit}",
-                                                    v(a),
-                                                    v(b)
-                                                ))
-                                                .monospace()
-                                                .size(11.5),
-                                            );
-                                        },
-                                    );
-                                });
-                            }
-                        }
-
-                        if can_pick_overlay {
-                            ui.add_space(8.0);
-                            ui.separator();
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Overlay").size(11.5).color(INK_MUTED));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let shown = self
-                                            .overlay_choice
-                                            .as_deref()
-                                            .unwrap_or("Garage 61 lap");
-                                        ui.label(RichText::new(shown).size(11.5).color(INK_COLOR));
-                                    },
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                if let Some(a) = self.ref_lap {
-                                    let a_label = lap_label_text(analysis, a);
-                                    let same_car = a != G61_LAP || !session.g61_other_car;
-                                    if self.overlay_choice.as_deref() != Some(a_label.as_str())
-                                        && ui
-                                            .add_enabled(
-                                                same_car,
-                                                egui::Button::new("Use lap A").small(),
-                                            )
-                                            .on_hover_text(
-                                                "Shows lap A and its beeps on the in-car overlay \
-                                                 for this car and track",
-                                            )
-                                            .on_disabled_hover_text(
-                                                "Garage 61 does not confirm that lap A is from this car",
-                                            )
-                                            .clicked()
-                                    {
-                                        overlay_action = Some(OverlayAction::Use(a));
-                                    }
-                                }
-                                if self.overlay_choice.is_some()
-                                    && ui.small_button("Use Garage 61 lap").clicked()
-                                {
-                                    overlay_action = Some(OverlayAction::Clear);
-                                }
-                            });
-                            if let Some(err) = &self.overlay_error {
-                                ui.label(RichText::new(err).size(11.5).color(BRAKE_RED));
-                            }
-                        }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.set_height(26.0);
+                    if ui.button("Dismiss").clicked() {
+                        self.error = None;
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(egui::Label::new(RichText::new(err).color(INK_COLOR)).truncate());
                     });
+                });
+            });
+    }
 
-                    ui.add_space(8.0);
+    fn start_screen(&mut self, ctx: &egui::Context) {
+        centered(ctx, |ui| {
+            if self.loading {
+                ui.add(egui::Spinner::new().size(28.0));
+                ui.add_space(10.0);
+                ui.label(RichText::new("Loading").size(16.0));
+                return;
+            }
+            ui.label(RichText::new("Open a recording").size(24.0).strong());
+            ui.add_space(14.0);
+            if ui
+                .add(theme::primary_button(
+                    "Choose .ibt or .csv",
+                    Vec2::new(220.0, 36.0),
+                ))
+                .clicked()
+            {
+                self.pick_recording(ctx);
+            }
+            ui.add_space(6.0);
+            if ui
+                .add(egui::Button::new("Garage 61 laps").min_size(Vec2::new(220.0, 36.0)))
+                .clicked()
+            {
+                self.open_g61(ctx);
+            }
+            ui.add_space(6.0);
+            if ui
+                .add(egui::Button::new("Sample recording").min_size(Vec2::new(220.0, 36.0)))
+                .clicked()
+            {
+                self.spawn_load_sample(ctx.clone());
+            }
+            ui.add_space(16.0);
+            let drop = "You can also drop a file here.";
+            if let Some(w) = &self.watcher {
+                let text = format!("New recordings in {} open by themselves.", {
+                    w.watch_dir.display()
+                });
+                ui.label(RichText::new(drop).color(INK_MUTED));
+                ui.label(RichText::new(text).color(INK_MUTED));
+                if ui.link("Stop opening new recordings").clicked() {
+                    self.watcher = None;
+                }
+            } else {
+                ui.label(RichText::new(drop).color(INK_MUTED));
+                if ui.link("Open new recordings from a folder…").clicked() {
+                    self.pick_watch_folder(ctx);
+                }
+            }
+        });
+    }
 
-                    // 2. Sectors S1..S4
-                    if let Some(ref_l) = self.ref_lap.and_then(|n| analysis.resampled_laps.get(&n))
-                    {
-                        let comp_l = self
-                            .comp_lap
-                            .and_then(|n| analysis.resampled_laps.get(&n))
-                            .unwrap_or(ref_l);
-                        let sa = sector_times_4(ref_l);
-                        let sb = sector_times_4(comp_l);
+    fn no_lap_screen(&mut self, ctx: &egui::Context) {
+        centered(ctx, |ui| {
+            let title = "No complete lap in this recording";
+            ui.label(RichText::new(title).size(20.0).strong());
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("The debrief needs at least one full timed lap.").color(INK_MUTED),
+            );
+            ui.add_space(14.0);
+            if ui
+                .add_enabled(
+                    !self.loading,
+                    theme::primary_button("Choose another recording", Vec2::new(220.0, 36.0)),
+                )
+                .clicked()
+            {
+                self.pick_recording(ctx);
+            }
+        });
+    }
 
-                        panel_frame().show(ui, |ui| {
-                            ui.label(RichText::new("Sectors").strong().color(INK_COLOR));
-                            ui.add_space(4.0);
-                            egui::Grid::new("sectors_grid")
-                                .num_columns(3)
-                                .spacing(Vec2::new(22.0, 4.0))
+    /// Opens the Garage 61 popup with your latest laps.
+    fn open_g61(&mut self, ctx: &egui::Context) {
+        self.g61_open = true;
+        self.g61_fast_laps.clear();
+        if !self.g61_token.trim().is_empty() {
+            self.spawn_list_g61_laps(ctx.clone());
+        }
+    }
+
+    fn garage61_popup(&mut self, ctx: &egui::Context) {
+        let mut fetch: Option<(String, bool)> = None;
+        let mut fast_combo: Option<(i64, i64)> = None;
+        let mut close = false;
+        let can_set_a = self.session.is_some();
+        let idle = !self.loading;
+        let connected = !self.g61_token.trim().is_empty();
+        let screen = ctx.screen_rect().size();
+        let popup = egui::Modal::new(egui::Id::new("g61_popup"))
+            .frame(egui::Frame::popup(&ctx.style()).inner_margin(16));
+        let modal = popup.show(ctx, |ui| {
+            ui.set_width((screen.x - 60.0).min(860.0));
+            ui.horizontal(|ui| {
+                let title = match self.g61_fast_laps.first() {
+                    _ if !connected => "Connect to Garage 61".to_string(),
+                    Some(lap) => format!(
+                        "Each driver's fastest lap: {}, {}",
+                        lap.track_name, lap.car_name
+                    ),
+                    None => "My recent laps".to_string(),
+                };
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    close = ui.button("Close").clicked();
+                    if !self.g61_fast_laps.is_empty() && ui.button("My recent laps").clicked() {
+                        self.g61_fast_laps.clear();
+                    }
+                    if !idle {
+                        ui.spinner();
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let title = RichText::new(title).size(16.0).strong();
+                        ui.add(egui::Label::new(title).truncate());
+                    });
+                });
+            });
+            ui.add_space(8.0);
+            if let Some(err) = &self.error {
+                ui.label(RichText::new(err).color(BRAKE_RED));
+                ui.add_space(8.0);
+            }
+            ui.add_enabled_ui(idle, |ui| {
+                if connected {
+                    let fastest = !self.g61_fast_laps.is_empty();
+                    let laps = match fastest {
+                        true => &self.g61_fast_laps,
+                        false => &self.g61_laps,
+                    };
+                    if laps.is_empty() && idle && self.error.is_none() {
+                        ui.label("Garage 61 has no laps of yours with telemetry.");
+                    }
+                    egui::ScrollArea::both()
+                        .id_salt(fastest)
+                        .auto_shrink([false, true])
+                        .max_height((screen.y - 260.0).max(120.0))
+                        .show(ui, |ui| {
+                            egui::Grid::new(("g61_laps", fastest))
+                                .spacing(Vec2::new(16.0, 6.0))
                                 .show(ui, |ui| {
-                                    ui.label("");
-                                    ui.label(RichText::new("A").strong().color(REF_BLUE));
-                                    ui.label(RichText::new("B − A").strong().color(COMP_ORANGE));
-                                    ui.end_row();
-                                    for s in 0..4 {
-                                        if ui
-                                            .selectable_label(false, format!("S{}", s + 1))
-                                            .clicked()
-                                        {
-                                            zoom_sector = Some(s);
-                                        }
-                                        ui.label(
-                                            RichText::new(format!("{:.3}", sa[s]))
-                                                .monospace()
-                                                .size(12.0),
-                                        );
-                                        let d = sb[s] - sa[s];
-                                        ui.label(
-                                            RichText::new(format_delta(Some(d), 3))
-                                                .monospace()
-                                                .size(12.0)
-                                                .color(if d > 0.01 {
-                                                    COMP_ORANGE
-                                                } else if d < -0.01 {
-                                                    GAIN_GREEN
-                                                } else {
-                                                    INK_MUTED
-                                                }),
+                                    for lap in laps {
+                                        g61_lap_row(
+                                            ui,
+                                            lap,
+                                            fastest,
+                                            can_set_a,
+                                            &mut fetch,
+                                            &mut fast_combo,
                                         );
                                         ui.end_row();
                                     }
                                 });
                         });
-                        ui.add_space(8.0);
-                    }
-
-                    let lap_a = self.ref_lap.and_then(|n| analysis.resampled_laps.get(&n));
-                    let lap_b = self.comp_lap.and_then(|n| analysis.resampled_laps.get(&n));
-                    // The track trace shows lap B when there is one.
-                    let traced_balance = has_balance(lap_b.or(lap_a));
-                    if !traced_balance && self.track_trace == TrackTraceMode::Balance {
-                        self.track_trace = TrackTraceMode::Pedals;
-                    }
-
-                    // 3. Track Trace Mode
-                    panel_frame().show(ui, |ui| {
-                        ui.label(RichText::new("Track trace").strong().color(INK_COLOR));
-                        ui.add_space(5.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.selectable_value(
-                                &mut self.track_trace,
-                                TrackTraceMode::Pedals,
-                                "Pedals",
-                            );
-                            ui.add_enabled_ui(traced_balance, |ui| {
-                                ui.selectable_value(
-                                    &mut self.track_trace,
-                                    TrackTraceMode::Balance,
-                                    "Balance",
-                                )
-                                .on_disabled_hover_text(NO_BALANCE);
-                            });
-                            ui.selectable_value(&mut self.track_trace, TrackTraceMode::Rpm, "RPM");
-                            ui.selectable_value(
-                                &mut self.track_trace,
-                                TrackTraceMode::YawRate,
-                                "Yaw rate",
-                            );
-                        });
-                    });
-
-                    ui.add_space(8.0);
-
-                    // 4. Modular Charts Checkbox Picker
-                    panel_frame().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Charts").strong().color(INK_COLOR));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.small_button("Reset").clicked() {
-                                        self.charts = ChartSelection::default();
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(4.0);
-                        egui::Grid::new("charts_picker")
-                            .num_columns(2)
-                            .spacing(Vec2::new(8.0, 3.0))
-                            .show(ui, |ui| {
-                                ui.checkbox(&mut self.charts.speed, "Speed");
-                                ui.checkbox(&mut self.charts.pedals, "Throttle & brake");
-                                ui.end_row();
-                                ui.checkbox(&mut self.charts.steering, "Steering");
-                                ui.checkbox(&mut self.charts.steer_force, "Steering force");
-                                ui.end_row();
-                                ui.checkbox(&mut self.charts.gear, "Gear");
-                                ui.add_enabled(
-                                    has_balance(lap_a) || has_balance(lap_b),
-                                    egui::Checkbox::new(&mut self.charts.balance, "Balance"),
-                                )
-                                .on_hover_text(
-                                    "Steering compared with what this car needs there, in degrees.\n\
-                                     + less lock (oversteer), − more lock (understeer)",
-                                )
-                                .on_disabled_hover_text(NO_BALANCE);
-                                ui.end_row();
-                                ui.checkbox(&mut self.charts.yaw_rate, "Yaw rate");
-                                ui.checkbox(&mut self.charts.lat_g, "Lateral g");
-                                ui.end_row();
-                                ui.checkbox(&mut self.charts.rotation, "Rotation");
-                                ui.checkbox(&mut self.charts.gap, "Gap (B − A)");
-                                ui.end_row();
-                                ui.add_enabled(
-                                    lap_b.is_some_and(|l| l.pos.is_some())
-                                        && lap_a.is_some_and(|l| l.pos.is_some()),
-                                    egui::Checkbox::new(&mut self.charts.line, "Line (B − A)"),
-                                )
-                                .on_hover_text(
-                                    "Meters between the two laps' lines.\n\
-                                     + B is to the left of A, − to the right",
-                                )
-                                .on_disabled_hover_text("Needs two laps with GPS position");
-                                ui.end_row();
-                            });
-                        ui.add_space(4.0);
-                        ui.checkbox(
-                            &mut self.charts.pedals_combined,
-                            "Throttle & brake in one chart",
+                } else {
+                    ui.horizontal(|ui| {
+                        let field = theme::text_field(
+                            ui,
+                            egui::TextEdit::singleline(&mut self.g61_token_input)
+                                .password(true)
+                                .hint_text("Personal access token")
+                                .desired_width(260.0),
                         );
-                    });
-
-                    ui.add_space(8.0);
-
-                    // 5. Compact Stint Metrics
-                    panel_frame().show(ui, |ui| {
-                        // From your own best lap, whichever lap is A.
-                        let potential_gain = analysis
-                            .best_clean_lap_sec
-                            .zip(self.cached_theo_best)
-                            .map(|(best, theo)| (best - theo).max(0.0));
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Theoretical best")
-                                    .size(11.5)
-                                    .color(INK_MUTED),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(format_lap_time(self.cached_theo_best))
-                                            .monospace()
-                                            .strong()
-                                            .color(GAIN_GREEN),
-                                    );
-                                },
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Gain available").size(11.5).color(INK_MUTED));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new(
-                                            potential_gain
-                                                .map(|g| format_delta(Some(-g), 3))
-                                                .unwrap_or_else(|| "—".to_string()),
-                                        )
-                                        .monospace()
-                                        .strong()
-                                        .color(COMP_ORANGE),
-                                    );
-                                },
-                            );
-                        });
-                        if let Some(fuel) = analysis.fuel {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Fuel / lap").size(11.5).color(INK_MUTED));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{:.2} L", fuel.median_l_per_lap))
-                                                .monospace()
-                                                .strong(),
-                                        )
-                                        .on_hover_text(format!(
-                                            "Median of {} clean laps, max {:.2} L",
-                                            fuel.lap_count, fuel.max_l_per_lap
-                                        ));
-                                    },
-                                );
-                            });
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("Race").size(11.5).color(INK_MUTED));
-                                ui.add(
-                                    egui::DragValue::new(&mut self.race_minutes)
-                                        .range(1..=1440)
-                                        .suffix(" min"),
-                                );
-                                let (laps, liters) = fuel.race_fuel_liters(self.race_minutes, 1);
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!("{liters:.1} L ({laps}+1)"))
-                                                .monospace()
-                                                .strong(),
-                                        )
-                                        .on_hover_text(format!(
-                                            "{laps} laps and 1 spare. {:.1} L at your highest burn",
-                                            f64::from(laps + 1) * fuel.max_l_per_lap
-                                        ));
-                                    },
-                                );
-                            });
+                        let entered =
+                            field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let typed = !self.g61_token_input.trim().is_empty();
+                        let connect = ui
+                            .add_enabled(typed, theme::primary_button("Connect", Vec2::ZERO))
+                            .clicked();
+                        if typed && (connect || entered) {
+                            self.spawn_g61_connect(ctx.clone());
                         }
-                        if let Some(ffb) = analysis.ffb {
-                            ui.horizontal(|ui| {
-                                ui.label(RichText::new("FFB clip").size(11.5).color(INK_MUTED));
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        let raise = ffb
-                                            .suggested_max_force_nm
-                                            .map(|nm| format!(" → ≥{nm:.0} N·m"))
-                                            .unwrap_or_default();
-                                        let color = match ffb.clip_pct {
-                                            p if p < 2.0 => GAIN_GREEN,
-                                            p if p < 10.0 => ABS_AMBER,
-                                            _ => BRAKE_RED,
-                                        };
-                                        ui.label(
-                                            RichText::new(format!("{:.1}%{raise}", ffb.clip_pct))
-                                                .monospace()
-                                                .strong()
-                                                .color(color),
-                                        )
-                                        .on_hover_text(format!(
-                                            "99th percentile cornering torque {:.1} N·m \
-                                             vs {:.1} N·m max force",
-                                            ffb.p99_torque_nm, ffb.max_ffb_nm
-                                        ));
-                                    },
-                                );
-                            });
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "{} clean · {} excl",
-                                    analysis.clean_lap_count, analysis.excluded_lap_count
-                                ))
-                                .size(11.0)
-                                .color(INK_MUTED),
-                            );
-                            if let Some(d) = analysis.pace_drift_sec_per_lap {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            RichText::new(format!(
-                                                "{}/lap",
-                                                format_delta(Some(d), 2)
-                                            ))
-                                            .monospace()
-                                            .size(11.0)
-                                            .color(INK_MUTED),
-                                        );
-                                    },
-                                );
-                            }
-                        });
+                        ui.hyperlink_to("Get a token", G61_TOKEN_PAGE);
                     });
+                }
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    let csv = || rfd::FileDialog::new().add_filter("Garage 61 CSV", &["csv"]);
+                    if ui.button("Open CSV files…").clicked() {
+                        if let Some(paths) = csv().pick_files() {
+                            self.spawn_load_g61_csv_files(paths, false, ctx.clone());
+                        }
+                    }
+                    if can_set_a && ui.button("Use CSV as lap A…").clicked() {
+                        if let Some(path) = csv().pick_file() {
+                            self.spawn_load_g61_csv_files(vec![path], true, ctx.clone());
+                        }
+                    }
                 });
             });
-
-        if do_swap {
-            let a = self.ref_lap;
-            let b = self.comp_lap;
-            if let Some(new_a) = b {
-                self.recompute_for_ref_lap(new_a);
-            }
-            self.comp_lap = a;
-        } else {
-            if let Some(action) = overlay_action {
-                self.apply_overlay_action(action);
-            }
-            if let Some(a) = new_ref_lap {
-                self.recompute_for_ref_lap(a);
-            }
-            if let Some(b) = new_comp_lap {
-                self.comp_lap = Some(b);
-            }
+        });
+        if close || modal.should_close() {
+            self.g61_open = false;
         }
-        if let Some(s) = zoom_sector {
-            if let Some(ref session) = self.session {
-                let len = session.analysis.meta.track_length_meters;
-                self.active_segment_id = None;
-                self.pending_x_bounds =
-                    Some([(s as f64) * 0.25 * len, ((s + 1) as f64) * 0.25 * len]);
-            }
+        if let Some((track_id, car_id)) = fast_combo {
+            self.spawn_list_g61_fast_laps(track_id, car_id, ctx.clone());
+        } else if let Some((id, as_lap_a)) = fetch {
+            self.spawn_fetch_g61_api(id, as_lap_a, ctx.clone());
         }
+    }
 
-        // MAIN WORKSPACE
-        let thr_col = self.throttle_color();
-        let brk_col = self.brake_color();
-        let mut reset_zoom_clicked = false;
-        let mut new_cursor_meters: Option<f64> = None;
-
-        egui::CentralPanel::default()
+    fn sidebar(
+        &mut self,
+        ctx: &egui::Context,
+        session: &LoadedSession,
+        a: &ResampledLap,
+        asked: &mut Asked,
+    ) {
+        let analysis = &session.analysis;
+        let b = self.comp_lap.and_then(|n| analysis.resampled_laps.get(&n));
+        egui::SidePanel::left("studio_sidebar")
+            .exact_width(264.0)
+            .resizable(false)
             .frame(
                 egui::Frame::new()
-                    .fill(BG_COLOR)
-                    .inner_margin(egui::Margin::same(10)),
+                    .fill(SURFACE_COLOR)
+                    .inner_margin(egui::Margin::symmetric(14, 12)),
             )
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    let session = self.session.as_ref().unwrap();
-                    let analysis = &session.analysis;
-                    let track_len = analysis.meta.track_length_meters;
-
-                    let ref_lap = self.ref_lap.and_then(|n| analysis.resampled_laps.get(&n));
-                    let comp_lap = self.comp_lap.and_then(|n| analysis.resampled_laps.get(&n));
-                    if ref_lap.is_none() {
-                        ui.label(
-                            RichText::new("No complete lap in this recording").color(INK_MUTED),
-                        );
-                        return;
-                    }
-
-                    // Top row: Telemetry-colored 2D Track Map + Corner Losses Table side-by-side
-                    let mut toggle_segment: Option<CornerSegment> = None;
-                    let mut open_lockup: Option<Lockup> = None;
-                    let mut open_best: Option<i32> = None;
-                    let playing_mut = &mut self.playing;
-                    let playback_spd_mut = &mut self.playback_speed;
-                    let sort_mode_mut = &mut self.sort_mode;
-                    let active_seg_id = self.active_segment_id.clone();
-                    let cursor_m = self.cursor_meters;
-                    let track_trace = self.track_trace;
-                    let cached_segs = &self.cached_segments;
-
-                    ui.columns(2, |cols| {
-                        // Left: Track Map + Playback Bar
-                        panel_frame().show(&mut cols[0], |ui| {
-                            ui.horizontal(|ui| {
-                                let play_txt = if *playing_mut { "Pause" } else { "Play" };
-                                if ui.button(play_txt).clicked() {
-                                    *playing_mut = !*playing_mut;
-                                }
-                                for spd in [0.25f32, 0.5, 1.0, 2.0] {
-                                    ui.selectable_value(playback_spd_mut, spd, format!("{}x", spd));
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if let Some(cm) = cursor_m {
-                                            ui.label(
-                                                RichText::new(format!("{:.0} m", cm))
-                                                    .monospace()
-                                                    .strong()
-                                                    .color(INK_COLOR),
-                                            );
-                                        }
-                                    },
-                                );
-                            });
-                            ui.add_space(4.0);
-                            if let Some(ref outline) = analysis.track_outline {
-                                let active_seg = active_seg_id
-                                    .as_deref()
-                                    .and_then(|id| cached_segs.iter().find(|s| s.id == id));
-                                let cursor_pct = cursor_m.map(|m| (m / track_len).clamp(0.0, 1.0));
-                                draw_telemetry_track_map(
-                                    ui,
-                                    outline,
-                                    comp_lap.or(ref_lap),
-                                    track_trace,
-                                    analysis.steer_fit.map_or(f32::MAX, |f| f.notable_deg),
-                                    thr_col,
-                                    brk_col,
-                                    active_seg,
-                                    cursor_pct,
-                                );
-                            }
-                        });
-
-                        // Right: Ranked Corner Losses Table
-                        panel_frame().show(&mut cols[1], |ui| {
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Corner losses")
-                                        .strong()
-                                        .size(13.5)
-                                        .color(INK_COLOR),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if active_seg_id.is_some()
-                                            && ui.small_button("Full lap").clicked()
-                                        {
-                                            reset_zoom_clicked = true;
-                                        }
-                                        ui.selectable_value(
-                                            sort_mode_mut,
-                                            SortMode::TrackOrder,
-                                            "Order",
-                                        );
-                                        ui.selectable_value(
-                                            sort_mode_mut,
-                                            SortMode::BiggestLoss,
-                                            "Loss",
-                                        );
-                                    },
-                                );
-                            });
-                            ui.add_space(4.0);
-
-                            let mut sorted = cached_segs.clone();
-                            match *sort_mode_mut {
-                                SortMode::BiggestLoss => sorted.sort_by(|a, b| {
-                                    b.median_loss_sec.total_cmp(&a.median_loss_sec)
-                                }),
-                                SortMode::TrackOrder => sorted.sort_by_key(|s| s.index),
-                            }
-
-                            egui::ScrollArea::vertical()
-                                .max_height(185.0)
-                                .show(ui, |ui| {
-                                    egui::Grid::new("corner_table_compact")
-                                        .num_columns(5)
-                                        .striped(true)
-                                        .spacing(Vec2::new(12.0, 4.0))
-                                        .show(ui, |ui| {
-                                            for h in
-                                                ["Turn", "Median loss", "Rec", "Brake ±m", "Apex"]
-                                            {
-                                                ui.label(
-                                                    RichText::new(h).size(11.0).color(INK_MUTED),
-                                                );
-                                            }
-                                            ui.end_row();
-                                            for seg in sorted {
-                                                let is_sel = active_seg_id.as_deref()
-                                                    == Some(seg.id.as_str());
-                                                if ui
-                                                    .selectable_label(
-                                                        is_sel,
-                                                        RichText::new(&seg.label)
-                                                            .monospace()
-                                                            .strong(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    toggle_segment = Some(seg.clone());
-                                                }
-                                                ui.label(
-                                                    RichText::new(format_delta(
-                                                        Some(seg.median_loss_sec),
-                                                        3,
-                                                    ))
-                                                    .monospace()
-                                                    .color(if seg.median_loss_sec > 0.04 {
-                                                        COMP_ORANGE
-                                                    } else {
-                                                        INK_COLOR
-                                                    }),
-                                                );
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{}/{}",
-                                                        seg.recurrence_count, seg.clean_lap_count
-                                                    ))
-                                                    .monospace()
-                                                    .size(11.5),
-                                                );
-                                                ui.label(
-                                                    RichText::new(
-                                                        seg.brake_point_spread_meters
-                                                            .map(|v| format!("±{:.1}", v))
-                                                            .unwrap_or_else(|| "—".to_string()),
-                                                    )
-                                                    .monospace()
-                                                    .size(11.5),
-                                                );
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "{:.1}",
-                                                        seg.apex_speed_spread_kph
-                                                    ))
-                                                    .monospace()
-                                                    .size(11.5),
-                                                );
-                                                ui.end_row();
-                                            }
-                                        });
-                                });
-
-                            let open = active_seg_id
-                                .as_deref()
-                                .and_then(|id| cached_segs.iter().find(|s| s.id == id));
-                            if let Some(seg) = open {
-                                ui.separator();
-                                let other = comp_lap.filter(|b| {
-                                    ref_lap.is_some_and(|a| a.lap_number != b.lap_number)
-                                });
-                                if let (Some(a), Some(b)) = (ref_lap, other) {
-                                    let c = compare_corner(a, b, cached_segs, seg, track_len);
-                                    for line in corner_lines(&c) {
-                                        // Same colour as the ABS parts of the brake trace.
-                                        let color = if line.starts_with("ABS") {
-                                            ABS_AMBER
-                                        } else {
-                                            INK_COLOR
-                                        };
-                                        ui.label(
-                                            RichText::new(line).monospace().size(11.5).color(color),
-                                        );
-                                    }
-                                }
-                                if let Some(n) = seg.faster_lap {
-                                    let text = RichText::new(format!(
-                                        "Fastest through {}: lap {n}",
-                                        seg.label
-                                    ))
-                                    .size(11.5);
-                                    if ui
-                                        .selectable_label(
-                                            comp_lap.is_some_and(|l| l.lap_number == n),
-                                            text,
-                                        )
-                                        .on_hover_text("Sets B to this lap")
-                                        .clicked()
-                                    {
-                                        open_best = Some(n);
-                                    }
-                                }
-                            }
-
-                            ui.separator();
-                            match &analysis.lockups {
-                                Err(why) => {
-                                    ui.label(
-                                        RichText::new(format!("Lockups not checked: {why}"))
-                                            .size(11.0)
-                                            .color(INK_MUTED),
-                                    );
-                                }
-                                Ok(found) if found.is_empty() => {
-                                    ui.label(
-                                        RichText::new("No lockups with clear time loss")
-                                            .size(11.0)
-                                            .color(INK_MUTED),
-                                    );
-                                }
-                                Ok(found) => {
-                                    egui::ScrollArea::vertical()
-                                        .id_salt("lockups")
-                                        .max_height(66.0)
-                                        .show(ui, |ui| {
-                                            for l in found {
-                                                let text =
-                                                    RichText::new(lockup_text(l, cached_segs))
-                                                        .monospace()
-                                                        .size(11.5);
-                                                if ui
-                                                    .selectable_label(false, text)
-                                                    .on_hover_text(
-                                                        "Time against the median of your other \
-                                                         laps, from just before the lockup to \
-                                                         just after it",
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    open_lockup = Some(l.clone());
-                                                }
-                                            }
-                                        });
-                                }
-                            }
-                        });
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| {
+                        self.laps_section(ui, session, asked);
+                        section_gap(ui);
+                        self.sectors_section(ui, a, b.unwrap_or(a), analysis);
+                        section_gap(ui);
+                        self.charts_section(ui, a, b);
+                        section_gap(ui);
+                        self.stint_section(ui, analysis);
                     });
+            });
+    }
 
-                    if let Some(n) = open_best {
-                        self.comp_lap = Some(n);
+    fn laps_section(&mut self, ui: &mut egui::Ui, session: &LoadedSession, asked: &mut Asked) {
+        let analysis = &session.analysis;
+        let laps: Vec<&LapSummary> = analysis
+            .laps
+            .iter()
+            .filter(|l| analysis.resampled_laps.contains_key(&l.lap_number))
+            .collect();
+        for (tag, color) in [("A", REF_BLUE), ("B", COMP_ORANGE)] {
+            let is_a = tag == "A";
+            let shown = if is_a { self.ref_lap } else { self.comp_lap };
+            ui.horizontal(|ui| {
+                badge_box(ui, tag, color);
+                egui::ComboBox::from_id_salt(("lap_combo", tag))
+                    .selected_text(
+                        shown.map_or("Choose a lap".to_string(), |n| lap_label_text(analysis, n)),
+                    )
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        for l in laps.iter().filter(|l| !is_a || is_complete(l)) {
+                            let n = l.lap_number;
+                            let text = lap_label_text(analysis, n);
+                            if ui.selectable_label(shown == Some(n), text).clicked() {
+                                if is_a {
+                                    asked.lap_a = Some(n);
+                                } else {
+                                    self.comp_lap = Some(n);
+                                }
+                            }
+                        }
+                    });
+            });
+        }
+
+        let summary = |n: Option<i32>| analysis.laps.iter().find(|l| Some(l.lap_number) == n);
+        let (la, lb) = (summary(self.ref_lap), summary(self.comp_lap));
+        ui.horizontal(|ui| {
+            if let (Some(la), Some(lb)) = (la, lb) {
+                let diff = lb.lap_time_sec - la.lap_time_sec;
+                ui.label(RichText::new("B − A").color(INK_MUTED));
+                ui.label(
+                    RichText::new(format_delta(Some(diff), 3))
+                        .monospace()
+                        .size(17.0)
+                        .color(loss_color(diff, 0.005)),
+                );
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(lb.is_some_and(is_complete), egui::Button::new("Swap"))
+                    .on_disabled_hover_text("B is not a complete lap")
+                    .clicked()
+                {
+                    asked.lap_a = self.comp_lap;
+                    self.comp_lap = self.ref_lap;
+                }
+            });
+        });
+
+        if let (Some(la), Some(lb)) = (la, lb) {
+            // Conditions that explain part of a gap between two laps.
+            let mut rows = vec![
+                ("Track temp", la.track_temp_c, lb.track_temp_c, "°C"),
+                ("Fuel", la.fuel_start_liters, lb.fuel_start_liters, "L"),
+            ];
+            rows.retain(|(_, a, b, _)| a.is_some() || b.is_some());
+            // Settings only when the driver changed them in between.
+            for (i, (_, what, unit)) in DIALS.into_iter().enumerate() {
+                if let (Some(a), Some(b)) = (la.dials[i], lb.dials[i]) {
+                    if (a - b).abs() > 0.05 {
+                        rows.push((what, Some(a), Some(b), unit));
                     }
-                    if let Some(l) = open_lockup {
+                }
+            }
+            for (what, a, b, unit) in rows {
+                let decimals = usize::from(what == "Brake bias");
+                let v = |x: Option<f32>| x.map_or("?".to_string(), |x| format!("{x:.decimals$}"));
+                let text = format!("A {}  B {} {unit}", v(a), v(b));
+                value_row(ui, what, &text, INK_COLOR);
+            }
+        }
+
+        if self.overlay_combo_of(session).is_some() {
+            section_gap(ui);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("In-car overlay").color(INK_MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let shown = self.overlay_choice.as_deref().unwrap_or("Garage 61 lap");
+                    ui.add(egui::Label::new(shown).truncate());
+                });
+            });
+            ui.horizontal(|ui| {
+                if let Some(a) = self.ref_lap {
+                    let same_car = a != G61_LAP || !session.g61_other_car;
+                    if self.overlay_choice.as_deref() != Some(&*lap_label_text(analysis, a))
+                        && ui
+                            .add_enabled(same_car, egui::Button::new("Use lap A"))
+                            .on_hover_text(
+                                "Shows lap A and its beeps on the in-car overlay \
+                                 for this car and track",
+                            )
+                            .on_disabled_hover_text(
+                                "Garage 61 does not confirm that lap A is from this car",
+                            )
+                            .clicked()
+                    {
+                        asked.overlay = Some(OverlayAction::Use(a));
+                    }
+                }
+                if self.overlay_choice.is_some() && ui.button("Use Garage 61 lap").clicked() {
+                    asked.overlay = Some(OverlayAction::Clear);
+                }
+            });
+            if let Some(err) = &self.overlay_error {
+                ui.label(RichText::new(err).color(BRAKE_RED));
+            }
+        }
+    }
+
+    fn sectors_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        a: &ResampledLap,
+        b: &ResampledLap,
+        analysis: &DebriefAnalysis,
+    ) {
+        let w = ui.available_width();
+        let (mid, right) = (w * 0.56, w - 6.0);
+        table_row(
+            ui,
+            None,
+            &[
+                Cell::head(6.0, "Sector", INK_MUTED),
+                Cell::head(mid, "A", REF_BLUE).right(),
+                Cell::head(right, "B − A", INK_MUTED).right(),
+            ],
+        );
+        let (sa, sb) = (sector_times_4(a), sector_times_4(b));
+        for s in 0..4 {
+            let d = sb[s] - sa[s];
+            let name = format!("S{}", s + 1);
+            let row = [
+                Cell::text(6.0, &name),
+                Cell::number(mid, &format!("{:.3}", sa[s]), INK_COLOR),
+                Cell::number(right, &format_delta(Some(d), 3), loss_color(d, 0.01)),
+            ];
+            if table_row(ui, Some((&name, false)), &row).clicked() {
+                let len = analysis.meta.track_length_meters;
+                self.zoom_to([s, s + 1].map(|s| s as f64 * 0.25 * len));
+            }
+        }
+    }
+
+    fn charts_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        lap_a: &ResampledLap,
+        lap_b: Option<&ResampledLap>,
+    ) {
+        let lap_b = lap_b.filter(|b| b.lap_number != lap_a.lap_number);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Charts").strong());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Default").clicked() {
+                    self.charts = ChartSelection::default();
+                }
+            });
+        });
+        let c = &mut self.charts;
+        egui::Grid::new("charts_picker")
+            .num_columns(2)
+            .spacing(Vec2::new(10.0, 2.0))
+            .show(ui, |ui| {
+                ui.add(theme::checkbox(&mut c.speed, "Speed"));
+                ui.add(theme::checkbox(&mut c.pedals, "Pedals"));
+                ui.end_row();
+                ui.add(theme::checkbox(&mut c.steering, "Steering"));
+                ui.add(theme::checkbox(&mut c.steer_force, "Steering force"));
+                ui.end_row();
+                ui.add(theme::checkbox(&mut c.gear, "Gear"));
+                ui.add_enabled(
+                    has_balance(Some(lap_a)) || has_balance(lap_b),
+                    theme::checkbox(&mut c.balance, "Balance"),
+                )
+                .on_hover_text(
+                    "Steering compared with what this car needs there, in degrees.\n\
+                     + less lock (oversteer), − more lock (understeer)",
+                )
+                .on_disabled_hover_text(NO_BALANCE);
+                ui.end_row();
+                ui.add(theme::checkbox(&mut c.yaw_rate, "Yaw rate"));
+                ui.add(theme::checkbox(&mut c.lat_g, "Lateral g"));
+                ui.end_row();
+                ui.add(theme::checkbox(&mut c.rotation, "Rotation"));
+                ui.add_enabled(lap_b.is_some(), theme::checkbox(&mut c.gap, "Gap (B − A)"))
+                    .on_disabled_hover_text("Needs two laps");
+                ui.end_row();
+                ui.add_enabled(
+                    lap_b.is_some_and(|l| l.pos.is_some()) && lap_a.pos.is_some(),
+                    theme::checkbox(&mut c.line, "Line (B − A)"),
+                )
+                .on_hover_text(
+                    "Meters between the two laps' lines.\n\
+                     + B is to the left of A, − to the right",
+                )
+                .on_disabled_hover_text("Needs two laps with GPS position");
+                let mut split = !c.pedals_combined;
+                ui.add_enabled(c.pedals, theme::checkbox(&mut split, "Split pedals"))
+                    .on_hover_text("Throttle and brake in separate charts");
+                c.pedals_combined = !split;
+                ui.end_row();
+            });
+    }
+
+    fn stint_section(&mut self, ui: &mut egui::Ui, analysis: &DebriefAnalysis) {
+        value_row(
+            ui,
+            "Theoretical best",
+            &format_lap_time(self.cached_theo_best),
+            INK_COLOR,
+        );
+        // From your own best lap, whichever lap is A.
+        if let Some((best, theo)) = analysis.best_clean_lap_sec.zip(self.cached_theo_best) {
+            let gain = (best - theo).max(0.0);
+            let color = if gain > 0.0005 { GAIN_GREEN } else { INK_MUTED };
+            value_row(ui, "Potential gain", &format!("{gain:.3}s"), color);
+        }
+        if let Some(fuel) = analysis.fuel {
+            let text = format!("{:.2} L", fuel.median_l_per_lap);
+            value_row(ui, "Fuel per lap", &text, INK_COLOR).on_hover_text(format!(
+                "Median of {} clean laps, max {:.2} L",
+                fuel.lap_count, fuel.max_l_per_lap
+            ));
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Fuel for").color(INK_MUTED));
+                ui.add(
+                    egui::DragValue::new(&mut self.race_minutes)
+                        .range(1..=1440)
+                        .suffix(" min"),
+                );
+                let (laps, liters) = fuel.race_fuel_liters(self.race_minutes, 1);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(format!("{liters:.1} L")).monospace())
+                        .on_hover_text(format!(
+                            "{laps} laps and 1 spare. {:.1} L at your highest burn",
+                            f64::from(laps + 1) * fuel.max_l_per_lap
+                        ));
+                });
+            });
+        }
+        if let Some(ffb) = analysis.ffb {
+            let color = match ffb.clip_pct {
+                p if p >= 10.0 => BRAKE_RED,
+                p if p >= 2.0 || ffb.suggested_max_force_nm.is_some() => ABS_AMBER,
+                _ => INK_COLOR,
+            };
+            let text = format!("{:.1}%", ffb.clip_pct);
+            value_row(ui, "Force feedback clipping", &text, color).on_hover_text(format!(
+                "Share of cornering with the force at its limit.\n\
+                 99th percentile cornering torque {:.1} N·m, max force {:.1} N·m",
+                ffb.p99_torque_nm, ffb.max_ffb_nm
+            ));
+            if let Some(nm) = ffb.suggested_max_force_nm {
+                let text = format!("at least {nm:.0} N·m");
+                value_row(ui, "Raise max force to", &text, color);
+            }
+        }
+    }
+
+    /// Map, corner losses and the open corner, then the charts.
+    fn workspace(&mut self, ctx: &egui::Context, analysis: &DebriefAnalysis, a: &ResampledLap) {
+        let b = self.comp_lap.and_then(|n| analysis.resampled_laps.get(&n));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(BG_COLOR).inner_margin(10.0))
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::splat(GAP);
+                // With enough height the corner stays in view while the charts scroll.
+                if ui.available_height() >= 720.0 && ui.available_width() >= SIDE_BY_SIDE {
+                    self.corners_row(ui, analysis, a, b);
+                    self.telemetry(ui, analysis, a, b, true);
+                } else {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink(false)
+                        .show(ui, |ui| {
+                            ui.set_max_width(ui.available_width() - SCROLL_BAR);
+                            self.corners_row(ui, analysis, a, b);
+                            self.telemetry(ui, analysis, a, b, false);
+                        });
+                }
+            });
+    }
+
+    /// The open corner. Without one, the corner that costs the most on the stretch in view, or
+    /// the nearest one when that has none.
+    fn shown_corner(&self, track_len: f64) -> Option<&CornerSegment> {
+        let all = self.cached_segments.iter();
+        let is_open = |s: &&CornerSegment| self.active_segment_id.as_ref() == Some(&s.id);
+        if let Some(open) = all.clone().find(is_open) {
+            return Some(open);
+        }
+        let [from, to] = self.zoomed;
+        let apex = |s: &CornerSegment| s.apex_pct * track_len;
+        let in_view = all.clone().filter(|s| (from..=to).contains(&apex(s)));
+        in_view
+            .max_by(|a, b| a.median_loss_sec.total_cmp(&b.median_loss_sec))
+            .or_else(|| {
+                let away = |s: &CornerSegment| (apex(s) - (from + to) / 2.0).abs();
+                all.min_by(|a, b| away(a).total_cmp(&away(b)))
+            })
+    }
+
+    fn corners_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        analysis: &DebriefAnalysis,
+        a: &ResampledLap,
+        b: Option<&ResampledLap>,
+    ) {
+        const H: f32 = 252.0;
+        let w = ui.available_width();
+        let map_w = (w * 0.27).clamp(230.0, 360.0);
+        let side_by_side = w >= SIDE_BY_SIDE;
+        let table_w = if side_by_side {
+            (w * 0.34).clamp(340.0, 440.0)
+        } else {
+            w - map_w - GAP
+        };
+        let shown = self
+            .shown_corner(analysis.meta.track_length_meters)
+            .cloned();
+        ui.horizontal_top(|ui| {
+            panel(ui, Vec2::new(map_w, H), |ui| {
+                self.map_panel(ui, analysis, b.unwrap_or(a), shown.as_ref());
+            });
+            panel(ui, Vec2::new(table_w, H), |ui| {
+                self.losses_panel(ui, analysis, shown.as_ref());
+            });
+            if let (true, Some(seg)) = (side_by_side, &shown) {
+                let rest = w - map_w - table_w - 2.0 * GAP;
+                panel(ui, Vec2::new(rest, H), |ui| {
+                    self.corner_panel(ui, analysis, a, b, seg);
+                });
+            }
+        });
+        if let (false, Some(seg)) = (side_by_side, &shown) {
+            panel(ui, Vec2::new(w, 0.0), |ui| {
+                self.corner_panel(ui, analysis, a, b, seg);
+            });
+        }
+    }
+
+    fn map_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        analysis: &DebriefAnalysis,
+        lap: &ResampledLap,
+        shown: Option<&CornerSegment>,
+    ) {
+        if !has_balance(Some(lap)) && self.track_trace == TrackTraceMode::Balance {
+            self.track_trace = TrackTraceMode::Pedals;
+        }
+        ui.horizontal(|ui| {
+            let play = if self.playing { "Pause" } else { "Play" };
+            if ui.button(play).clicked() {
+                self.playing = !self.playing;
+            }
+            egui::ComboBox::from_id_salt("playback_speed")
+                .selected_text(format!("{}x", self.playback_speed))
+                .width(58.0)
+                .show_ui(ui, |ui| {
+                    for spd in [0.25f32, 0.5, 1.0, 2.0] {
+                        ui.selectable_value(&mut self.playback_speed, spd, format!("{spd}x"));
+                    }
+                });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                egui::ComboBox::from_id_salt("track_trace")
+                    .selected_text(self.track_trace.name())
+                    .width(84.0)
+                    .show_ui(ui, |ui| {
+                        for mode in TrackTraceMode::ALL {
+                            ui.add_enabled_ui(
+                                mode != TrackTraceMode::Balance || has_balance(Some(lap)),
+                                |ui| {
+                                    ui.selectable_value(&mut self.track_trace, mode, mode.name())
+                                        .on_disabled_hover_text(NO_BALANCE);
+                                },
+                            );
+                        }
+                    });
+            });
+        });
+        ui.spacing_mut().interact_size.y = 16.0;
+        let legend_h = 16.0;
+        if let Some(outline) = &analysis.track_outline {
+            let track_len = analysis.meta.track_length_meters;
+            let size = Vec2::new(ui.available_width(), ui.available_height() - legend_h - 6.0);
+            draw_telemetry_track_map(
+                ui,
+                size,
+                outline,
+                lap,
+                self.track_trace,
+                analysis.steer_fit.map_or(f32::MAX, |f| f.notable_deg),
+                &self.cached_segments,
+                shown,
+                self.cursor_meters.map(|m| (m / track_len).clamp(0.0, 1.0)),
+            );
+        }
+        ui.horizontal(|ui| {
+            ui.set_height(legend_h);
+            for (color, what) in self.track_trace.legend() {
+                let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.0), egui::Sense::hover());
+                ui.painter().circle_filled(dot.center(), 4.0, color);
+                ui.label(RichText::new(what).size(12.0).color(INK_MUTED));
+                ui.add_space(4.0);
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let is_b = Some(lap.lap_number) == self.comp_lap;
+                let (text, color) = if is_b {
+                    ("Lap B", COMP_ORANGE)
+                } else {
+                    ("Lap A", REF_BLUE)
+                };
+                ui.label(RichText::new(text).size(12.0).color(color));
+            });
+        });
+    }
+
+    fn losses_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        analysis: &DebriefAnalysis,
+        shown: Option<&CornerSegment>,
+    ) {
+        let track_len = analysis.meta.track_length_meters;
+        let laps = compared_laps(analysis);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Corner losses").size(15.0).strong())
+                .on_hover_text(format!("Your {laps} laps against lap A"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.selectable_value(&mut self.sort_mode, SortMode::TrackOrder, "Track order");
+                ui.selectable_value(&mut self.sort_mode, SortMode::BiggestLoss, "Biggest");
+            });
+        });
+
+        let mut sorted = self.cached_segments.clone();
+        match self.sort_mode {
+            SortMode::BiggestLoss => {
+                sorted.sort_by(|a, b| b.median_loss_sec.total_cmp(&a.median_loss_sec))
+            }
+            SortMode::TrackOrder => sorted.sort_by_key(|s| s.index),
+        }
+
+        let w = ui.available_width();
+        let cols = [0.38, 0.52, 0.74].map(|f| w * f);
+        let last = w - 6.0;
+        table_row(
+            ui,
+            None,
+            &[
+                Cell::head(6.0, "Turn", INK_MUTED),
+                Cell::head(cols[0], "Median vs A", INK_MUTED).right(),
+                Cell::head(cols[1], "Laps", INK_MUTED).right(),
+                Cell::head(cols[2], "Brake ± m", INK_MUTED).right(),
+                Cell::head(last, "Apex range", INK_MUTED).right(),
+            ],
+        )
+        .on_hover_text(format!(
+            "Median vs A: time lost to lap A in a typical {laps} lap\n\
+             Laps: how many {laps} laps lose more than 0.04 s there\n\
+             Brake: how much your braking point varies\n\
+             Apex range: km/h between your slowest and fastest minimum speed"
+        ));
+
+        let found = analysis.lockups.as_deref().unwrap_or(&[]);
+        let below = found.len().min(3) as f32 * ROW_H;
+        egui::ScrollArea::vertical()
+            .id_salt("corner_losses")
+            .max_height((ui.available_height() - below - 6.0).max(60.0))
+            .show(ui, |ui| {
+                for seg in &sorted {
+                    let spread = seg
+                        .brake_point_spread_meters
+                        .map_or("–".to_string(), |v| format!("{v:.1}"));
+                    let laps = format!("{}/{}", seg.recurrence_count, seg.clean_lap_count);
+                    let row = [
+                        Cell::text(6.0, &seg.label),
+                        Cell::number(
+                            cols[0],
+                            &format_delta(Some(seg.median_loss_sec), 3),
+                            loss_color(seg.median_loss_sec, 0.04),
+                        ),
+                        Cell::number(cols[1], &laps, INK_COLOR),
+                        Cell::number(cols[2], &spread, INK_COLOR),
+                        Cell::number(
+                            last,
+                            &format!("{:.1}", seg.apex_speed_spread_kph),
+                            INK_COLOR,
+                        ),
+                    ];
+                    let is_shown = shown.is_some_and(|s| s.id == seg.id);
+                    if table_row(ui, Some((&seg.label, is_shown)), &row).clicked() {
+                        self.toggle_corner(seg, track_len);
+                    }
+                }
+            });
+
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .id_salt("lockups")
+            .show(ui, |ui| {
+                for l in found {
+                    let text = lockup_text(l, &self.cached_segments);
+                    if table_row(ui, Some((&text, false)), &[Cell::text(6.0, &text)])
+                        .on_hover_text(
+                            "Time against the median of your other laps, from just before \
+                             the lockup to just after it",
+                        )
+                        .clicked()
+                    {
                         self.comp_lap = Some(l.lap_number);
-                        self.active_segment_id = None;
-                        self.pending_x_bounds =
-                            Some([l.window.0, l.window.1].map(|p| f64::from(p) * track_len));
+                        self.zoom_to([l.window.0, l.window.1].map(|p| f64::from(p) * track_len));
                         self.cursor_meters = Some(f64::from(l.pct) * track_len);
                     }
-                    if let Some(seg) = toggle_segment {
-                        if self.active_segment_id.as_deref() == Some(seg.id.as_str()) {
-                            self.active_segment_id = None;
-                            self.pending_x_bounds = Some([0.0, track_len]);
-                        } else {
-                            self.active_segment_id = Some(seg.id.clone());
-                            let pad = track_len * 0.018;
-                            self.pending_x_bounds = Some([
-                                (seg.start_meters - pad).max(0.0),
-                                (seg.end_meters + pad).min(track_len),
-                            ]);
-                            self.cursor_meters = Some(seg.apex_pct * track_len);
-                        }
-                    }
+                }
+            });
+    }
 
-                    ui.add_space(10.0);
+    /// Zooms to the corner, or back to the full lap when it is open already.
+    fn toggle_corner(&mut self, seg: &CornerSegment, track_len: f64) {
+        if self.active_segment_id.as_deref() == Some(seg.id.as_str()) {
+            self.zoom_to([0.0, track_len]);
+            return;
+        }
+        let pad = track_len * 0.018;
+        self.zoom_to([
+            (seg.start_meters - pad).max(0.0),
+            (seg.end_meters + pad).min(track_len),
+        ]);
+        self.active_segment_id = Some(seg.id.clone());
+        self.cursor_meters = Some(seg.apex_pct * track_len);
+    }
 
-                    // Dynamic Synchronized Telemetry Stack
-                    if let Some([x0, x1]) = ui
-                        .ctx()
-                        .data_mut(|d| d.remove_temp::<[f64; 2]>(egui::Id::new(DRAG_ZOOM_REQ)))
-                    {
-                        self.active_segment_id = None;
-                        self.pending_x_bounds = Some([x0.max(0.0), x1.min(track_len)]);
-                    }
-                    let set_bounds = self.pending_x_bounds.take();
-                    if let Some(ref_l) = ref_lap {
-                        panel_frame().show(ui, |ui| {
-                            let comp_r = comp_lap.unwrap_or(ref_l);
-
-                            // Live crosshair coaching bar
-                            ui.horizontal_wrapped(|ui| {
-                                if let Some(cm) = cursor_m {
-                                    let bin = ((cm / track_len).clamp(0.0, 1.0)
-                                        * (ref_l.bins - 1) as f64)
-                                        .round()
-                                        as usize;
-                                    ui.label(
-                                        RichText::new(format!("{:.0} m", cm))
-                                            .monospace()
-                                            .strong()
-                                            .color(INK_COLOR),
-                                    );
-                                    ui.separator();
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Thr {:.0}/{:.0}%  Brk {:.0}/{:.0}%",
-                                            ref_l.throttle_pct[bin],
-                                            comp_r.throttle_pct[bin],
-                                            ref_l.brake_pct[bin],
-                                            comp_r.brake_pct[bin],
-                                        ))
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(INK_MUTED),
-                                    );
-                                    ui.separator();
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Steer {:+.0}/{:+.0}°",
-                                            ref_l.steering_deg[bin], comp_r.steering_deg[bin],
-                                        ))
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(REF_BLUE),
-                                    );
-                                    ui.separator();
-                                    let src_tag = if analysis.meta.steer_force_estimated {
-                                        "est."
-                                    } else {
-                                        "meas."
-                                    };
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Force {:+.1}/{:+.1} N·m ({:.0}/{:.0}% FFB, {})",
-                                            ref_l.steer_force_nm[bin],
-                                            comp_r.steer_force_nm[bin],
-                                            ref_l.steer_force_pct[bin],
-                                            comp_r.steer_force_pct[bin],
-                                            src_tag,
-                                        ))
-                                        .monospace()
-                                        .size(11.5)
-                                        .strong()
-                                        .color(COMP_ORANGE),
-                                    );
-                                    ui.separator();
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Lat {:.2}G{}",
-                                            comp_r.lat_g[bin],
-                                            comp_r.balance_deg.as_ref().map_or(
-                                                String::new(),
-                                                |v| format!(" · Bal {:+.0}°", v[bin])
-                                            )
-                                        ))
-                                        .monospace()
-                                        .size(11.5)
-                                        .color(INK_MUTED),
-                                    );
-                                }
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui.small_button("Reset zoom").clicked() {
-                                            reset_zoom_clicked = true;
-                                        }
-                                    },
-                                );
-                            });
-                            ui.add_space(6.0);
-
-                            let gap_from = self
-                                .active_segment_id
-                                .as_deref()
-                                .and_then(|id| self.cached_segments.iter().find(|s| s.id == id))
-                                .map(|s| (s.start_pct, s.label.clone()));
-                            let link_group = ui.id().with("studio_link");
-                            let x_m =
-                                |b: usize, bins: usize| (b as f64 / (bins - 1) as f64) * track_len;
-                            let mut hovered_x: Option<f64> = None;
-
-                            plot_turn_labels(
-                                ui,
-                                link_group,
-                                set_bounds,
-                                &self.cached_segments,
-                                track_len,
-                            );
-
-                            // Pedals (combined or split)
-                            if self.charts.pedals {
-                                if self.charts.pedals_combined {
-                                    Plot::new("p_pedals")
-                                        .height(104.0)
-                                        .link_axis(link_group, [true, false])
-                                        .link_cursor(link_group, [true, false])
-                                        .show_axes([false, true])
-                                        .y_axis_min_width(Y_AXIS_WIDTH)
-                                        .allow_boxed_zoom(false)
-                                        .allow_drag(false)
-                                        .allow_zoom([true, false])
-                                        .allow_scroll([true, false])
-                                        .allow_double_click_reset(false)
-                                        .show(ui, |plot_ui| {
-                                            drag_select_zoom(plot_ui);
-                                            if let Some([x0, x1]) = set_bounds {
-                                                plot_ui.set_plot_bounds(PlotBounds::from_min_max(
-                                                    [x0, -4.0],
-                                                    [x1, 105.0],
-                                                ));
-                                            }
-                                            let r_thr: PlotPoints = (0..ref_l.bins)
-                                                .map(|b| {
-                                                    [
-                                                        x_m(b, ref_l.bins),
-                                                        ref_l.throttle_pct[b] as f64,
-                                                    ]
-                                                })
-                                                .collect();
-                                            let c_thr: PlotPoints = (0..comp_r.bins)
-                                                .map(|b| {
-                                                    [
-                                                        x_m(b, comp_r.bins),
-                                                        comp_r.throttle_pct[b] as f64,
-                                                    ]
-                                                })
-                                                .collect();
-                                            let c_brk: PlotPoints = (0..comp_r.bins)
-                                                .map(|b| {
-                                                    [
-                                                        x_m(b, comp_r.bins),
-                                                        comp_r.brake_pct[b] as f64,
-                                                    ]
-                                                })
-                                                .collect();
-                                            let r_brk: PlotPoints = (0..ref_l.bins)
-                                                .map(|b| {
-                                                    [x_m(b, ref_l.bins), ref_l.brake_pct[b] as f64]
-                                                })
-                                                .collect();
-                                            plot_ui.line(
-                                                Line::new(r_brk)
-                                                    .name("A Brake %")
-                                                    .color(brk_col.gamma_multiply(0.75))
-                                                    .style(egui_plot::LineStyle::Dashed {
-                                                        length: 6.0,
-                                                    })
-                                                    .width(1.2),
-                                            );
-                                            plot_ui.line(
-                                                Line::new(r_thr)
-                                                    .name("A Throttle %")
-                                                    .color(REF_BLUE)
-                                                    .fill(0.0)
-                                                    .width(1.2),
-                                            );
-                                            plot_ui.line(
-                                                Line::new(c_thr)
-                                                    .name("B Throttle %")
-                                                    .color(thr_col)
-                                                    .width(1.7),
-                                            );
-                                            plot_ui.line(
-                                                Line::new(c_brk)
-                                                    .name("B Brake %")
-                                                    .color(brk_col)
-                                                    .width(1.7),
-                                            );
-                                            plot_abs(plot_ui, ref_l, "A ABS", track_len);
-                                            if let Some(b) = comp_lap {
-                                                plot_abs(plot_ui, b, "B ABS", track_len);
-                                            }
-                                            if let Some(p) = plot_ui.pointer_coordinate() {
-                                                hovered_x = Some(p.x);
-                                            }
-                                        });
-                                } else {
-                                    // Separate Throttle & Brake charts
-                                    plot_dual_channel(
-                                        ui,
-                                        "p_throttle",
-                                        "Throttle (%)",
-                                        80.0,
-                                        link_group,
-                                        set_bounds,
-                                        [-4.0, 105.0],
-                                        false,
-                                        ref_l,
-                                        comp_lap,
-                                        track_len,
-                                        |l| &l.throttle_pct,
-                                        REF_BLUE,
-                                        thr_col,
-                                        &mut hovered_x,
-                                    );
-                                    plot_dual_channel(
-                                        ui,
-                                        "p_brake",
-                                        "Brake (%)",
-                                        80.0,
-                                        link_group,
-                                        set_bounds,
-                                        [-4.0, 105.0],
-                                        false,
-                                        ref_l,
-                                        comp_lap,
-                                        track_len,
-                                        |l| &l.brake_pct,
-                                        REF_BLUE,
-                                        brk_col,
-                                        &mut hovered_x,
-                                    );
-                                }
-                            }
-
-                            if self.charts.steering {
-                                plot_dual_channel(
-                                    ui,
-                                    "p_steer",
-                                    "Steering (°)",
-                                    108.0,
-                                    link_group,
-                                    set_bounds,
-                                    [-45.0, 45.0],
-                                    true,
-                                    ref_l,
-                                    comp_lap,
-                                    track_len,
-                                    |l| &l.steering_deg,
-                                    REF_BLUE,
-                                    COMP_ORANGE,
-                                    &mut hovered_x,
-                                );
-                            }
-
-                            if self.charts.steer_force {
-                                let limit_nm = analysis.meta.max_ffb_nm as f64 * 0.85;
-                                Plot::new("p_force")
-                                    .height(114.0)
-                                    .link_axis(link_group, [true, false])
-                                    .link_cursor(link_group, [true, false])
-                                    .show_axes([false, true])
-                                    .y_axis_min_width(Y_AXIS_WIDTH)
-                                    .allow_boxed_zoom(false)
-                                    .allow_drag(false)
-                                    .allow_zoom([true, false])
-                                    .allow_scroll([true, false])
-                                    .allow_double_click_reset(false)
-                                    .show(ui, |plot_ui| {
-                                        drag_select_zoom(plot_ui);
-                                        if let Some([x0, x1]) = set_bounds {
-                                            plot_ui.set_plot_bounds(PlotBounds::from_min_max(
-                                                [x0, -24.0],
-                                                [x1, 24.0],
-                                            ));
-                                        }
-                                        plot_ui.hline(HLine::new(0.0).color(BORDER_COLOR));
-                                        for lv in [limit_nm, -limit_nm] {
-                                            plot_ui.hline(
-                                                HLine::new(lv)
-                                                    .color(Color32::from_rgba_unmultiplied(
-                                                        0xFF, 0x7A, 0x3D, 75,
-                                                    ))
-                                                    .style(egui_plot::LineStyle::Dashed {
-                                                        length: 4.0,
-                                                    }),
-                                            );
-                                        }
-                                        let rf: PlotPoints = (0..ref_l.bins)
-                                            .map(|b| {
-                                                [x_m(b, ref_l.bins), ref_l.steer_force_nm[b] as f64]
-                                            })
-                                            .collect();
-                                        plot_ui.line(
-                                            Line::new(rf)
-                                                .name("A Steer force (N·m)")
-                                                .color(REF_BLUE)
-                                                .width(1.5),
-                                        );
-                                        if let Some(cl) = comp_lap {
-                                            let cf: PlotPoints = (0..cl.bins)
-                                                .map(|b| {
-                                                    [x_m(b, cl.bins), cl.steer_force_nm[b] as f64]
-                                                })
-                                                .collect();
-                                            plot_ui.line(
-                                                Line::new(cf)
-                                                    .name("B Steer force (N·m)")
-                                                    .color(COMP_ORANGE)
-                                                    .width(1.75),
-                                            );
-                                        }
-                                        if let Some(p) = plot_ui.pointer_coordinate() {
-                                            hovered_x = Some(p.x);
-                                        }
-                                    });
-                            }
-
-                            if self.charts.speed {
-                                Plot::new("p_speed")
-                                    .height(106.0)
-                                    .link_axis(link_group, [true, false])
-                                    .link_cursor(link_group, [true, false])
-                                    .show_axes([false, true])
-                                    .y_axis_min_width(Y_AXIS_WIDTH)
-                                    .allow_boxed_zoom(false)
-                                    .allow_drag(false)
-                                    .allow_zoom([true, false])
-                                    .allow_scroll([true, false])
-                                    .allow_double_click_reset(false)
-                                    .show(ui, |plot_ui| {
-                                        drag_select_zoom(plot_ui);
-                                        fit_y_bounds(
-                                            plot_ui,
-                                            set_bounds,
-                                            speed_y_bounds(
-                                                ref_l,
-                                                comp_lap,
-                                                self.show_envelope
-                                                    .then_some(self.cached_envelope.as_ref())
-                                                    .flatten(),
-                                            ),
-                                        );
-                                        if self.show_envelope {
-                                            if let Some(ref env) = self.cached_envelope {
-                                                let mut poly = Vec::with_capacity(env.bins * 2);
-                                                for b in 0..env.bins {
-                                                    poly.push([
-                                                        x_m(b, env.bins),
-                                                        env.speed_max[b] as f64,
-                                                    ]);
-                                                }
-                                                for b in (0..env.bins).rev() {
-                                                    poly.push([
-                                                        x_m(b, env.bins),
-                                                        env.speed_min[b] as f64,
-                                                    ]);
-                                                }
-                                                plot_ui.polygon(
-                                                    Polygon::new(PlotPoints::new(poly))
-                                                        .fill_color(
-                                                            Color32::from_rgba_unmultiplied(
-                                                                0x4E, 0x8B, 0xFF, 28,
-                                                            ),
-                                                        )
-                                                        .stroke(Stroke::NONE),
-                                                );
-                                            }
-                                        }
-                                        let rp: PlotPoints = (0..ref_l.bins)
-                                            .map(|b| {
-                                                [x_m(b, ref_l.bins), ref_l.speed_kph[b] as f64]
-                                            })
-                                            .collect();
-                                        plot_ui.line(
-                                            Line::new(rp)
-                                                .name("A Speed (km/h)")
-                                                .color(REF_BLUE)
-                                                .width(1.6),
-                                        );
-                                        if let Some(cl) = comp_lap {
-                                            let cp: PlotPoints = (0..cl.bins)
-                                                .map(|b| [x_m(b, cl.bins), cl.speed_kph[b] as f64])
-                                                .collect();
-                                            plot_ui.line(
-                                                Line::new(cp)
-                                                    .name("B Speed (km/h)")
-                                                    .color(COMP_ORANGE)
-                                                    .width(1.7),
-                                            );
-                                        }
-                                        if let Some(p) = plot_ui.pointer_coordinate() {
-                                            hovered_x = Some(p.x);
-                                        }
-                                    });
-                            }
-
-                            if self.charts.gear {
-                                Plot::new("p_gear")
-                                    .height(74.0)
-                                    .link_axis(link_group, [true, false])
-                                    .link_cursor(link_group, [true, false])
-                                    .show_axes([false, true])
-                                    .y_axis_min_width(Y_AXIS_WIDTH)
-                                    .allow_boxed_zoom(false)
-                                    .allow_drag(false)
-                                    .allow_zoom([true, false])
-                                    .allow_scroll([true, false])
-                                    .allow_double_click_reset(false)
-                                    .show(ui, |plot_ui| {
-                                        drag_select_zoom(plot_ui);
-                                        let max_gear = ref_l
-                                            .gear
-                                            .iter()
-                                            .chain(comp_lap.iter().flat_map(|cl| cl.gear.iter()))
-                                            .copied()
-                                            .max()
-                                            .unwrap_or(6)
-                                            .max(6);
-                                        fit_y_bounds(
-                                            plot_ui,
-                                            set_bounds,
-                                            [0.5, max_gear as f64 + 0.5],
-                                        );
-                                        let rg: PlotPoints = (0..ref_l.bins)
-                                            .map(|b| [x_m(b, ref_l.bins), ref_l.gear[b] as f64])
-                                            .collect();
-                                        plot_ui.line(
-                                            Line::new(rg).name("A Gear").color(REF_BLUE).width(1.5),
-                                        );
-                                        if let Some(cl) = comp_lap {
-                                            let cg: PlotPoints = (0..cl.bins)
-                                                .map(|b| [x_m(b, cl.bins), cl.gear[b] as f64])
-                                                .collect();
-                                            plot_ui.line(
-                                                Line::new(cg)
-                                                    .name("B Gear")
-                                                    .color(COMP_ORANGE)
-                                                    .width(1.6),
-                                            );
-                                        }
-                                        if let Some(p) = plot_ui.pointer_coordinate() {
-                                            hovered_x = Some(p.x);
-                                        }
-                                    });
-                            }
-
-                            if self.charts.balance
-                                && (has_balance(ref_lap) || has_balance(comp_lap))
-                            {
-                                plot_dual_channel(
-                                    ui,
-                                    "p_balance",
-                                    "Balance (° of steering)",
-                                    90.0,
-                                    link_group,
-                                    set_bounds,
-                                    [-15.0, 15.0],
-                                    true,
-                                    ref_l,
-                                    comp_lap,
-                                    track_len,
-                                    |l| l.balance_deg.as_deref().unwrap_or(&[]),
-                                    REF_BLUE,
-                                    COMP_ORANGE,
-                                    &mut hovered_x,
-                                );
-                            }
-
-                            if self.charts.yaw_rate {
-                                plot_dual_channel(
-                                    ui,
-                                    "p_yaw",
-                                    "Yaw rate (°/s)",
-                                    86.0,
-                                    link_group,
-                                    set_bounds,
-                                    [-45.0, 45.0],
-                                    false,
-                                    ref_l,
-                                    comp_lap,
-                                    track_len,
-                                    |l| &l.yaw_rate_deg_s,
-                                    REF_BLUE,
-                                    COMP_ORANGE,
-                                    &mut hovered_x,
-                                );
-                            }
-
-                            if self.charts.lat_g {
-                                plot_dual_channel(
-                                    ui,
-                                    "p_latg",
-                                    "Lateral g (G)",
-                                    86.0,
-                                    link_group,
-                                    set_bounds,
-                                    [-2.5, 2.5],
-                                    false,
-                                    ref_l,
-                                    comp_lap,
-                                    track_len,
-                                    |l| &l.lat_g,
-                                    REF_BLUE,
-                                    COMP_ORANGE,
-                                    &mut hovered_x,
-                                );
-                            }
-
-                            if self.charts.rotation {
-                                plot_dual_channel(
-                                    ui,
-                                    "p_rotation",
-                                    "Rotation (°/s²)",
-                                    86.0,
-                                    link_group,
-                                    set_bounds,
-                                    [-90.0, 90.0],
-                                    false,
-                                    ref_l,
-                                    comp_lap,
-                                    track_len,
-                                    |l| &l.rotation_deg_s2,
-                                    REF_BLUE,
-                                    COMP_ORANGE,
-                                    &mut hovered_x,
-                                );
-                            }
-
-                            if self.charts.line {
-                                if let Some(off) = comp_lap.and_then(|b| line_offset(ref_l, b)) {
-                                    plot_difference(
-                                        ui,
-                                        "p_line",
-                                        "B left (+) / right (−) of A (m)".to_string(),
-                                        false,
-                                        link_group,
-                                        set_bounds,
-                                        1.0,
-                                        &off,
-                                        track_len,
-                                        &mut hovered_x,
-                                    );
-                                }
-                            }
-
-                            if self.charts.gap {
-                                let gap: Vec<f64> = comp_lap.map_or(Vec::new(), |b| {
-                                    std::iter::zip(&b.elapsed_time, &ref_l.elapsed_time)
-                                        .map(|(b, a)| f64::from(b - a))
-                                        .collect()
-                                });
-                                // With a corner open the gap starts from zero there.
-                                let (zero, name) = match &gap_from {
-                                    Some((pct, turn)) if !gap.is_empty() => (
-                                        gap[(pct * (gap.len() - 1) as f64).round() as usize],
-                                        format!("Gap B − A from {turn} (s)"),
-                                    ),
-                                    _ => (0.0, "Gap B − A (s)".to_string()),
-                                };
-                                let gap: Vec<f64> = gap.iter().map(|g| g - zero).collect();
-                                plot_difference(
-                                    ui,
-                                    "p_gap",
-                                    name,
-                                    true,
-                                    link_group,
-                                    set_bounds,
-                                    0.2,
-                                    &gap,
-                                    track_len,
-                                    &mut hovered_x,
-                                );
-                            }
-
-                            if let Some(x) = hovered_x {
-                                new_cursor_meters = Some(x.clamp(0.0, track_len));
-                            }
-                        });
-                    }
-
-                    ui.add_space(10.0);
-
-                    // Stint Pace Strip
-                    panel_frame().show(ui, |ui| {
-                        ui.label(
-                            RichText::new("Stint pace (clean laps vs theoretical best)")
-                                .strong()
-                                .size(13.5)
-                                .color(INK_COLOR),
-                        );
-                        Plot::new("plot_pace")
-                            .height(105.0)
-                            .x_axis_label("Lap")
-                            .show(ui, |plot_ui| {
-                                if let Some(theo) = self.cached_theo_best {
-                                    plot_ui.hline(
-                                        HLine::new(theo)
-                                            .name("Theoretical best")
-                                            .color(GAIN_GREEN)
-                                            .style(egui_plot::LineStyle::Dashed { length: 6.0 }),
-                                    );
-                                }
-                                let clean_line: PlotPoints = analysis
-                                    .laps
-                                    .iter()
-                                    .filter(|l| l.is_clean && l.lap_number != G61_LAP)
-                                    .map(|l| [l.lap_number as f64, l.lap_time_sec])
-                                    .collect();
-                                plot_ui.line(
-                                    Line::new(clean_line)
-                                        .name("Clean laps")
-                                        .color(INK_COLOR)
-                                        .width(1.6),
-                                );
-                                let pts: Vec<PlotPoint> = analysis
-                                    .laps
-                                    .iter()
-                                    .filter(|l| l.is_clean && l.lap_number != G61_LAP)
-                                    .map(|l| PlotPoint::new(l.lap_number as f64, l.lap_time_sec))
-                                    .collect();
-                                plot_ui.points(
-                                    Points::new(PlotPoints::Owned(pts))
-                                        .name("Lap")
-                                        .color(REF_BLUE)
-                                        .radius(4.0),
-                                );
-                            });
+    /// What lap B did differently from lap A in one corner.
+    fn corner_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        analysis: &DebriefAnalysis,
+        a: &ResampledLap,
+        b: Option<&ResampledLap>,
+        seg: &CornerSegment,
+    ) {
+        let track_len = analysis.meta.track_length_meters;
+        let Some(b) = b.filter(|b| b.lap_number != a.lap_number) else {
+            ui.label(RichText::new(&seg.label).size(19.0).strong());
+            let why = if analysis.resampled_laps.len() > 1 {
+                "Choose another lap as B to compare."
+            } else {
+                "This recording has no other lap to compare."
+            };
+            ui.label(RichText::new(why).color(INK_MUTED));
+            return;
+        };
+        let c = compare_corner(a, b, &self.cached_segments, seg, track_len);
+        // The straight stays out, as it does in the table of losses.
+        let total = c.entry_sec + c.exit_sec;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&seg.label).size(19.0).strong());
+            let text = match total {
+                t if t.abs() < 0.005 => "B and A are level".to_string(),
+                t if t > 0.0 => format!("B loses {t:.2} s"),
+                t => format!("B gains {:.2} s", -t),
+            };
+            ui.label(
+                RichText::new(text)
+                    .size(19.0)
+                    .color(loss_color(total, 0.005)),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let open = self.active_segment_id.as_ref() == Some(&seg.id);
+                if !open && ui.button("Zoom in").clicked() {
+                    self.toggle_corner(seg, track_len);
+                }
+            });
+        });
+        ui.spacing_mut().interact_size.y = 16.0;
+        ui.horizontal(|ui| {
+            for (what, sec) in [
+                ("Entry", c.entry_sec),
+                ("Exit", c.exit_sec),
+                ("Straight after", c.straight_sec),
+            ] {
+                ui.label(RichText::new(what).color(INK_MUTED));
+                ui.label(
+                    RichText::new(format_delta(Some(sec), 2))
+                        .monospace()
+                        .color(loss_color(sec, 0.01)),
+                );
+                ui.add_space(8.0);
+            }
+        });
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .id_salt("corner_facts")
+            .max_height((ui.available_height() - 34.0).max(100.0))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                for (what, value) in corner_facts(&c) {
+                    // Same colour as the ABS parts of the brake trace.
+                    let color = if what == "ABS on" {
+                        ABS_AMBER
+                    } else {
+                        INK_COLOR
+                    };
+                    ui.horizontal_top(|ui| {
+                        let name = ui.label(RichText::new(what).color(INK_MUTED));
+                        ui.add_space(112.0 - name.rect.width());
+                        ui.add(egui::Label::new(RichText::new(value).color(color)).wrap());
                     });
+                }
+            });
+        if let Some(n) = seg.faster_lap.filter(|n| *n != b.lap_number) {
+            ui.add_space(4.0);
+            if ui
+                .button(format!("Set B to lap {n}, the fastest here"))
+                .clicked()
+            {
+                self.comp_lap = Some(n);
+            }
+        }
+    }
+
+    /// The charts and the stint's lap times. `fill`: takes the height that is left and scrolls
+    /// inside it.
+    fn telemetry(
+        &mut self,
+        ui: &mut egui::Ui,
+        analysis: &DebriefAnalysis,
+        a: &ResampledLap,
+        b: Option<&ResampledLap>,
+        fill: bool,
+    ) {
+        let track_len = analysis.meta.track_length_meters;
+        let request = ui
+            .ctx()
+            .data_mut(|d| d.remove_temp::<[f64; 2]>(egui::Id::new(DRAG_ZOOM_REQ)));
+        if let Some([x0, x1]) = request {
+            self.zoom_to([x0.max(0.0), x1.min(track_len)]);
+        }
+        let height = if fill { ui.available_height() } else { 0.0 };
+        let size = Vec2::new(ui.available_width(), height);
+        let b = b.filter(|b| b.lap_number != a.lap_number);
+        panel(ui, size, |ui| {
+            ui.horizontal(|ui| {
+                for (tag, lap, color) in [("A", Some(a), REF_BLUE), ("B", b, COMP_ORANGE)] {
+                    let Some(lap) = lap else {
+                        continue;
+                    };
+                    let (line, _) =
+                        ui.allocate_exact_size(Vec2::new(18.0, 12.0), egui::Sense::hover());
+                    ui.painter()
+                        .hline(line.x_range(), line.center().y, Stroke::new(2.5, color));
+                    let name = lap_label_text(analysis, lap.lap_number);
+                    ui.label(format!("{tag}  {name}"));
+                    ui.add_space(10.0);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .button("Full lap")
+                        .on_hover_text(
+                            "Drag across a chart to zoom in, double-click for this. \
+                             The mouse's back button returns to the previous zoom.",
+                        )
+                        .clicked()
+                    {
+                        self.zoom_to([0.0, track_len]);
+                    }
+                    if let Some(m) = self.cursor_meters {
+                        ui.label(RichText::new(format!("{m:.0} m")).monospace());
+                    }
                 });
             });
 
-        if reset_zoom_clicked {
-            if let Some(ref session) = self.session {
-                self.active_segment_id = None;
-                self.pending_x_bounds = Some([0.0, session.analysis.meta.track_length_meters]);
+            // Below here are rows of text, not of buttons.
+            ui.spacing_mut().interact_size.y = 14.0;
+            let gap_from = self
+                .cached_segments
+                .iter()
+                .find(|s| self.active_segment_id.as_ref() == Some(&s.id))
+                .map(|s| (s.start_pct, s.label.clone()));
+            let mut charts = Charts {
+                link: egui::Id::new("studio_link"),
+                set_bounds: self.pending_x_bounds.take(),
+                track_len,
+                a,
+                b,
+                cursor_m: self.cursor_meters,
+                hovered_m: None,
+                view: None,
+                turns: self
+                    .cached_segments
+                    .iter()
+                    .map(|s| s.apex_pct * track_len)
+                    .collect(),
+                scale: 1.0,
+            };
+            const TURNS_H: f32 = 20.0;
+            let mut width = ui.available_width();
+            if fill {
+                let (n, plots) = self.charts.heights();
+                // Without clean laps there is no lap time chart.
+                let (title, lap_times) = match charts::clean_laps(analysis).is_empty() {
+                    true => (0.0, 0.0),
+                    false => (LAP_TIMES_TITLE_H, charts::LAP_TIMES_H),
+                };
+                let room =
+                    ui.available_height() - TURNS_H - DISTANCE_H - title - n * charts::TITLE_H;
+                let mut scale = room / (plots + lap_times).max(1.0);
+                if scale < 1.0 {
+                    // The lap times are low already: only the others give way.
+                    scale = (room - lap_times) / plots.max(1.0);
+                }
+                if scale < MIN_SCALE {
+                    width -= SCROLL_BAR;
+                }
+                charts.scale = scale.max(MIN_SCALE);
             }
-        }
-        if let Some(cm) = new_cursor_meters {
-            self.cursor_meters = Some(cm);
-        }
+            ui.scope(|ui| {
+                ui.set_max_width(width);
+                plot_turn_labels(
+                    ui,
+                    charts.link,
+                    charts.set_bounds,
+                    &self.cached_segments,
+                    track_len,
+                );
+            });
+            let stack = |ui: &mut egui::Ui| {
+                ui.set_max_width(width);
+                self.draw_charts(ui, &mut charts, gap_from, analysis);
+                charts::distance_axis(ui, charts.link, charts.set_bounds, track_len);
+                charts::lap_times(ui, analysis, self.cached_theo_best, charts.scale);
+            };
+            if fill {
+                egui::ScrollArea::vertical()
+                    .auto_shrink(false)
+                    .show(ui, |ui| stack(ui));
+            } else {
+                stack(ui);
+            }
+            // The mouse wheel zooms and scrolls the charts without `zoom_to`.
+            if let Some([from, to]) = charts.view {
+                let shown = [from.max(0.0), to.min(track_len)];
+                let (zooming, now) = ui.input(|i| (i.zoom_delta() != 1.0, i.time));
+                if zooming && differs(self.zoomed, shown, 1e-6) {
+                    if now - self.wheel_zoomed_at > 0.5 {
+                        self.remember_zoom();
+                    }
+                    self.wheel_zoomed_at = now;
+                }
+                self.forget_zooms_at_full_lap(shown);
+                self.zoomed = shown;
+                let left_view = |s: &CornerSegment| {
+                    self.active_segment_id.as_ref() == Some(&s.id)
+                        && (s.end_meters < from || s.start_meters > to)
+                };
+                if self.cached_segments.iter().any(left_view) {
+                    self.active_segment_id = None;
+                }
+            }
+            if let Some(x) = charts.hovered_m {
+                self.cursor_meters = Some(x.clamp(0.0, track_len));
+            }
+        });
     }
 }
 
@@ -2685,222 +2144,257 @@ impl eframe::App for StintDebriefApp {
     }
 }
 
-/// The same for every chart, so a spot on the track is at the same x in all of them.
-const Y_AXIS_WIDTH: f32 = 48.0;
-
-/// Turn names above the charts, moving and zooming with them.
-fn plot_turn_labels(
-    ui: &mut egui::Ui,
-    link_group: egui::Id,
-    set_bounds: Option<[f64; 2]>,
-    segments: &[CornerSegment],
-    track_len: f64,
-) {
-    Plot::new("p_turns")
-        .height(16.0)
-        .link_axis(link_group, [true, false])
-        .show_axes([false, true])
-        .y_axis_min_width(Y_AXIS_WIDTH)
-        .y_axis_formatter(|_, _| String::new())
-        .show_grid(false)
-        .show_background(false)
-        .show_x(false)
-        .show_y(false)
-        .allow_boxed_zoom(false)
-        .allow_drag(false)
-        .allow_zoom(false)
-        .allow_scroll(false)
-        .allow_double_click_reset(false)
-        .show(ui, |plot_ui| {
-            if let Some([x0, x1]) = set_bounds {
-                plot_ui.set_plot_bounds(PlotBounds::from_min_max([x0, 0.0], [x1, 1.0]));
-            }
-            let m_per_px = plot_ui.transform().dvalue_dpos()[0];
-            let mut free_from = f64::NEG_INFINITY;
-            let mut in_order: Vec<&CornerSegment> = segments.iter().collect();
-            in_order.sort_by(|a, b| a.apex_pct.total_cmp(&b.apex_pct));
-            for s in in_order {
-                let x = s.apex_pct * track_len;
-                let half = s.label.chars().count() as f64 * 3.6 * m_per_px;
-                if x - half < free_from {
-                    continue;
-                }
-                free_from = x + half + 4.0 * m_per_px;
-                plot_ui.text(
-                    egui_plot::Text::new(
-                        PlotPoint::new(x, 0.5),
-                        RichText::new(&s.label).size(11.0),
-                    )
-                    .color(INK_MUTED),
-                );
-            }
-        });
+/// Whether an end of two stretches of track is more than `by` (m) apart.
+fn differs(a: [f64; 2], b: [f64; 2], by: f64) -> bool {
+    (a[0] - b[0]).abs().max((a[1] - b[1]).abs()) > by
 }
 
-/// Fits the speed plot vertically to the visible laps and envelope without clipping fast cars or hairpins.
-fn speed_y_bounds(
-    ref_l: &ResampledLap,
-    comp_lap: Option<&ResampledLap>,
-    envelope: Option<&StintEnvelope>,
-) -> [f64; 2] {
-    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for &v in ref_l
-        .speed_kph
-        .iter()
-        .chain(comp_lap.iter().flat_map(|cl| cl.speed_kph.iter()))
-    {
-        if v.is_finite() {
-            lo = lo.min(v as f64);
-            hi = hi.max(v as f64);
-        }
-    }
-    if let Some(env) = envelope {
-        for (&mn, &mx) in env.speed_min.iter().zip(&env.speed_max) {
-            if mn.is_finite() {
-                lo = lo.min(mn as f64);
-            }
-            if mx.is_finite() {
-                hi = hi.max(mx as f64);
-            }
-        }
-    }
-    if lo.is_finite() && hi.is_finite() && hi > lo {
-        let pad = ((hi - lo) * 0.06).max(5.0);
-        [(lo - pad).max(0.0), hi + pad]
+/// Which laps the corner losses and the speed range come from, see `comparable_laps`.
+fn compared_laps(analysis: &DebriefAnalysis) -> &'static str {
+    if analysis.clean_lap_count > 0 {
+        "clean"
     } else {
-        [40.0, 280.0]
+        "complete"
     }
 }
 
-/// Keeps y fitted to `[y0, y1]`, preserving the linked x bounds when `set_bounds` is `None`.
-fn fit_y_bounds(plot_ui: &mut egui_plot::PlotUi, set_bounds: Option<[f64; 2]>, [y0, y1]: [f64; 2]) {
-    let h = y1 - y0;
-    if !(y0.is_finite() && y1.is_finite() && h > 0.0) {
-        return;
-    }
-    if let Some([x0, x1]) = set_bounds {
-        plot_ui.set_plot_bounds(PlotBounds::from_min_max([x0, y0], [x1, y1]));
-        return;
-    }
-    let now = plot_ui.plot_bounds();
-    if now.height().is_finite()
-        && now.height() > 0.0
-        && (now.min()[1] - y0).abs().max((now.max()[1] - y1).abs()) > h * 0.001
-    {
-        // Only y: x belongs to the linked charts.
-        let mid = now.center();
-        let target_mid = 0.5 * (y0 + y1);
-        plot_ui.translate_bounds(egui::vec2(0.0, (target_mid - mid.y) as f32));
-        plot_ui.zoom_bounds(
-            egui::vec2(1.0, (now.height() / h) as f32),
-            PlotPoint::new(mid.x, target_mid),
-        );
-        plot_ui.ctx().request_repaint();
+const GAP: f32 = 10.0;
+const ROW_H: f32 = 21.0;
+/// From this width on, the open corner sits next to the corner table.
+const SIDE_BY_SIDE: f32 = 960.0;
+/// The scroll bar floats over the content, so content that scrolls leaves this free for it.
+const SCROLL_BAR: f32 = 10.0;
+/// Charts lower than this scroll instead.
+const MIN_SCALE: f32 = 0.7;
+/// Room the distance scale takes.
+const DISTANCE_H: f32 = 20.0;
+const LAP_TIMES_TITLE_H: f32 = 22.0;
+
+/// What the sidebar asks for that needs the session back in place.
+#[derive(Default)]
+struct Asked {
+    lap_a: Option<i32>,
+    overlay: Option<OverlayAction>,
+}
+
+/// Orange when B loses more than `notable` seconds, green when it gains.
+fn loss_color(sec: f64, notable: f64) -> Color32 {
+    match sec {
+        s if s > notable => COMP_ORANGE,
+        s if s < -notable => GAIN_GREEN,
+        _ => INK_COLOR,
     }
 }
 
-/// Keeps y symmetric around zero: at least `floor`, more when `peak` of the visible x needs it.
-fn fit_symmetric_y(
-    plot_ui: &mut egui_plot::PlotUi,
-    set_bounds: Option<[f64; 2]>,
-    floor: f64,
-    peak: impl Fn(f64, f64) -> f64,
-) {
-    let now = plot_ui.plot_bounds();
-    let [x0, x1] = set_bounds.unwrap_or([now.min()[0], now.max()[0]]);
-    let y = (peak(x0, x1) * 1.05).max(floor);
-    fit_y_bounds(plot_ui, set_bounds, [-y, y]);
+fn bar_frame(fill: Color32) -> egui::Frame {
+    egui::Frame::new()
+        .fill(fill)
+        .inner_margin(egui::Margin::symmetric(14, 8))
 }
 
-/// Zero and one round value each way, so a low chart still shows its scale.
-fn symmetric_marks(input: egui_plot::GridInput) -> Vec<egui_plot::GridMark> {
-    let top = input.bounds.1 * 0.95;
-    if !(top.is_finite() && top > 0.0) {
-        return Vec::new();
-    }
-    let decade = 10f64.powf(top.log10().floor());
-    let step = [5.0, 2.0, 1.0]
-        .into_iter()
-        .map(|m| m * decade)
-        .find(|s| *s <= top)
-        .unwrap_or(decade);
-    [-step, 0.0, step]
-        .map(|value| egui_plot::GridMark {
-            value,
-            step_size: step,
-        })
-        .to_vec()
-}
-
-/// The parts of the brake trace where ABS was working.
-fn plot_abs(plot_ui: &mut egui_plot::PlotUi, lap: &ResampledLap, name: &str, track_len: f64) {
-    let Some(on) = &lap.abs_active else { return };
-    let last = (lap.bins - 1) as f64;
-    let mut b = 0;
-    while b < lap.bins {
-        if !on[b] {
-            b += 1;
-            continue;
+/// A panel of this outer size; with height 0 it is as high as its content.
+fn panel(ui: &mut egui::Ui, size: Vec2, add: impl FnOnce(&mut egui::Ui)) {
+    panel_frame().show(ui, |ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+        // Margin and border on both sides.
+        ui.set_width(size.x - 24.0);
+        if size.y > 0.0 {
+            ui.set_height(size.y - 24.0);
         }
-        let from = b;
-        while b < lap.bins && on[b] {
-            b += 1;
-        }
-        let pts: PlotPoints = (from..(b + 1).min(lap.bins))
-            .map(|i| [i as f64 / last * track_len, f64::from(lap.brake_pct[i])])
-            .collect();
-        plot_ui.line(Line::new(pts).name(name).color(ABS_AMBER).width(2.6));
-    }
+        ui.vertical(add);
+    });
 }
 
-/// One line around zero: how far lap B is from lap A at each point. `values` may be empty.
-#[allow(clippy::too_many_arguments)]
-fn plot_difference(
-    ui: &mut egui::Ui,
-    id: &str,
-    name: String,
-    x_axis: bool,
-    link_group: egui::Id,
-    set_bounds: Option<[f64; 2]>,
-    floor: f64,
-    values: &[f64],
-    track_len: f64,
-    hovered_x: &mut Option<f64>,
-) {
-    let x_m = |b: usize| b as f64 / (values.len() - 1) as f64 * track_len;
-    let mut plot = Plot::new(id.to_string())
-        .height(if x_axis { 108.0 } else { 86.0 })
-        .custom_y_axes(vec![egui_plot::AxisHints::new_y()
-            .label_spacing(egui::Rangef::new(10.0, 14.0))
-            .formatter(|m, _| format!("{}", (m.value * 1000.0).round() / 1000.0))]);
-    if x_axis {
-        plot = plot.x_axis_label("Distance (m)");
-    }
-    plot.link_axis(link_group, [true, false])
-        .link_cursor(link_group, [true, false])
-        .show_axes([x_axis, true])
-        .y_axis_min_width(Y_AXIS_WIDTH)
-        .y_grid_spacer(symmetric_marks)
-        .allow_boxed_zoom(false)
-        .allow_drag(false)
-        .allow_zoom([true, false])
-        .allow_scroll([true, false])
-        .allow_double_click_reset(false)
-        .show(ui, |plot_ui| {
-            drag_select_zoom(plot_ui);
-            plot_ui.hline(HLine::new(0.0).color(BORDER_COLOR));
-            fit_symmetric_y(plot_ui, set_bounds, floor, |x0, x1| {
-                (0..values.len())
-                    .filter(|b| (x0..=x1).contains(&x_m(*b)))
-                    .map(|b| values[b].abs())
-                    .fold(0.0, f64::max)
-            });
-            let pts: PlotPoints = (0..values.len()).map(|b| [x_m(b), values[b]]).collect();
-            plot_ui.line(Line::new(pts).name(name).color(COMP_ORANGE).width(1.8));
-            if let Some(p) = plot_ui.pointer_coordinate() {
-                *hovered_x = Some(p.x);
-            }
+fn section_gap(ui: &mut egui::Ui) {
+    ui.add_space(6.0);
+    ui.separator();
+    ui.add_space(6.0);
+}
+
+fn value_row(ui: &mut egui::Ui, what: &str, value: &str, color: Color32) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().interact_size.y = 20.0;
+        ui.label(RichText::new(what).color(INK_MUTED));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(value).monospace().color(color));
         });
+    })
+    .response
+}
+
+/// Content in the middle of the window.
+fn centered(ctx: &egui::Context, add: impl FnOnce(&mut egui::Ui)) {
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(BG_COLOR))
+        .show(ctx, |ui| {
+            ui.add_space((ui.available_height() * 0.5 - 130.0).max(24.0));
+            ui.vertical_centered(add);
+        });
+}
+
+struct Cell {
+    x: f32,
+    align: egui::Align2,
+    text: String,
+    font: FontId,
+    color: Color32,
+}
+
+impl Cell {
+    fn text(x: f32, text: &str) -> Self {
+        Self {
+            x,
+            align: egui::Align2::LEFT_CENTER,
+            text: text.to_string(),
+            font: FontId::proportional(13.5),
+            color: INK_COLOR,
+        }
+    }
+
+    fn head(x: f32, text: &str, color: Color32) -> Self {
+        Self {
+            font: FontId::proportional(12.0),
+            color,
+            ..Self::text(x, text)
+        }
+    }
+
+    /// `x` is the right edge.
+    fn number(x: f32, text: &str, color: Color32) -> Self {
+        Self {
+            font: FontId::monospace(12.5),
+            color,
+            ..Self::text(x, text)
+        }
+        .right()
+    }
+
+    fn right(self) -> Self {
+        Self {
+            align: egui::Align2::RIGHT_CENTER,
+            ..self
+        }
+    }
+}
+
+/// A full-width table row. `pick`: its name and whether it is selected, when it can be clicked.
+fn table_row(ui: &mut egui::Ui, pick: Option<(&str, bool)>, cells: &[Cell]) -> egui::Response {
+    let sense = if pick.is_some() {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let size = Vec2::new(ui.available_width(), ROW_H);
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    if let Some((name, selected)) = pick {
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, name)
+        });
+        let fill = if selected {
+            Some(ui.visuals().selection.bg_fill)
+        } else if resp.hovered() || resp.has_focus() {
+            Some(ui.visuals().widgets.inactive.weak_bg_fill)
+        } else {
+            None
+        };
+        if let Some(fill) = fill {
+            ui.painter().rect_filled(rect, 4.0, fill);
+        }
+    }
+    for c in cells {
+        let pos = egui::pos2(rect.left() + c.x, rect.center().y);
+        ui.painter()
+            .text(pos, c.align, &c.text, c.font.clone(), c.color);
+    }
+    resp
+}
+
+/// One lap of a Garage 61 list, with what can be done with it right next to it.
+fn g61_lap_row(
+    ui: &mut egui::Ui,
+    lap: &G61LapSummary,
+    fastest: bool,
+    can_set_a: bool,
+    fetch: &mut Option<(String, bool)>,
+    fast_combo: &mut Option<(i64, i64)>,
+) {
+    ui.label(RichText::new(format_lap_time(Some(lap.lap_time_sec))).monospace());
+    if fastest {
+        let driver = if lap.driver_name.is_empty() {
+            "Unknown driver"
+        } else {
+            &lap.driver_name
+        };
+        ui.label(driver);
+    } else {
+        ui.label(if lap.clean { "" } else { "not clean" });
+        ui.label(format!("{} {}", lap.track_name, lap.track_variant));
+        ui.label(RichText::new(&lap.car_name).color(INK_MUTED));
+    }
+    ui.label(RichText::new(lap_conditions(lap)).color(INK_MUTED));
+    ui.horizontal(|ui| {
+        if can_set_a && ui.button("Use as lap A").clicked() {
+            *fetch = Some((lap.id.clone(), true));
+        }
+        if fastest {
+            return;
+        }
+        // One filled button per lap.
+        if can_set_a {
+            theme::quiet_buttons(ui);
+        }
+        if ui.button("Open lap").clicked() {
+            *fetch = Some((lap.id.clone(), false));
+        }
+        theme::quiet_buttons(ui);
+        if lap.track_id > 0 && lap.car_id > 0 && ui.button("Fastest laps").clicked() {
+            *fast_combo = Some((lap.track_id, lap.car_id));
+        }
+    });
+}
+
+/// What B did differently from A in a corner.
+fn corner_facts(c: &CornerCompare) -> Vec<(&'static str, String)> {
+    let shift = |m: f64| match m.round() {
+        // One chart point is 3-7 m on most tracks; less than that isn't a difference.
+        m if m.abs() < 5.0 => "same point".to_string(),
+        m if m > 0.0 => format!("{m:.0} m later"),
+        m => format!("{:.0} m earlier", -m),
+    };
+    let speed = |kph: f64| match kph {
+        v if v.abs() < 0.5 => "same".to_string(),
+        v if v > 0.0 => format!("{v:.1} km/h faster"),
+        v => format!("{:.1} km/h slower", -v),
+    };
+    let mut facts = Vec::new();
+    facts.extend(c.brake_m.map(|m| ("Braking", shift(m))));
+    facts.extend(c.throttle_m.map(|m| ("Back on throttle", shift(m))));
+    facts.push(("Slowest point", speed(c.min_speed_kph)));
+    facts.push(("Exit speed", speed(c.exit_speed_kph)));
+    if let Some(wider) = c.wider_m {
+        let parts: Vec<String> = std::iter::zip(wider, ["entry", "apex", "exit"])
+            .filter(|(m, _)| m.abs() >= 0.3)
+            .map(|(m, at)| {
+                let way = if m > 0.0 { "wider" } else { "tighter" };
+                format!("{:.1} m {way} at {at}", m.abs())
+            })
+            .collect();
+        let text = if parts.is_empty() {
+            "same".to_string()
+        } else {
+            parts.join(", ")
+        };
+        facts.push(("Line", text));
+    }
+    // 0 is neutral, or a file without gears.
+    if c.gear.0 != c.gear.1 && c.gear.0 != 0 && c.gear.1 != 0 {
+        facts.push(("Gear", format!("A {}, B {}", c.gear.0, c.gear.1)));
+    }
+    if let Some((a, b)) = c.abs_sec.filter(|(a, b)| a.max(*b) >= 0.05) {
+        facts.push(("ABS on", format!("A {a:.1} s, B {b:.1} s")));
+    }
+    facts
 }
 
 const NO_BALANCE: &str =
@@ -2910,103 +2404,9 @@ fn has_balance(lap: Option<&ResampledLap>) -> bool {
     lap.is_some_and(|l| l.balance_deg.is_some())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn plot_dual_channel(
-    ui: &mut egui::Ui,
-    id: &str,
-    name: &str,
-    height: f32,
-    link_group: egui::Id,
-    set_bounds: Option<[f64; 2]>,
-    y_bounds: [f64; 2],
-    fit_y: bool,
-    ref_l: &ResampledLap,
-    comp_lap: Option<&ResampledLap>,
-    track_len: f64,
-    get_vec: impl Fn(&ResampledLap) -> &[f32],
-    col_a: Color32,
-    col_b: Color32,
-    hovered_x: &mut Option<f64>,
-) {
-    let x_m = |b: usize, bins: usize| (b as f64 / (bins - 1) as f64) * track_len;
-    let mut plot = Plot::new(id);
-    if fit_y {
-        plot = plot.y_grid_spacer(symmetric_marks);
-    }
-    plot.height(height)
-        .link_axis(link_group, [true, false])
-        .link_cursor(link_group, [true, false])
-        .show_axes([false, true])
-        .y_axis_min_width(Y_AXIS_WIDTH)
-        .allow_boxed_zoom(false)
-        .allow_drag(false)
-        .allow_zoom([true, false])
-        .allow_scroll([true, false])
-        .allow_double_click_reset(false)
-        .show(ui, |plot_ui| {
-            drag_select_zoom(plot_ui);
-            if fit_y {
-                fit_symmetric_y(plot_ui, set_bounds, y_bounds[1], |x0, x1| {
-                    std::iter::once(ref_l)
-                        .chain(comp_lap)
-                        .flat_map(|l| {
-                            get_vec(l)
-                                .iter()
-                                .enumerate()
-                                .filter(|(b, _)| (x0..=x1).contains(&x_m(*b, l.bins)))
-                        })
-                        .map(|(_, v)| f64::from(v.abs()))
-                        .fold(0.0, f64::max)
-                });
-            } else if let Some([x0, x1]) = set_bounds {
-                plot_ui.set_plot_bounds(PlotBounds::from_min_max(
-                    [x0, y_bounds[0]],
-                    [x1, y_bounds[1]],
-                ));
-            }
-            if y_bounds[0] < 0.0 && y_bounds[1] > 0.0 {
-                plot_ui.hline(HLine::new(0.0).color(BORDER_COLOR));
-            }
-            // Empty when the lap doesn't have this channel.
-            let pa: PlotPoints = get_vec(ref_l)
-                .iter()
-                .enumerate()
-                .map(|(b, v)| [x_m(b, ref_l.bins), f64::from(*v)])
-                .collect();
-            plot_ui.line(
-                Line::new(pa)
-                    .name(format!("A {}", name))
-                    .color(col_a)
-                    .width(1.5),
-            );
-            if let Some(cl) = comp_lap {
-                let pb: PlotPoints = get_vec(cl)
-                    .iter()
-                    .enumerate()
-                    .map(|(b, v)| [x_m(b, cl.bins), f64::from(*v)])
-                    .collect();
-                plot_ui.line(
-                    Line::new(pb)
-                        .name(format!("B {}", name))
-                        .color(col_b)
-                        .width(1.7),
-                );
-            }
-            if id == "p_brake" {
-                plot_abs(plot_ui, ref_l, "A ABS", track_len);
-                if let Some(b) = comp_lap {
-                    plot_abs(plot_ui, b, "B ABS", track_len);
-                }
-            }
-            if let Some(p) = plot_ui.pointer_coordinate() {
-                *hovered_x = Some(p.x);
-            }
-        });
-}
-
 fn lap_label_text(analysis: &DebriefAnalysis, lap_num: i32) -> String {
     let tag = if lap_num == G61_LAP {
-        "G61".to_string()
+        "Garage 61".to_string()
     } else {
         format!("Lap {}", lap_num)
     };
@@ -3019,7 +2419,7 @@ fn lap_label_text(analysis: &DebriefAnalysis, lap_num: i32) -> String {
             .map(|(_, r)| format!(" [{}]", r.badge()))
             .collect();
         format!(
-            "{} — {}{}",
+            "{}  {}{}",
             tag,
             format_lap_time(Some(l.lap_time_sec)),
             suffix
@@ -3037,55 +2437,16 @@ fn set_conditions(lap: &mut LapSummary, (track_temp, fuel): Conditions) {
     lap.fuel_start_liters = fuel.filter(|f| *f > 0.0).map(|v| v as f32);
 }
 
-/// " · 28 °C · 12 L": track temperature and fuel of a Garage 61 lap, as far as known.
+/// "28 °C  12 L": track temperature and fuel of a Garage 61 lap, as far as known.
 fn lap_conditions(lap: &G61LapSummary) -> String {
-    let part =
-        |v: Option<f64>, unit: &str| v.map_or(String::new(), |v| format!(" · {v:.0} {unit}"));
-    part(lap.track_temp_c, "°C") + &part(lap.fuel_liters.filter(|f| *f > 0.0), "L")
-}
-
-/// B against A: where the time went, then what was done differently.
-fn corner_lines(c: &CornerCompare) -> Vec<String> {
-    let t = |v: f64| format_delta(Some(v), 2);
-    let shift = |what: &str, m: Option<f64>| match m?.round() {
-        // One chart point is 3-7 m on most tracks; less than that isn't a difference.
-        m if m.abs() < 5.0 => Some(format!("{what} same point")),
-        m => Some(format!(
-            "{what} {:.0} m {}",
-            m.abs(),
-            if m > 0.0 { "later" } else { "earlier" }
-        )),
-    };
-    let mut lines = vec![format!(
-        "B − A: entry {} · exit {} · straight after {}",
-        t(c.entry_sec),
-        t(c.exit_sec),
-        t(c.straight_sec)
-    )];
-    let pedals = [shift("Brake", c.brake_m), shift("Throttle", c.throttle_m)];
-    if pedals.iter().any(Option::is_some) {
-        lines.push(pedals.into_iter().flatten().collect::<Vec<_>>().join(" · "));
-    }
-    lines.push(format!(
-        "Speed: min {:+.1} · exit {:+.1} km/h",
-        c.min_speed_kph, c.exit_speed_kph
-    ));
-    if let Some(wider) = c.wider_m {
-        let [entry, apex, exit] = wider.map(|m| match m {
-            m if m.abs() < 0.3 => "same".to_string(),
-            m if m > 0.0 => format!("{m:.1} m wider"),
-            m => format!("{:.1} m tighter", -m),
-        });
-        lines.push(format!("Line: entry {entry} · apex {apex} · exit {exit}"));
-    }
-    // 0 is neutral, or a file without gears.
-    if c.gear.0 != c.gear.1 && c.gear.0 != 0 && c.gear.1 != 0 {
-        lines.push(format!("Gear: A {} · B {}", c.gear.0, c.gear.1));
-    }
-    if let Some((a, b)) = c.abs_sec.filter(|(a, b)| a.max(*b) >= 0.05) {
-        lines.push(format!("ABS: A {a:.1}s · B {b:.1}s"));
-    }
-    lines
+    [
+        (lap.track_temp_c, "°C"),
+        (lap.fuel_liters.filter(|f| *f > 0.0), "L"),
+    ]
+    .into_iter()
+    .filter_map(|(v, unit)| Some(format!("{:.0} {unit}", v?)))
+    .collect::<Vec<_>>()
+    .join("  ")
 }
 
 /// "Lap 7 · T3 · +0.60s · FL locked 0.97s". Braking often starts before the corner's
@@ -3131,166 +2492,153 @@ fn panel_frame() -> egui::Frame {
         .inner_margin(egui::Margin::same(11))
 }
 
+const COASTING: Color32 = Color32::from_rgb(0x56, 0x62, 0x6F);
+
+fn rpm_color(norm: f32) -> Color32 {
+    Color32::from_rgb(
+        (60.0 + norm * 195.0) as u8,
+        (180.0 - norm * 90.0) as u8,
+        110,
+    )
+}
+
+fn yaw_color(norm: f32) -> Color32 {
+    Color32::from_rgb(
+        (70.0 + norm * 185.0) as u8,
+        (120.0 + norm * 30.0) as u8,
+        (220.0 - norm * 140.0) as u8,
+    )
+}
+
+impl TrackTraceMode {
+    const ALL: [Self; 4] = [Self::Pedals, Self::Balance, Self::Rpm, Self::YawRate];
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Pedals => "Pedals",
+            Self::Balance => "Balance",
+            Self::Rpm => "RPM",
+            Self::YawRate => "Yaw rate",
+        }
+    }
+
+    fn legend(self) -> [(Color32, &'static str); 2] {
+        match self {
+            Self::Pedals => [(GAIN_GREEN, "Throttle"), (BRAKE_RED, "Brake")],
+            Self::Balance => [(COMP_ORANGE, "Oversteer"), (REF_BLUE, "Understeer")],
+            Self::Rpm => [(rpm_color(0.0), "Low"), (rpm_color(1.0), "High")],
+            Self::YawRate => [(yaw_color(0.0), "Low"), (yaw_color(1.0), "High")],
+        }
+    }
+
+    fn color(self, l: &ResampledLap, bin: usize, notable_balance: f32) -> Color32 {
+        match self {
+            Self::Pedals if l.brake_pct[bin] > 8.0 => BRAKE_RED,
+            Self::Pedals if l.throttle_pct[bin] > 65.0 => GAIN_GREEN,
+            Self::Pedals => COASTING,
+            Self::Balance => match l.balance_deg.as_ref().map_or(0.0, |v| v[bin]) {
+                b if b > notable_balance => COMP_ORANGE,
+                b if b < -notable_balance => REF_BLUE,
+                _ => COASTING,
+            },
+            Self::Rpm => rpm_color(((l.rpm[bin] - 4000.0) / 4500.0).clamp(0.0, 1.0)),
+            Self::YawRate => yaw_color((l.yaw_rate_deg_s[bin].abs() / 30.0).clamp(0.0, 1.0)),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_telemetry_track_map(
     ui: &mut egui::Ui,
+    size: Vec2,
     outline: &[TrackPoint2D],
-    lap: Option<&ResampledLap>,
+    lap: &ResampledLap,
     mode: TrackTraceMode,
     notable_balance: f32,
-    thr_col: Color32,
-    brk_col: Color32,
-    active_seg: Option<&CornerSegment>,
+    segments: &[CornerSegment],
+    shown: Option<&CornerSegment>,
     cursor_pct: Option<f64>,
 ) {
-    let size = Vec2::new(ui.available_width().min(260.0), 178.0);
     let (rect, _resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    if outline.len() < 2 {
+        return;
+    }
     let painter = ui.painter_at(rect);
-    let pad = 10.0;
-    let inner = (rect.width().min(rect.height()) - pad * 2.0).max(40.0);
-    let ox = rect.left() + (rect.width() - inner) * 0.5;
-    let oy = rect.top() + (rect.height() - inner) * 0.5;
-    let to_pos = |p: &TrackPoint2D| egui::pos2(ox + p.x * inner, oy + p.y * inner);
-
-    if outline.len() >= 2 {
-        // Draw colored telemetry ribbon per track segment
-        for w in outline.windows(2) {
-            let p0 = to_pos(&w[0]);
-            let p1 = to_pos(&w[1]);
-            let col = if let Some(l) = lap {
-                let bin = ((w[0].pct.clamp(0.0, 1.0)) * (l.bins - 1) as f64).round() as usize;
-                match mode {
-                    TrackTraceMode::Pedals => {
-                        if l.brake_pct[bin] > 8.0 {
-                            brk_col
-                        } else if l.throttle_pct[bin] > 65.0 {
-                            thr_col
-                        } else {
-                            Color32::from_rgb(0x52, 0x5E, 0x6B)
-                        }
-                    }
-                    TrackTraceMode::Balance => {
-                        let bal = l.balance_deg.as_ref().map_or(0.0, |v| v[bin]);
-                        if bal > notable_balance {
-                            COMP_ORANGE
-                        } else if bal < -notable_balance {
-                            REF_BLUE
-                        } else {
-                            Color32::from_rgb(0x47, 0x52, 0x5E)
-                        }
-                    }
-                    TrackTraceMode::Rpm => {
-                        let norm = ((l.rpm[bin] - 4000.0) / 4500.0).clamp(0.0, 1.0);
-                        Color32::from_rgb(
-                            (60.0 + norm * 195.0) as u8,
-                            (180.0 - norm * 90.0) as u8,
-                            110,
-                        )
-                    }
-                    TrackTraceMode::YawRate => {
-                        let norm = (l.yaw_rate_deg_s[bin].abs() / 30.0).clamp(0.0, 1.0);
-                        Color32::from_rgb(
-                            (70.0 + norm * 185.0) as u8,
-                            (120.0 + norm * 30.0) as u8,
-                            (220.0 - norm * 140.0) as u8,
-                        )
-                    }
-                }
-            } else {
-                Color32::from_rgb(0x3D, 0x48, 0x54)
-            };
-            painter.line_segment([p0, p1], Stroke::new(4.2, col));
-        }
+    // The outline fills the panel, with room for the turn names around it.
+    let mut bounds = egui::Rect::NOTHING;
+    for p in outline {
+        bounds.extend_with(egui::pos2(p.x, p.y));
     }
+    let room = rect.shrink2(Vec2::new(30.0, 24.0));
+    let scale =
+        (room.width() / bounds.width().max(1e-3)).min(room.height() / bounds.height().max(1e-3));
+    let to_pos =
+        |p: &TrackPoint2D| rect.center() + (egui::pos2(p.x, p.y) - bounds.center()) * scale;
+    let points: Vec<egui::Pos2> = outline.iter().map(to_pos).collect();
 
-    if let Some(seg) = active_seg {
-        let seg_pts: Vec<egui::Pos2> = outline
-            .iter()
-            .filter(|p| p.pct >= seg.start_pct && p.pct <= seg.end_pct)
-            .map(to_pos)
+    if let Some(seg) = shown {
+        let part: Vec<egui::Pos2> = std::iter::zip(outline, &points)
+            .filter(|(p, _)| p.pct >= seg.start_pct && p.pct <= seg.end_pct)
+            .map(|(_, pos)| *pos)
             .collect();
-        if seg_pts.len() >= 2 {
-            painter.add(egui::Shape::line(seg_pts, Stroke::new(6.0, INK_COLOR)));
-        }
+        painter.add(egui::Shape::line(part, Stroke::new(10.0, INK_COLOR)));
+    }
+    for (p, pos) in std::iter::zip(outline, points.windows(2)) {
+        let bin = (p.pct.clamp(0.0, 1.0) * (lap.bins - 1) as f64).round() as usize;
+        let color = mode.color(lap, bin, notable_balance);
+        painter.line_segment([pos[0], pos[1]], Stroke::new(4.5, color));
     }
 
-    if let Some(cp) = cursor_pct {
-        if let Some(best) = outline
-            .iter()
-            .min_by(|a, b| (a.pct - cp).abs().total_cmp(&(b.pct - cp).abs()))
-        {
-            let pos = to_pos(best);
-            painter.circle_filled(pos, 5.5, COMP_ORANGE);
-            painter.circle_stroke(pos, 5.5, Stroke::new(1.6, INK_COLOR));
-        }
-    }
-}
-
-fn apply_pitwall_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = BG_COLOR;
-    visuals.window_fill = SURFACE_COLOR;
-    visuals.faint_bg_color = SUBTLE_COLOR;
-    visuals.extreme_bg_color = Color32::from_rgb(0x09, 0x0B, 0x0D);
-    visuals.widgets.noninteractive.bg_fill = SURFACE_COLOR;
-    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_COLOR);
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, INK_COLOR);
-    visuals.widgets.inactive.bg_fill = SUBTLE_COLOR;
-    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_COLOR);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x23, 0x2B, 0x33);
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(0x4E, 0x8B, 0xFF, 55);
-    visuals.selection.stroke = Stroke::new(1.0, REF_BLUE);
-    ctx.set_visuals(visuals);
-}
-
-const DRAG_ZOOM_START: &str = "drag_zoom_start";
-const DRAG_ZOOM_REQ: &str = "drag_zoom_req";
-
-/// Garage 61-style zoom on every distance chart: drag across a stretch of track to zoom
-/// all linked charts to it, double-click to go back to the full lap.
-fn drag_select_zoom(plot_ui: &mut egui_plot::PlotUi) {
-    let resp = plot_ui.response().clone();
-    let ctx = plot_ui.ctx().clone();
-    let start_id = egui::Id::new(DRAG_ZOOM_START);
-    let req_id = egui::Id::new(DRAG_ZOOM_REQ);
-    let pointer_x = plot_ui.pointer_coordinate().map(|p| p.x);
-
-    if resp.double_clicked() {
-        ctx.data_mut(|d| d.insert_temp(req_id, [0.0, f64::MAX]));
-        return;
-    }
-    if resp.drag_started_by(egui::PointerButton::Primary) {
-        if let Some(x) = pointer_x {
-            ctx.data_mut(|d| d.insert_temp(start_id, [x, x]));
-        }
-    }
-    let Some([x0, last]) = ctx.data(|d| d.get_temp::<[f64; 2]>(start_id)) else {
-        return;
+    // Turn names beside the track, on the side with more room.
+    let nearest = |pct: f64| {
+        (0..outline.len())
+            .min_by(|a, b| {
+                let d = |i: usize| (outline[i].pct - pct).abs();
+                d(*a).total_cmp(&d(*b))
+            })
+            .unwrap_or(0)
     };
-    if !(resp.dragged() || resp.drag_stopped()) {
-        return;
-    }
-    let x1 = pointer_x.unwrap_or(last);
-    ctx.data_mut(|d| d.insert_temp(start_id, [x0, x1]));
-    if resp.drag_stopped() {
-        ctx.data_mut(|d| d.remove_temp::<[f64; 2]>(start_id));
-        if (x1 - x0).abs() > 5.0 {
-            ctx.data_mut(|d| d.insert_temp(req_id, [x0.min(x1), x0.max(x1)]));
+    let mut taken: Vec<egui::Rect> = Vec::new();
+    let others = segments
+        .iter()
+        .filter(|s| shown.is_none_or(|shown| shown.id != s.id));
+    for seg in shown.into_iter().chain(others) {
+        let i = nearest(seg.apex_pct);
+        let along = points[(i + 2).min(points.len() - 1)] - points[i.saturating_sub(2)];
+        let across = along.normalized().rot90();
+        let is_shown = shown.is_some_and(|s| s.id == seg.id);
+        let color = if is_shown { INK_COLOR } else { INK_MUTED };
+        let text = painter.layout_no_wrap(seg.label.clone(), FontId::proportional(11.5), color);
+        // Far enough that the name's box clears the track, whichever way it runs.
+        let half = text.size() * 0.5;
+        let reach = half.x * across.x.abs() + half.y * across.y.abs();
+        let clear = |p: egui::Pos2| {
+            let near = points.iter().map(|q| q.distance_sq(p));
+            near.fold(f32::INFINITY, f32::min)
+        };
+        let mut sides = [across, -across];
+        sides.sort_by(|a, b| {
+            let room = |side: &Vec2| clear(points[i] + *side * (reach + 8.0));
+            room(b).total_cmp(&room(a))
+        });
+        // As near as it fits without covering the track or another name.
+        let free = sides
+            .into_iter()
+            .flat_map(|side| [8.0, 14.0].map(|gap| points[i] + side * (reach + gap)))
+            .map(|at| egui::Rect::from_center_size(at, text.size()))
+            .find(|label| {
+                rect.contains_rect(*label)
+                    && !points.iter().any(|p| label.expand(4.0).contains(*p))
+                    && !taken.iter().any(|r| r.intersects(*label))
+            });
+        if let Some(label) = free {
+            painter.galley(label.min, text, color);
+            taken.push(label);
         }
-        return;
     }
-    let b = plot_ui.plot_bounds();
-    let (y0, y1) = (b.min()[1], b.max()[1]);
-    plot_ui.polygon(
-        egui_plot::Polygon::new(egui_plot::PlotPoints::from(vec![
-            [x0, y0],
-            [x1, y0],
-            [x1, y1],
-            [x0, y1],
-        ]))
-        .fill_color(Color32::from_rgba_unmultiplied(0xFF, 0xCF, 0x77, 28))
-        .stroke(egui::Stroke::new(
-            1.0,
-            Color32::from_rgba_unmultiplied(0xFF, 0xCF, 0x77, 120),
-        )),
-    );
+
+    if let Some(pct) = cursor_pct {
+        let pos = points[nearest(pct)];
+        painter.circle(pos, 5.5, COMP_ORANGE, Stroke::new(1.6, INK_COLOR));
+    }
 }

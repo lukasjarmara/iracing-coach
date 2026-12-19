@@ -4,12 +4,26 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 - **Telemetry-derived turn numbers.** The coach detects sustained cornering from `LatAccel`, filters shallow high-speed kinks, and numbers the resulting turns from the line. Continuous double-apex bends such as Lime Rock’s Big Bend count as one turn. Every brake and lift cue, overlay marker, log line and radio call names its Turn.
 - **Metronome countdown beeps.** A strict, even 3-beat countdown `1.00 s -> 0.50 s -> 0.00 s` with warm tones (440 Hz soft pip, 440 Hz, then a mellow 587 Hz **BRAKE**). The reference lap’s elapsed-time table starts the countdown, then the driver’s telemetry clock spaces the beats by 0.50 s. Light brake brushes use the same rhythm with a softer 523 Hz final tone. Corners the reference takes **without braking** (throttle `>= 90%` -> `< 80%`) get a gentle 2-beat **LIFT** cue (`0.50 s -> 0.00 s`, 330 Hz -> 392 Hz), toggled by `include_lift_zones`.
-- **Live pedal + steering overlay.** An always-on-top, click-through window shows the last ~7 s of your brake/throttle (solid) over the reference brake/throttle/speed (dashed), and right below it a **dual steering trace** (reference dashed purple, you solid cyan, centered at 0°, ±90° or auto-widened to fit the lap). Right after any corner you can compare braking, throttle *and* turn-in timing / over-turning. One row on top shows your live delta (`-0.24s` / `+0.31s`), the next cue (`T5 LIFT · G4 · 140m`), the time won or lost in the corner you just left and the last radio call.
+- **Live pedal + steering overlay.** An always-on-top, click-through window shows the last ~7 s of your brake/throttle (solid) over the reference brake/throttle/speed (dashed), and right below it a **dual steering trace** (reference dashed purple, you solid cyan, centered at 0°, ±90° or auto-widened to fit the lap). Right after any corner you can compare braking, throttle *and* turn-in timing / over-turning. One row on top shows your live delta (`-0.24s` / `+0.31s`), the next cue (`T5 LIFT · G4 · 140m`), and the time won or lost in the corner you just left. Radio calls appear in a row of their own.
 - **Feet-and-hands race engineer (optional NVIDIA NIM).** After each lap you get ONE short instruction (20 words or fewer) for your worst Turn, e.g. *"Turn 1: brake 5 meters later, hold light brake deeper, and squeeze throttle once as you unwind."*, *"Turn 5: no brake needed—just a brief lift before turn-in."* or *"Turn 3: too much steering—open your hands earlier and let it roll."* It is built from per-turn input diffs (brake point in meters, brake pressure / ABS, unnecessary braking, coasting, throttle double-pumps, excess steering). Apex speeds and speedo numbers are never quoted: the LLM is forbidden to, the JSON it gets contains none, and any reply that mentions km/h, kph, mph or "zone" is replaced by the deterministic local call (also used when no API key is configured).
 - **Smart radio timing.** A queued call is only spoken when you are on track and off pit road, on a straight (`|lat G| < 0.25`), off the brakes, traffic is clear (`CarLeftRight <= 1`) **and the next brake/lift cue is at least 4.5 s away**. It never talks into an early Turn 1 after start/finish (Lime Rock's Turn 1 is ~2.5 s after the line): the call waits for the next long straight of that lap. Calls for an older lap are dropped.
 - **Garage 61 reference laps.** Use a local CSV, or have the app download and cache the N-th fastest clean lap with telemetry for your exact car and track layout. The combo is identified by iRacing's numeric `CarID` and `TrackID`, matched against Garage 61's `platform` / `platform_id` catalog fields; ambiguous matches are refused rather than guessed.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
+
+## What's new in 0.17.0
+
+- **The corner that costs you most is open from the start.** In a wide enough window the map, corner losses and the corner's details sit side by side: where lap B loses the time, and what you did differently there. Click another turn to zoom in to it.
+- **Charts you can read.** Every chart has its name, unit and scale. The charts over distance mark the turns and show the values at the cursor. The speed chart shades the range of your clean laps. Corner losses count the corner itself; the straight after it is a figure of its own. The charts, the lap times too, grow to fill the window.
+- **The mouse's back button** goes back through every zoom of the charts, up to the full lap.
+- **Lap times of the stint** are a chart with times and lap numbers, next to your theoretical best.
+- **Fewer buttons.** Recordings, the sample and the watched folder are under **Open**.
+- **Garage 61 laps open in a popup.** It lists your recent laps right away, instead of pushing the charts down. The fields for a lap ID and a second token are gone.
+- **Connecting to Garage 61 works.** The sign-in button always ended in *Mismatch in protocol scheme*. **Garage 61** now takes your personal access token instead, checks it with Garage 61 and saves it for the coach too. **Get a token** opens the page that shows it.
+- **Overlay.** Radio calls no longer squeeze the other numbers, cue names stay readable over the marks, and without a reference lap it says so. What the lines mean is explained in **Settings**.
+- **Buttons look and act like buttons.** They light up under the pointer and when pressed, and the pointer turns into a hand over everything you can click. Ticked boxes are blue.
+- **Lockups are only mentioned when one cost you time.**
+- **Clearer messages.** Loading, a broken file and a recording without a complete lap each have their own screen or message, with what to do next.
 
 ## What's new in 0.16.0
 
@@ -198,7 +212,7 @@ Setup saves entered keys locally in this file. `GARAGE61_TOKEN` and `NVIDIA_NIM_
 | `src/nim.rs` | NVIDIA NIM chat completions on a background thread, the feet-and-hands local fallback, the radio-rule filter, the delivery gate (incl. the 4.5 s cue quiet zone) and Windows TTS. |
 | `src/app.rs`, `src/supervisor.rs` | The main window. The supervisor probes the iRacing header every 2 s and runs `--live` as a child process while the sim is connected (stopped 20 s after it disconnects, not restarted after the overlay is closed until iRacing restarts). |
 | `src/update.rs` | Reads `releases/latest` from GitHub at start and every 6 h, offers only a newer non-draft release whose `iracing-coach.exe` asset has a `sha256` digest, verifies size and digest after download and swaps the exe with `self-replace`. |
-| `src/debrief/` | The debrief: `.ibt` parser, lap segmentation and corner analysis, Garage 61 OAuth and lap import, the debrief UI. |
+| `src/debrief/` | The debrief: `.ibt` parser, lap segmentation and corner analysis, Garage 61 token check and lap import, the debrief UI. |
 | `src/engine.rs` | The 60 Hz loop shared by live and replay modes. On each tick it plays any due cue first, then updates lap recording, delta and radio, then publishes `LiveState`. Closing the overlay sets a shared shutdown flag; the worker stops within ~50 ms and is joined before exit. |
 
 ## Build

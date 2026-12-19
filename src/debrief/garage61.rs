@@ -5,18 +5,12 @@
 //! - Supports loading one or more Garage 61 CSV laps as a debrief session, OR overlaying a Garage 61
 //!   lap as a pinned reference lap (`G61`) on top of an already-loaded `.ibt` stint.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
-use rand::RngCore;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 
 use crate::debrief::ibt::analyzer::{
     analyze_ibt, balance, comparable_laps, compute_dynamics_channels,
@@ -27,14 +21,12 @@ use crate::debrief::ibt::types::{
     DebriefAnalysis, IbtDiskSubHeader, IbtHeader, LapSummary, ParsedIbt, RawTelemetryChannels,
     ResampledLap, SessionMeta, G61_LAP,
 };
+use crate::garage61::token_is_sendable;
 use crate::telemetry::{fit_to_line, lap_bounds, time_to_line};
 
-pub const DEFAULT_G61_CLIENT_ID: &str = "01M98SP158PA2FR7VZRSSCM381";
-pub const G61_REDIRECT_ADDR: &str = "127.0.0.1:41661";
-pub const G61_REDIRECT_URI: &str = "http://127.0.0.1:41661/callback";
-const G61_AUTH_URL: &str = "https://garage61.net/app/account/oauth";
-const G61_TOKEN_URL: &str = "https://garage61.net/api/oauth/token";
-const G61_OAUTH_TIMEOUT: Duration = Duration::from_secs(120);
+/// Where a personal access token is requested and shown.
+pub const G61_TOKEN_PAGE: &str = "https://garage61.net/developer/applications";
+const G61_ME_URL: &str = "https://garage61.net/api/v1/me";
 const DEFAULT_TRACK_LEN_METERS: f64 = 5000.0;
 
 #[derive(Debug, Clone)]
@@ -112,153 +104,41 @@ struct ApiTrackInfo {
     variant: String,
 }
 
-#[derive(Deserialize)]
-struct OAuthTokenResponse {
-    access_token: String,
+/// A request to Garage 61 that gives up instead of waiting forever.
+fn g61_get(url: &str, token: &str) -> Result<ureq::Request, String> {
+    let token = token.trim();
+    if !token_is_sendable(token) {
+        return Err(
+            "The Garage 61 token has a character that can't be in a token. \
+                    Copy it again from your application's page."
+                .to_string(),
+        );
+    }
+    Ok(ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(8))
+        .timeout(Duration::from_secs(30))
+        .build()
+        .get(url)
+        .set("Authorization", &format!("Bearer {}", token))
+        .set("Accept", "application/json"))
 }
 
-pub fn g61_client_id() -> String {
-    std::env::var("GARAGE61_CLIENT_ID")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_G61_CLIENT_ID.to_string())
+/// Asks Garage 61 whether it accepts this personal access token.
+pub fn check_g61_token(token: &str) -> Result<(), String> {
+    check_token_at(G61_ME_URL, token)
 }
 
-pub fn pkce_challenge_s256(verifier: &str) -> String {
-    let digest = Sha256::digest(verifier.as_bytes());
-    URL_SAFE_NO_PAD.encode(digest)
-}
-
-fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
+fn check_token_at(url: &str, token: &str) -> Result<(), String> {
+    g61_get(url, token)?
+        .call()
+        .map(|_| ())
+        .map_err(|e| match e {
+            ureq::Error::Status(401, _) | ureq::Error::Status(403, _) => {
+                "Garage 61 rejected that token. Copy it again from your application's page."
+                    .to_string()
             }
-            _ => out.push_str(&format!("%{:02X}", b)),
-        }
-    }
-    out
-}
-
-pub fn parse_oauth_callback_query(request_line: &str) -> HashMap<String, String> {
-    let mut map = HashMap::new();
-    let Some(path) = request_line.split_whitespace().nth(1) else {
-        return map;
-    };
-    let Some((_, query)) = path.split_once('?') else {
-        return map;
-    };
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            map.insert(k.to_string(), v.to_string());
-        }
-    }
-    map
-}
-
-fn accept_with_timeout(listener: &TcpListener, timeout: Duration) -> Result<TcpStream, String> {
-    listener
-        .set_nonblocking(true)
-        .map_err(|e| format!("Failed configuring callback listener: {}", e))?;
-    let deadline = Instant::now() + timeout;
-    loop {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let _ = stream.set_nonblocking(false);
-                return Ok(stream);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    return Err("Garage 61 sign-in timed out — please try again.".to_string());
-                }
-                std::thread::sleep(Duration::from_millis(100).min(rem));
-            }
-            Err(e) => return Err(format!("OAuth callback accept failed: {}", e)),
-        }
-    }
-}
-
-/// Runs an OAuth2 Authorization Code + PKCE (S256) login flow against Garage 61.
-/// Opens the user's default browser and listens on `127.0.0.1:41661/callback`.
-pub fn run_g61_oauth_pkce(client_id: &str) -> Result<String, String> {
-    let cid = client_id.trim();
-    if cid.is_empty() {
-        return Err("Garage 61 Client ID is required for OAuth login.".to_string());
-    }
-
-    let mut verifier_bytes = [0u8; 48];
-    let mut state_bytes = [0u8; 24];
-    rand::rng().fill_bytes(&mut verifier_bytes);
-    rand::rng().fill_bytes(&mut state_bytes);
-    let verifier = URL_SAFE_NO_PAD.encode(verifier_bytes);
-    let challenge = pkce_challenge_s256(&verifier);
-    let state = URL_SAFE_NO_PAD.encode(state_bytes);
-
-    let listener = TcpListener::bind(G61_REDIRECT_ADDR).map_err(|e| {
-        format!(
-            "Could not bind OAuth callback listener on {}: {}",
-            G61_REDIRECT_ADDR, e
-        )
-    })?;
-
-    let auth_url = format!(
-        "{}?response_type=code&client_id={}&redirect_uri={}&scope=driving_data&code_challenge={}&code_challenge_method=S256&state={}",
-        G61_AUTH_URL,
-        percent_encode(cid),
-        percent_encode(G61_REDIRECT_URI),
-        percent_encode(&challenge),
-        percent_encode(&state),
-    );
-
-    webbrowser::open(&auth_url)
-        .map_err(|e| format!("Failed to open browser for Garage 61 sign-in: {}", e))?;
-
-    let mut stream = accept_with_timeout(&listener, G61_OAUTH_TIMEOUT)?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-
-    let mut req_buf = [0u8; 4096];
-    let n = stream
-        .read(&mut req_buf)
-        .map_err(|e| format!("Failed reading OAuth callback request: {}", e))?;
-    let req_str = String::from_utf8_lossy(&req_buf[..n]);
-    let first_line = req_str.lines().next().unwrap_or("");
-    let params = parse_oauth_callback_query(first_line);
-
-    let html_ok = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n<!doctype html><body style=\"font-family:system-ui;background:#0d1013;color:#ebf0f4;display:grid;place-items:center;height:100vh;margin:0\"><div><h2>Signed in to Garage 61</h2><p>You can close this tab and return to StintDebrief.</p></div></body>";
-    let _ = stream.write_all(html_ok.as_bytes());
-    let _ = stream.flush();
-
-    if let Some(err) = params.get("error") {
-        return Err(format!("Garage 61 OAuth returned error: {}", err));
-    }
-    if params.get("state").map(String::as_str) != Some(state.as_str()) {
-        return Err("OAuth state mismatch — please try signing in again.".to_string());
-    }
-    let code = params
-        .get("code")
-        .cloned()
-        .ok_or_else(|| "Missing authorization code in Garage 61 callback.".to_string())?;
-
-    let resp = ureq::post(G61_TOKEN_URL)
-        .send_form(&[
-            ("grant_type", "authorization_code"),
-            ("client_id", cid),
-            ("code", &code),
-            ("redirect_uri", G61_REDIRECT_URI),
-            ("code_verifier", &verifier),
-        ])
-        .map_err(|e| format!("Garage 61 token exchange failed: {}", e))?;
-
-    let body = resp
-        .into_string()
-        .map_err(|e| format!("Failed reading OAuth token response: {}", e))?;
-    let parsed: OAuthTokenResponse =
-        serde_json::from_str(&body).map_err(|e| format!("Invalid Garage 61 token JSON: {}", e))?;
-
-    Ok(parsed.access_token)
+            other => format!("Could not check the token with Garage 61: {}", other),
+        })
 }
 
 pub fn parse_g61_laps_json(json: &str) -> Result<Vec<G61LapSummary>, String> {
@@ -311,21 +191,15 @@ struct ApiStatItem {
 pub fn list_g61_laps(bearer_token: &str, limit: usize) -> Result<Vec<G61LapSummary>, String> {
     let token = bearer_token.trim();
     if token.is_empty() {
-        return Err(
-            "Garage 61 token is required. Click 'Sign in with Garage 61' or paste a Personal Access Token."
-                .to_string(),
-        );
+        return Err("Garage 61 token is required.".to_string());
     }
 
     // 1. Discover recently driven track(s) because /api/v1/laps requires `tracks`
-    let stats_resp = ureq::get("https://garage61.net/api/v1/me/statistics?limit=10")
-        .set("Authorization", &format!("Bearer {}", token))
-        .set("Accept", "application/json")
+    let stats_resp = g61_get("https://garage61.net/api/v1/me/statistics?limit=10", token)?
         .call()
         .map_err(|e| match e {
             ureq::Error::Status(401, _) | ureq::Error::Status(403, _) => {
-                "Garage 61 rejected the token (401/403). Sign in again or check your token."
-                    .to_string()
+                "Garage 61 rejected the token (401/403). Enter a new one in Settings.".to_string()
             }
             other => format!("Failed fetching Garage 61 statistics: {}", other),
         })?;
@@ -358,9 +232,7 @@ pub fn list_g61_laps(bearer_token: &str, limit: usize) -> Result<Vec<G61LapSumma
         tracks_param,
         limit.clamp(1, 50)
     );
-    let resp = ureq::get(&url)
-        .set("Authorization", &format!("Bearer {}", token))
-        .set("Accept", "application/json")
+    let resp = g61_get(&url, token)?
         .call()
         .map_err(|e| format!("Failed listing Garage 61 laps: {}", e))?;
     let body = resp
@@ -386,9 +258,7 @@ pub fn list_g61_fast_laps(
         "https://garage61.net/api/v1/laps?tracks={}&cars={}&group=driver&limit=200",
         track_id, car_id
     );
-    let resp = ureq::get(&url)
-        .set("Authorization", &format!("Bearer {}", token))
-        .set("Accept", "application/json")
+    let resp = g61_get(&url, token)?
         .call()
         .map_err(|e| format!("Failed listing Garage 61 fast laps: {}", e))?;
     let body = resp
@@ -438,9 +308,7 @@ pub fn lap_is_from_car(
     bearer_token: &str,
 ) -> Result<bool, String> {
     let get = |path: &str| -> Result<serde_json::Value, String> {
-        ureq::get(&format!("https://garage61.net/api/v1{path}"))
-            .set("Authorization", &format!("Bearer {}", bearer_token.trim()))
-            .set("Accept", "application/json")
+        g61_get(&format!("https://garage61.net/api/v1{path}"), bearer_token)?
             .call()
             .map_err(|e| e.to_string())?
             .into_json()
@@ -472,8 +340,7 @@ pub fn fetch_g61_lap_csv(
     }
 
     let url = format!("https://garage61.net/api/v1/laps/{}/csv", lap_id);
-    let resp = ureq::get(&url)
-        .set("Authorization", &format!("Bearer {}", token))
+    let resp = g61_get(&url, token)?
         .set("Accept", "text/csv, text/plain, */*")
         .call()
         .map_err(|e| match e {
@@ -1271,17 +1138,36 @@ pub fn lap_to_g61_csv(lap: &ResampledLap) -> String {
     out
 }
 
-#[allow(dead_code)]
-pub fn _unused_keep_btreemap(_: &BTreeMap<i32, ResampledLap>) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
 
     #[test]
-    fn oauth_callback_times_out_when_browser_is_closed() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let err = accept_with_timeout(&listener, Duration::from_millis(60)).unwrap_err();
-        assert!(err.contains("timed out"), "{err}");
+    fn a_token_is_accepted_only_when_garage61_says_so() {
+        let check = |status: &'static str| {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}/me", listener.local_addr().unwrap());
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 2048];
+                let n = stream.read(&mut request).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                )
+                .unwrap();
+                String::from_utf8_lossy(&request[..n]).into_owned()
+            });
+            let result = check_token_at(&url, "abc");
+            assert!(server.join().unwrap().contains("Bearer abc"));
+            result
+        };
+        assert!(check("200 OK").is_ok());
+        let error = check("401 Unauthorized").unwrap_err();
+        assert!(error.contains("rejected that token"), "{error}");
+        // ureq's own error would show the header, and with it the token.
+        let error = check_token_at("http://127.0.0.1:1/me", "abc\ndef").unwrap_err();
+        assert!(!error.contains("abc"), "{error}");
     }
 }

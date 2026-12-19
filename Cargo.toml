@@ -1,6 +1,6 @@
 [package]
 name = "iracing-coach"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 rust-version = "1.88"
 description = "Ultra-lightweight iRacing career pace coach (brake/lift beeps, live overlay, NVIDIA NIM race engineer) with a post-session .ibt / Garage 61 debrief and in-app updates."
@@ -24,10 +24,8 @@ ureq = { version = "2.10", features = ["json"] }
 # Native windows. Only the OpenGL (glow) backend and default fonts: no wgpu.
 eframe = { version = "0.31", default-features = false, features = ["accesskit", "default_fonts", "glow"] }
 egui_plot = "0.31"
-base64 = "0.22"
 memmap2 = "0.9"
 notify = "8"
-rand = "0.9"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 self-replace = "1"
 sha2 = "0.10"

@@ -1735,10 +1735,9 @@ dependencies = [
 
 [[package]]
 name = "iracing-coach"
-version = "0.16.0"
+version = "0.17.0"
 dependencies = [
  "anyhow",
- "base64",
  "clap",
  "csv",
  "eframe",
@@ -1746,7 +1745,6 @@ dependencies = [
  "httpdate",
  "memmap2",
  "notify",
- "rand 0.9.5",
  "rfd",
  "self-replace",
  "serde",
