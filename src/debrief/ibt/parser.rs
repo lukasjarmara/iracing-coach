@@ -305,6 +305,7 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
     let vh_brake = get_vh("Brake");
     let vh_steering = get_vh("SteeringWheelAngle");
     let vh_steer_torque = get_vh("SteeringWheelTorque");
+    let vh_steer_pct = get_vh("SteeringWheelPctTorqueSign");
     let vh_max_ffb = get_vh("SteeringWheelMaxForceNm");
     let vh_lat_accel = get_vh("LatAccel");
     let vh_yaw_rate = get_vh("YawRate");
@@ -350,6 +351,8 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
     let mut session_num = Vec::with_capacity(record_count);
     let mut tow_time = Vec::with_capacity(record_count);
     let mut steer_torque_nm = vh_steer_torque.map(|_| Vec::with_capacity(record_count));
+    let mut steer_pct_torque_sign = vh_steer_pct.map(|_| Vec::with_capacity(record_count));
+    let mut max_ffb_samples = vh_max_ffb.map(|_| Vec::with_capacity(record_count));
     let mut lat_accel = vh_lat_accel.map(|_| Vec::with_capacity(record_count));
     let mut yaw_rate = vh_yaw_rate.map(|_| Vec::with_capacity(record_count));
     let mut wind_along_ms = vh_wind.map(|_| Vec::with_capacity(record_count));
@@ -423,8 +426,12 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
         if let (Some(st_v), Some(vh_st)) = (steer_torque_nm.as_mut(), vh_steer_torque) {
             st_v.push(read_var_f64(row, vh_st) as f32);
         }
-        if let Some(vh_mf) = vh_max_ffb {
+        if let (Some(out), Some(v)) = (steer_pct_torque_sign.as_mut(), vh_steer_pct) {
+            out.push(read_var_f64(row, v) as f32);
+        }
+        if let (Some(out), Some(vh_mf)) = (max_ffb_samples.as_mut(), vh_max_ffb) {
             let mf = read_var_f64(row, vh_mf) as f32;
+            out.push(mf);
             if mf > max_ffb_nm && mf < 100.0 {
                 max_ffb_nm = mf;
             }
@@ -516,6 +523,8 @@ pub fn parse_ibt_bytes(data: &[u8]) -> Result<ParsedIbt, String> {
         session_num,
         tow_time,
         steer_torque_nm,
+        steer_pct_torque_sign,
+        max_ffb_nm: max_ffb_samples,
         lat_accel,
         yaw_rate,
         wind_along_ms,

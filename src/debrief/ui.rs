@@ -135,6 +135,7 @@ pub struct StintDebriefApp {
     cursor_meters: Option<f64>,
     playing: bool,
     playback_speed: f32,
+    race_minutes: u32,
 
     show_g61_panel: bool,
     g61_lap_input: String,
@@ -193,6 +194,7 @@ impl StintDebriefApp {
             cursor_meters: None,
             playing: false,
             playback_speed: 1.0,
+            race_minutes: 45,
             show_g61_panel: false,
             g61_lap_input: String::new(),
             g61_token: std::env::var("GARAGE61_TOKEN").unwrap_or_default(),
@@ -1592,6 +1594,78 @@ impl StintDebriefApp {
                                 },
                             );
                         });
+                        if let Some(fuel) = analysis.fuel {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Fuel / lap").size(11.5).color(INK_MUTED));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{:.2} L", fuel.median_l_per_lap))
+                                                .monospace()
+                                                .strong(),
+                                        )
+                                        .on_hover_text(format!(
+                                            "Median of {} clean laps, max {:.2} L",
+                                            fuel.lap_count, fuel.max_l_per_lap
+                                        ));
+                                    },
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Race").size(11.5).color(INK_MUTED));
+                                ui.add(
+                                    egui::DragValue::new(&mut self.race_minutes)
+                                        .range(1..=1440)
+                                        .suffix(" min"),
+                                );
+                                let (laps, liters) = fuel.race_fuel_liters(self.race_minutes, 1);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{liters:.1} L ({laps}+1)"))
+                                                .monospace()
+                                                .strong(),
+                                        )
+                                        .on_hover_text(format!(
+                                            "{laps} laps and 1 spare. {:.1} L at your highest burn",
+                                            f64::from(laps + 1) * fuel.max_l_per_lap
+                                        ));
+                                    },
+                                );
+                            });
+                        }
+                        if let Some(ffb) = analysis.ffb {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("FFB clip").size(11.5).color(INK_MUTED));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let raise = ffb
+                                            .suggested_max_force_nm
+                                            .map(|nm| format!(" → ≥{nm:.0} N·m"))
+                                            .unwrap_or_default();
+                                        let color = match ffb.clip_pct {
+                                            p if p < 2.0 => GAIN_GREEN,
+                                            p if p < 10.0 => ABS_AMBER,
+                                            _ => BRAKE_RED,
+                                        };
+                                        ui.label(
+                                            RichText::new(format!("{:.1}%{raise}", ffb.clip_pct))
+                                                .monospace()
+                                                .strong()
+                                                .color(color),
+                                        )
+                                        .on_hover_text(format!(
+                                            "99th percentile cornering torque {:.1} N·m \
+                                             vs {:.1} N·m max force",
+                                            ffb.p99_torque_nm, ffb.max_ffb_nm
+                                        ));
+                                    },
+                                );
+                            });
+                        }
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new(format!(

@@ -109,6 +109,10 @@ pub struct RawTelemetryChannels {
     /// `PlayerCarTowTime`: seconds of tow remaining, > 0 while being towed / reset to pits.
     pub tow_time: Vec<f32>,
     pub steer_torque_nm: Option<Vec<f32>>,
+    /// Force feedback output after iRacing's own scaling, -1 to 1. It stops at ±1 when clipping.
+    pub steer_pct_torque_sign: Option<Vec<f32>>,
+    /// Per-sample measured `SteeringWheelMaxForceNm` when present in the recording.
+    pub max_ffb_nm: Option<Vec<f32>>,
     pub lat_accel: Option<Vec<f32>>,
     pub yaw_rate: Option<Vec<f32>>,
     /// Headwind along the car's heading (m/s): `WindVel · cos(WindDir − YawNorth)`, with
@@ -265,6 +269,35 @@ pub struct StintEnvelope {
     pub speed_max: Vec<f32>,
 }
 
+/// Fuel burn over the clean laps.
+#[derive(Debug, Clone, Copy)]
+pub struct FuelStats {
+    pub median_l_per_lap: f64,
+    pub max_l_per_lap: f64,
+    pub median_lap_sec: f64,
+    pub lap_count: usize,
+}
+
+impl FuelStats {
+    /// Laps in a race of `minutes`, and the fuel for them plus `extra_laps`.
+    pub fn race_fuel_liters(&self, minutes: u32, extra_laps: u32) -> (u32, f64) {
+        let race_laps = (f64::from(minutes) * 60.0 / self.median_lap_sec).ceil() as u32;
+        let fuel = f64::from(race_laps + extra_laps) * self.median_l_per_lap;
+        (race_laps, fuel)
+    }
+}
+
+/// Force feedback while cornering on track.
+#[derive(Debug, Clone, Copy)]
+pub struct FfbStats {
+    /// Share of the samples where the force feedback was at its limit (%).
+    pub clip_pct: f64,
+    pub p99_torque_nm: f64,
+    pub max_ffb_nm: f64,
+    /// Only when a higher Max Force would stop the clipping.
+    pub suggested_max_force_nm: Option<f64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct DebriefAnalysis {
     pub meta: SessionMeta,
@@ -288,6 +321,8 @@ pub struct DebriefAnalysis {
     /// Big lockups that came with lost time, or why they could not be checked.
     pub lockups: Result<Vec<super::lockups::Lockup>, &'static str>,
     pub steer_fit: Option<super::analyzer::SteerFit>,
+    pub fuel: Option<FuelStats>,
+    pub ffb: Option<FfbStats>,
 }
 
 impl RawTelemetryChannels {
@@ -313,6 +348,8 @@ impl RawTelemetryChannels {
             session_num: self.session_num[r.clone()].to_vec(),
             tow_time: v(&self.tow_time),
             steer_torque_nm: self.steer_torque_nm.as_ref().map(v),
+            steer_pct_torque_sign: self.steer_pct_torque_sign.as_ref().map(v),
+            max_ffb_nm: self.max_ffb_nm.as_ref().map(v),
             lat_accel: self.lat_accel.as_ref().map(v),
             yaw_rate: self.yaw_rate.as_ref().map(v),
             wind_along_ms: self.wind_along_ms.as_ref().map(v),
