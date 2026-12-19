@@ -347,6 +347,8 @@ pub struct CoachEngine {
     lap_valid: bool,
     /// Incident count at the start of the lap.
     lap_incidents: i32,
+    /// The lap's start was seen, not estimated from where the telemetry began.
+    lap_from_line: bool,
     last_pct: Option<f32>,
     last_time: Option<f64>,
     wraps: i64,
@@ -383,6 +385,7 @@ impl CoachEngine {
             lap_start: None,
             lap_valid: false,
             lap_incidents: 0,
+            lap_from_line: false,
             last_pct: None,
             last_time: None,
             wraps: 0,
@@ -430,12 +433,14 @@ impl CoachEngine {
     }
 
     /// With no other reference for this car and track, the driver's best lap so far becomes it.
+    /// It stays through practice, qualifying and race, until the car, track or connection changes.
     fn learn_own_lap(&mut self, lap_time_s: f64, incidents: i32) {
         let wanted = match self.own_best_s {
             Some(best) => lap_time_s < best,
             None => self.reference.is_none(),
         };
-        if !wanted || !self.lap_complete() || incidents > self.lap_incidents {
+        if !wanted || !self.lap_from_line || !self.lap_complete() || incidents > self.lap_incidents
+        {
             return;
         }
         let samples = std::mem::take(&mut self.lap_buf);
@@ -597,6 +602,7 @@ impl CoachEngine {
                 }
                 self.wraps += 1;
                 self.start_lap(crossing);
+                self.lap_from_line = true;
                 if let Some(cmp) = cmp {
                     self.dispatch_radio(cmp);
                 }
@@ -775,6 +781,7 @@ impl CoachEngine {
     fn start_lap(&mut self, t0: f64) {
         self.new_lap_seq();
         self.lap_start = Some(t0);
+        self.lap_from_line = false;
         self.lap_valid = true;
         self.lap_buf.clear();
     }
@@ -1283,7 +1290,12 @@ mod tests {
             e.cues_fired - before
         };
         // Each lap is judged when the next one starts.
+        drive(&mut e, 0.8, 0.0, 0);
         assert_eq!(drive(&mut e, 1.1, 0.0, 0), 0, "nothing to beep from yet");
+        assert!(
+            e.reference().is_none(),
+            "the start of that lap was not seen"
+        );
         assert_eq!(
             drive(&mut e, 1.0, 0.0, 0),
             3,
@@ -1302,6 +1314,10 @@ mod tests {
             "nor a faster one with an incident"
         );
         assert!(lock(&state).status.contains("your best lap"));
+        // The race after practice: the clock restarts, the best lap stays.
+        e.tick(&live(&lap(1.0)[0], 0.0));
+        assert_eq!(e.own_best_s, Some(best));
+        assert!(e.reference().is_some());
 
         let other = Reference::from_samples(lap(1.3), Some(3000.0), &e.cfg, "other").unwrap();
         e.set_reference(Some(other));
