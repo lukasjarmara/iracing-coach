@@ -1823,14 +1823,16 @@ impl StintDebriefApp {
             });
     }
 
-    /// Whether more than one lap of yours counts; one has no median of its own.
+    /// Whether more than one lap of yours is compared with lap A; one has no median of its own.
     fn several_laps(&self) -> bool {
         self.cached_segments.iter().any(|s| s.clean_lap_count > 1)
     }
 
     fn stint_section(&mut self, ui: &mut egui::Ui, analysis: &DebriefAnalysis) {
         // From your own best lap, whichever lap is A. The theoretical best of one lap is itself.
-        let theo = self.cached_theo_best.filter(|_| self.several_laps());
+        let theo = self
+            .cached_theo_best
+            .filter(|_| self.cached_envelope.is_some());
         if theo.is_none() && analysis.fuel.is_none() {
             return;
         }
