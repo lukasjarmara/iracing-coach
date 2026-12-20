@@ -13,6 +13,7 @@ use iracing_coach::engine::{
     resolve_reference, run_live, run_replay, CoachEngine, EngineOptions, Reference, Shutdown,
 };
 use iracing_coach::overlay::{run_overlay, LiveState, OverlayOptions, SharedState};
+use iracing_coach::storage;
 use iracing_coach::telemetry::load_g61_csv;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
@@ -59,9 +60,9 @@ struct Cli {
     #[arg(long, value_name = "METERS", allow_negative_numbers = true)]
     offset: Option<f32>,
 
-    /// Config file path.
-    #[arg(long, value_name = "PATH", default_value = "config.json")]
-    config: PathBuf,
+    /// Config file path [default: Documents/iRacing Coach/config.json].
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
 
     /// Open the setup window to save or update your credentials and reference CSV.
     #[arg(long, conflicts_with_all = ["live", "replay", "reference", "no_overlay", "beeps_only", "offset", "unlock_overlay", "replay_speed"])]
@@ -111,8 +112,12 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<()> {
+    let config_path = match &cli.config {
+        Some(path) => path.clone(),
+        None => storage::config_path(&std::env::current_exe()?),
+    };
     if cli.setup {
-        return setup::run(cli.config);
+        return setup::run(config_path);
     }
 
     let show_overlay = !(cli.no_overlay || cli.beeps_only || cli.headless);
@@ -120,35 +125,39 @@ fn run(cli: Cli) -> Result<()> {
         && cli.replay.is_none()
         && cli.reference.is_none()
         && !cli.unlock_overlay
-        && !cli.config.try_exists()?
+        && !config_path.try_exists()?
     {
         // Setup and the overlay each need their own main-thread window event loop.
         let status = Command::new(std::env::current_exe()?)
             .arg("--setup")
             .arg("--config")
-            .arg(&cli.config)
+            .arg(&config_path)
             .status()
             .context("opening setup window")?;
         if !status.success() {
             bail!("setup window exited with {status}");
         }
-        if !cli.config.try_exists()? {
+        if !config_path.try_exists()? {
             // Closing setup without saving cancels this launch.
             return Ok(());
         }
     }
 
-    let mut cfg = Config::load(&cli.config)?;
+    let mut cfg = Config::load(&config_path)?;
+    cfg.cache_dir = cfg
+        .cache_dir_from(&config_path)
+        .to_string_lossy()
+        .into_owned();
     if let Some(off) = cli.offset {
         if !off.is_finite() {
             bail!("--offset must be a number");
         }
         cfg.brake_offset_m = off;
     }
-    if !cli.config.exists() {
+    if !config_path.exists() {
         eprintln!(
             "[config] {} not found, using defaults (run with --setup to configure)",
-            cli.config.display()
+            config_path.display()
         );
     }
 
@@ -214,7 +223,15 @@ fn run(cli: Cli) -> Result<()> {
             let mut engine = engine;
             run_replay(&mut engine, &lap, true, speed, true, &stop)
         };
-        return run_with_optional_overlay(worker, show_overlay, state, shutdown, &cli, &cfg);
+        return run_with_optional_overlay(
+            worker,
+            show_overlay,
+            state,
+            shutdown,
+            &cli,
+            &cfg,
+            config_path,
+        );
     }
 
     // Live mode (default).
@@ -231,7 +248,15 @@ fn run(cli: Cli) -> Result<()> {
         run_live(engine, worker_cfg, cli_ref, stop);
         Ok(())
     };
-    run_with_optional_overlay(worker, show_overlay, state, shutdown, &cli, &cfg)
+    run_with_optional_overlay(
+        worker,
+        show_overlay,
+        state,
+        shutdown,
+        &cli,
+        &cfg,
+        config_path,
+    )
 }
 
 /// Lets a GUI-subsystem exe print to the terminal it was started from. Output that is
@@ -270,6 +295,7 @@ fn run_with_optional_overlay<F>(
     shutdown: Shutdown,
     cli: &Cli,
     cfg: &Config,
+    config_path: PathBuf,
 ) -> Result<()>
 where
     F: FnOnce() -> Result<()> + Send + 'static,
@@ -292,7 +318,7 @@ where
         state,
         OverlayOptions {
             unlock: cli.unlock_overlay,
-            config_path: cli.config.clone(),
+            config_path,
             overlay: cfg.overlay.clone(),
             shutdown: shutdown.clone(),
         },

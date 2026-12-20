@@ -11,6 +11,11 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.19.2
+
+- **Settings are in Documents.** `config.json`, the cache and `coach.log` are now in `Documents\iRacing Coach` instead of beside the exe. The first start moves the ones you have. If Windows does not let the app write there, they stay where they are.
+- **Only your default browser counts for downloads.** That is the browser **Open Garage 61** uses, so the app waits in the download folder set in it, or in Downloads if none is set.
+
 ## What's new in 0.19.1
 
 - **Downloaded laps are found where your browser saves them.** The app only looked in the Windows Downloads folder, so a lap saved anywhere else never opened. It now also uses the download folders set in Chrome, Edge, Brave and Firefox, and **Fastest laps** shows where it is waiting.
@@ -174,8 +179,8 @@ Fixes from live, track-tested driving on Windows:
 
 1. Download `iracing-coach.exe` from the [latest release](https://github.com/lukasjarmara/iracing-coach/releases/latest), or build it yourself (see below). Later versions install from the app's **Update** button.
 2. Run iRacing in **Borderless Windowed** mode: *Options → Graphics*, **uncheck "Fullscreen"** and **uncheck "Border"**. The locked overlay passes clicks through to the sim.
-3. Double-click `iracing-coach.exe`. Without a `config.json` the top bar says *Coach needs setup*: click **Settings**, then enter a Garage 61 token for automatic lap downloads or choose a local reference CSV. The NVIDIA key is optional. **Save** creates `config.json` next to the exe. Upgrades can use an existing `config.json`.
-4. Leave the window open or minimized. The coach (overlay, beeps, radio) runs while iRacing runs. Its output goes to `coach.log` next to the exe.
+3. Double-click `iracing-coach.exe`. Without a `config.json` the top bar says *Coach needs setup*: click **Settings**, then enter a Garage 61 token for automatic lap downloads or choose a local reference CSV. The NVIDIA key is optional. **Save** creates `config.json` in `Documents\iRacing Coach`.
+4. Leave the window open or minimized. The coach (overlay, beeps, radio) runs while iRacing runs. Its output goes to `coach.log` in the same folder.
 
 Other launch options from the folder containing the exe:
 
@@ -214,13 +219,13 @@ iracing-coach.exe --replay my_lap.csv --ref fast_lap.csv --headless
 | `--beeps-only` | Countdown only: no overlay, no radio |
 | `--no-overlay` | No window |
 | `--offset <m>` | Cue offset in meters (default 4.0 while learning a track); converted to lap % and applied to the reference-time countdown |
-| `--config <path>` | Config file (default `config.json`) |
+| `--config <path>` | Config file (default `Documents\iRacing Coach\config.json`) |
 | `--setup` | Open Settings (overlay options, Garage 61 token, reference CSV, NVIDIA key) |
 | `--unlock-overlay` | Makes the overlay movable and resizable instead of click-through, and adds a "Save position" button |
 
 ## Configuration (`config.json`)
 
-Setup saves entered keys locally in this file. `GARAGE61_TOKEN` and `NVIDIA_NIM_API_KEY` environment variables take precedence at runtime.
+The file is in `Documents\iRacing Coach`. Setup saves entered keys locally in it. `GARAGE61_TOKEN` and `NVIDIA_NIM_API_KEY` environment variables take precedence at runtime.
 
 | Key | Default | |
 | --- | --- | --- |
@@ -238,7 +243,7 @@ Setup saves entered keys locally in this file. `GARAGE61_TOKEN` and `NVIDIA_NIM_
 | `g61_target_rank` | `5` | Rank among returned clean driver bests with visible telemetry. If the selected lap is unavailable, the coach tries nearby ranks. |
 | `g61_max_age` | `-1` | Current season (`-1`), last two seasons (`-2`), last N days (positive), or all time (`null`). The search widens if the date filter finds no usable laps. |
 | `reference_csv` | `null` | Always use this local CSV, except for a car and track where a lap was picked with **Use lap A** (`cache/chosen_car_<CarID>__track_<TrackID>.csv`) |
-| `cache_dir` | `cache` | Stores your own best laps (`own_car_<CarID>__track_<TrackID>.csv`, wet ones end in `__wet.csv`; delete one to start over) and downloads by car, track, rank, and age filter. With a Garage 61 token, downloads are refreshed when a combo loads after 24 hours. Old car/track-only files are available offline. |
+| `cache_dir` | `cache` | A folder beside `config.json`, or a full path. Stores your own best laps (`own_car_<CarID>__track_<TrackID>.csv`, wet ones end in `__wet.csv`; delete one to start over) and downloads by car, track, rank, and age filter. With a Garage 61 token, downloads are refreshed when a combo loads after 24 hours. Old car/track-only files are available offline. |
 | `open_from_garage61` | `false` | Set by the app: whether the last lap opened in the debrief came from Garage 61 |
 | `overlay.*` | | `x`, `y`, `width`, `height` (default 480×220), `fps` (repaint rate while on track, default 60; ~4 Hz while disconnected), `trace_seconds`, `background_alpha` (whole-window opacity on Windows, default `215`, clamped to `120..255` so it can never become invisible), `show_reference` (reference lap and beep marks, default `true`) |
 
@@ -254,6 +259,7 @@ Setup saves entered keys locally in this file. `GARAGE61_TOKEN` and `NVIDIA_NIM_
 | `src/nim.rs` | NVIDIA NIM chat completions on a background thread, the feet-and-hands local fallback, the radio-rule filter, the delivery gate (incl. the 4.5 s cue quiet zone) and Windows TTS. |
 | `src/app.rs`, `src/supervisor.rs` | The main window. The supervisor probes the iRacing header every 2 s and runs `--live` as a child process while the sim is connected (stopped 20 s after it disconnects, not restarted after the overlay is closed until iRacing restarts). |
 | `src/update.rs` | Reads the latest release's `latest.json` from GitHub's download CDN (no API rate limit), or the GitHub API if that fails. Offers only a newer stable release with a SHA-256, verifies size and digest after download and swaps the exe with `self-replace`. `src/app.rs` checks at start and every 30 min, and after a failed check in 30 s, 2 min, 10 min, then every 30 min. |
+| `src/storage.rs` | Finds `Documents\iRacing Coach` and moves the files of versions before 0.19.2 there. |
 | `src/debrief/` | The debrief: `.ibt` parser, lap segmentation and corner analysis, Garage 61 token check and lap import, the debrief UI. |
 | `src/engine.rs` | The 60 Hz loop shared by live and replay modes. On each tick it plays any due cue first, then updates lap recording, delta and radio, then publishes `LiveState`. Closing the overlay sets a shared shutdown flag; the worker stops within ~50 ms and is joined before exit. |
 
