@@ -1595,7 +1595,6 @@ impl StintDebriefApp {
                         self.sectors_section(ui, a, b.unwrap_or(a), analysis);
                         section_gap(ui);
                         self.charts_section(ui, a, b);
-                        section_gap(ui);
                         self.stint_section(ui, analysis);
                     });
             });
@@ -1820,14 +1819,20 @@ impl StintDebriefApp {
     }
 
     fn stint_section(&mut self, ui: &mut egui::Ui, analysis: &DebriefAnalysis) {
-        value_row(
-            ui,
-            "Theoretical best",
-            &format_lap_time(self.cached_theo_best),
-            INK_COLOR,
-        );
-        // From your own best lap, whichever lap is A.
-        if let Some((best, theo)) = analysis.best_clean_lap_sec.zip(self.cached_theo_best) {
+        // From your own best lap, whichever lap is A. The theoretical best of one lap is itself.
+        let mut own = analysis.laps.iter().filter(|l| l.lap_number != G61_LAP);
+        let theo = self.cached_theo_best.filter(|_| own.nth(1).is_some());
+        if theo.is_none() && analysis.fuel.is_none() {
+            return;
+        }
+        section_gap(ui);
+        if let Some((best, theo)) = analysis.best_clean_lap_sec.zip(theo) {
+            value_row(
+                ui,
+                "Theoretical best",
+                &format_lap_time(Some(theo)),
+                INK_COLOR,
+            );
             let gain = (best - theo).max(0.0);
             let color = if gain > 0.0005 { GAIN_GREEN } else { INK_MUTED };
             value_row(ui, "Potential gain", &format!("{gain:.3}s"), color);
@@ -2405,7 +2410,7 @@ impl StintDebriefApp {
             const TURNS_H: f32 = 20.0;
             let mut width = ui.available_width();
             if fill {
-                // Without clean laps there is no lap time chart.
+                // Without two clean laps there is no lap time chart.
                 let (title, lap_times) = match charts::clean_laps(analysis).is_empty() {
                     true => (0.0, 0.0),
                     false => (LAP_TIMES_TITLE_H, charts::LAP_TIMES_H),

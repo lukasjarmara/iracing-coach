@@ -542,12 +542,14 @@ fn gear_marks(input: GridInput) -> Vec<GridMark> {
         .collect()
 }
 
-/// Number and time (s) of your clean laps.
+/// Number and time (s) of your clean laps. One alone has nothing to be compared with.
 pub(super) fn clean_laps(analysis: &DebriefAnalysis) -> Vec<[f64; 2]> {
     let own = |l: &&LapSummary| l.is_clean && l.lap_number != G61_LAP;
     let laps = analysis.laps.iter().filter(own);
-    laps.map(|l| [f64::from(l.lap_number), l.lap_time_sec])
-        .collect()
+    let laps = laps.map(|l| [f64::from(l.lap_number), l.lap_time_sec]);
+    Some(laps.collect::<Vec<_>>())
+        .filter(|laps| laps.len() > 1)
+        .unwrap_or_default()
 }
 
 /// The stint's clean laps against the theoretical best.
