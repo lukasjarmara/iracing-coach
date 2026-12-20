@@ -43,9 +43,14 @@ fn move_files(old: &Path, new: &Path) -> Result<()> {
     }
 
     let mut settings = Config::read_fields(&old.join(CONFIG))?;
-    // Another program's file can have the same name.
-    let ours = serde_json::to_value(Config::default())?;
-    settings = settings.filter(|s| s.keys().any(|key| ours.get(key).is_some()));
+    // Another program's file can have the same name. Saved settings have all of these.
+    let ours = [
+        "garage61_token",
+        "nvidia_nim_api_key",
+        "reference_csv",
+        "brake_offset_m",
+    ];
+    settings = settings.filter(|s| ours.iter().any(|&key| s.contains_key(key)));
 
     let mut moved = Vec::new();
     let cache_dir = settings.as_ref().and_then(|s| s.get("cache_dir")?.as_str());
@@ -60,7 +65,10 @@ fn move_files(old: &Path, new: &Path) -> Result<()> {
     }
     if let Some(settings) = &settings {
         Config::write_file(settings, &new.join(CONFIG), false)?;
-        moved.extend([CONFIG, "coach.log", "coach.lock"].map(|name| old.join(name)));
+        moved.extend([CONFIG, "coach.lock"].map(|name| old.join(name)));
+        if std::fs::copy(old.join("coach.log"), new.join("coach.log")).is_ok() {
+            moved.push(old.join("coach.log"));
+        }
     }
 
     for file in moved {
@@ -153,7 +161,7 @@ mod tests {
     fn leaves_the_settings_of_another_program() {
         let dir = tempfile::tempdir().unwrap();
         let (old, new) = (dir.path().join("Downloads"), dir.path().join("Coach"));
-        write(old.join(CONFIG), r#"{"theme":"dark"}"#);
+        write(old.join(CONFIG), r#"{"theme":"dark","overlay":{}}"#);
         assert!(!config_in(&new, &old).exists());
         assert!(old.join(CONFIG).exists());
     }

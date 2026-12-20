@@ -239,16 +239,11 @@ fn firefox_dirs(profiles: &Path, downloads: &Path) -> Vec<PathBuf> {
     let prefs = profiles.filter_map(|p| std::fs::read_to_string(p.path().join("prefs.js")).ok());
     prefs
         .map(|text| {
-            let pref = |name: &str| {
-                let start = format!("user_pref(\"{name}\", ");
-                text.lines()
-                    .find_map(|l| l.strip_prefix(&start)?.strip_suffix(");"))
-            };
-            // 2 is a folder of the user's choice.
-            pref("browser.download.folderList")
-                .filter(|&list| list == "2")
-                .and_then(|_| serde_json::from_str(pref("browser.download.dir")?).ok())
-                .unwrap_or_else(|| downloads.to_path_buf())
+            let set = text.lines().find_map(|line| {
+                let dir = line.strip_prefix(r#"user_pref("browser.download.dir", "#)?;
+                serde_json::from_str(dir.strip_suffix(");")?).ok()
+            });
+            set.unwrap_or_else(|| downloads.to_path_buf())
         })
         .collect()
 }
@@ -368,8 +363,7 @@ mod tests {
         chrome("Profile 3/Preferences", "{}");
         file(
             "Mozilla/Firefox/Profiles/x.default/prefs.js",
-            "user_pref(\"browser.download.dir\", \"G:\\\\Laps\");\r\n\
-             user_pref(\"browser.download.folderList\", 2);\r\n",
+            "user_pref(\"browser.download.dir\", \"G:\\\\Laps\");\r\n",
         );
         let dirs = |browser| {
             browser_download_dirs(browser, dir.path(), dir.path(), Path::new("Downloads"))
