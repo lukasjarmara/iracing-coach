@@ -45,6 +45,10 @@ pub struct G61LapSummary {
     pub can_view_telemetry: bool,
     pub track_temp_c: Option<f64>,
     pub fuel_liters: Option<f64>,
+    /// The event it was driven in, and the number of the session in that event.
+    pub session: (String, i64),
+    /// "Practice", "Qualifying", "Race", …
+    pub session_name: &'static str,
 }
 
 #[derive(Deserialize)]
@@ -73,6 +77,14 @@ struct ApiLapItem {
     track_temp: Option<f64>,
     #[serde(default)]
     fuel_level: Option<f64>,
+    #[serde(default)]
+    event: String,
+    #[serde(default)]
+    event_type: i64,
+    #[serde(default)]
+    session: i64,
+    #[serde(default)]
+    session_type: i64,
 }
 
 fn default_true() -> bool {
@@ -172,6 +184,16 @@ pub fn parse_g61_laps_json(json: &str) -> Result<Vec<G61LapSummary>, String> {
             can_view_telemetry: it.can_view_telemetry,
             track_temp_c: it.track_temp,
             fuel_liters: it.fuel_level,
+            session: (it.event, it.session),
+            session_name: match (it.event_type, it.session_type) {
+                (3, _) => "Testing",
+                (4, _) => "Time trial",
+                (5, _) => "Time attack",
+                (_, 1) => "Practice",
+                (_, 2) => "Qualifying",
+                (_, 3) => "Race",
+                _ => "Session",
+            },
         })
         .collect())
 }
@@ -666,6 +688,11 @@ fn parse_single_g61_csv(
             let avg_v = ((speed_ms[i] + speed_ms[i - 1]) * 0.5).max(3.0) as f64;
             acc += (dd * effective_track_len) / avg_v;
             t.push(acc);
+        }
+        // Garage 61 exports have no time, but a row for every 1/60 s: use it when it fits.
+        let at_60_hz = (n - 1) as f64 / 60.0;
+        if (acc - at_60_hz).abs() < at_60_hz * 0.1 {
+            t = (0..n).map(|i| i as f64 / 60.0).collect();
         }
         t
     };

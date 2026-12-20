@@ -702,6 +702,8 @@ mod tests {
             can_view_telemetry: vis,
             track_temp_c: None,
             fuel_liters: None,
+            session: Default::default(),
+            session_name: "",
         };
         let fast = fastest_with_telemetry(
             vec![

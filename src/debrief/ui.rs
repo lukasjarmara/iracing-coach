@@ -23,7 +23,7 @@ use crate::debrief::ibt::types::{
 };
 use crate::debrief::ibt::{format_bytes, format_delta, format_lap_time};
 use crate::debrief::overlay_lap;
-use crate::debrief::watcher::IbtFolderWatcher;
+use crate::debrief::watcher::{IbtFolderWatcher, NewDownloads};
 use crate::engine::{load_turns, save_turns};
 use crate::theme::{self, *};
 
@@ -39,6 +39,21 @@ struct LoadedSession {
     g61_other_car: bool,
 }
 
+/// Another driver's lap to compare yours with.
+enum Rival {
+    Listed(G61LapSummary),
+    Csv(PathBuf),
+}
+
+/// What a click in a Garage 61 list asks for.
+enum G61Click {
+    Open(String),
+    UseAsA(String),
+    Compare(Rival),
+    /// Other drivers' laps with the car and track of this lap of yours.
+    Others(G61LapSummary),
+}
+
 enum LoadResult {
     Ok(LoadedSession),
     OverlayG61Csv {
@@ -49,7 +64,7 @@ enum LoadResult {
     },
     G61Connected(String),
     G61LapList(Vec<G61LapSummary>),
-    G61FastLaps(Vec<G61LapSummary>),
+    G61Rivals(Vec<G61LapSummary>),
     Err(String),
 }
 
@@ -185,7 +200,11 @@ pub struct StintDebriefApp {
     g61_laps: Vec<G61LapSummary>,
     /// Track and car whose laps are unfolded in the list of recent laps.
     g61_unfolded: Option<(i64, i64)>,
-    g61_fast_laps: Vec<G61LapSummary>,
+    /// Your lap to compare with another driver's, while the popup lists those.
+    g61_mine: Option<G61LapSummary>,
+    /// Picks up the lap you download from the website meanwhile.
+    g61_downloads: Option<NewDownloads>,
+    g61_rivals: Vec<G61LapSummary>,
     /// The last lap was opened from Garage 61, so the next one is too.
     open_from_g61: bool,
     /// The way picked for the lap that is loading; it counts once the lap opens.
@@ -254,7 +273,9 @@ impl StintDebriefApp {
             g61_token_to_save: None,
             g61_laps: Vec::new(),
             g61_unfolded: None,
-            g61_fast_laps: Vec::new(),
+            g61_mine: None,
+            g61_downloads: None,
+            g61_rivals: Vec::new(),
             open_from_g61: false,
             opening_from_g61: None,
             open_from_g61_to_save: None,
@@ -521,10 +542,11 @@ impl StintDebriefApp {
         let listed = self
             .g61_laps
             .iter()
-            .chain(&self.g61_fast_laps)
-            .find(|l| l.id == lap_id);
-        let conditions = listed.map_or((None, None), |l| (l.track_temp_c, l.fuel_liters));
-        let g61_car = listed.map(|l| l.car_id).filter(|id| *id > 0);
+            .chain(&self.g61_rivals)
+            .find(|l| l.id == lap_id)
+            .cloned();
+        let conditions = listed.as_ref().map_or((None, None), listed_conditions);
+        let g61_car = listed.as_ref().map(|l| l.car_id).filter(|id| *id > 0);
         let combo = self.session.as_ref().and_then(|s| s.analysis.meta.combo);
         self.loading = true;
         self.error = None;
@@ -545,23 +567,8 @@ impl StintDebriefApp {
                             other_car,
                         }
                     } else {
-                        let byte_len = csv.len() as u64;
-                        match analyze_g61_csv_laps(&[(lap_id.clone(), csv)], 5000.0) {
-                            Ok(mut analysis) => {
-                                for l in &mut analysis.laps {
-                                    set_conditions(l, conditions);
-                                }
-                                LoadResult::Ok(LoadedSession {
-                                    analysis,
-                                    file_name: format!("g61_{}.csv", lap_id),
-                                    byte_len,
-                                    sessions: Vec::new(),
-                                    session_idx: 0,
-                                    g61_other_car: false,
-                                })
-                            }
-                            Err(msg) => LoadResult::Err(msg),
-                        }
+                        g61_session(&lap_id, csv, listed.as_ref())
+                            .map_or_else(LoadResult::Err, LoadResult::Ok)
                     }
                 }
                 Err(msg) => LoadResult::Err(msg),
@@ -592,7 +599,7 @@ impl StintDebriefApp {
         let token = self.g61_token.clone();
         // If this fails, the old lists may be another account's.
         self.g61_laps.clear();
-        self.g61_fast_laps.clear();
+        self.g61_mine = None;
         self.loading = true;
         self.error = None;
         let (tx, rx) = mpsc::channel();
@@ -608,23 +615,51 @@ impl StintDebriefApp {
         });
     }
 
-    fn spawn_list_g61_fast_laps(&mut self, track_id: i64, car_id: i64, ctx: egui::Context) {
+    /// Lists other drivers' laps with the car and track of `mine`.
+    fn spawn_list_g61_rivals(&mut self, mine: G61LapSummary, ctx: egui::Context) {
         let token = self.g61_token.clone();
+        let (track_id, car_id) = (mine.track_id, mine.car_id);
+        self.g61_mine = Some(mine);
+        self.g61_downloads = NewDownloads::start();
+        self.g61_rivals.clear();
         self.loading = true;
         self.error = None;
         let (tx, rx) = mpsc::channel();
         self.pending_rx = Some(rx);
 
         thread::spawn(move || {
-            let res = match list_g61_fast_laps(&token, track_id, car_id, 15) {
-                Ok(laps) if laps.is_empty() => LoadResult::Err(
-                    "Garage 61 has no laps with visible telemetry for this car and track."
-                        .to_string(),
-                ),
-                Ok(laps) => LoadResult::G61FastLaps(laps),
+            let res = match list_g61_fast_laps(&token, track_id, car_id, 50) {
+                Ok(laps) => LoadResult::G61Rivals(laps),
                 Err(msg) => LoadResult::Err(msg),
             };
             let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Opens your lap as B with another driver's as A.
+    fn spawn_compare_g61(&mut self, mine: G61LapSummary, rival: Rival, ctx: egui::Context) {
+        let token = self.g61_token.clone();
+        self.opening_from_g61 = Some(true);
+        self.loading = true;
+        self.error = None;
+        let (tx, rx) = mpsc::channel();
+        self.pending_rx = Some(rx);
+
+        thread::spawn(move || {
+            let compare = || {
+                let (csv, conditions) = match &rival {
+                    Rival::Listed(l) => (fetch_g61_lap_csv(&l.id, &token)?.1, listed_conditions(l)),
+                    Rival::Csv(path) => {
+                        let csv = std::fs::read_to_string(path)
+                            .map_err(|e| format!("Failed reading {}: {}", path.display(), e))?;
+                        (csv, (None, None))
+                    }
+                };
+                let (id, my_csv) = fetch_g61_lap_csv(&mine.id, &token)?;
+                compare_session(&mine, &id, my_csv, &csv, conditions)
+            };
+            let _ = tx.send(compare().map_or_else(LoadResult::Err, LoadResult::Ok));
             ctx.request_repaint();
         });
     }
@@ -815,13 +850,7 @@ impl StintDebriefApp {
                     } => {
                         if let Some(ref mut session) = self.session {
                             let import = |analysis: &mut DebriefAnalysis| {
-                                let ref_num = overlay_g61_reference_lap(analysis, &csv)?;
-                                for l in &mut analysis.laps {
-                                    if l.lap_number == ref_num {
-                                        set_conditions(l, conditions);
-                                    }
-                                }
-                                Ok::<i32, String>(ref_num)
+                                import_g61_lap(analysis, &csv, conditions)
                             };
                             // Every session gets it, so it stays after switching; or none does.
                             let sessions = session.sessions.iter().map(|s| {
@@ -865,16 +894,33 @@ impl StintDebriefApp {
                         self.spawn_list_g61_laps(ctx.clone());
                     }
                     LoadResult::G61LapList(laps) => {
-                        self.g61_unfolded = laps.first().map(|l| (l.track_id, l.car_id));
+                        self.g61_unfolded = None;
                         self.g61_laps = laps;
                     }
-                    LoadResult::G61FastLaps(laps) => {
-                        self.g61_fast_laps = laps;
+                    LoadResult::G61Rivals(mut laps) => {
+                        // The list has your own lap too.
+                        if let Some(mine) = &self.g61_mine {
+                            laps.retain(|l| {
+                                l.driver_name.is_empty() || l.driver_name != mine.driver_name
+                            });
+                        }
+                        laps.retain(|l| !self.g61_laps.iter().any(|own| own.id == l.id));
+                        self.g61_rivals = laps;
                     }
                     LoadResult::Err(msg) => {
                         self.g61_new_token |= msg == TOKEN_REJECTED;
                         self.error = Some(msg);
                     }
+                }
+            }
+        }
+
+        if !self.loading && self.g61_open {
+            if let (Some(mine), Some(downloads)) = (&self.g61_mine, &mut self.g61_downloads) {
+                if let Some(path) = downloads.take() {
+                    self.spawn_compare_g61(mine.clone(), Rival::Csv(path), ctx.clone());
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_secs(1));
                 }
             }
         }
@@ -1304,7 +1350,7 @@ impl StintDebriefApp {
     /// Opens the Garage 61 popup with your latest laps.
     fn open_g61(&mut self, ctx: &egui::Context) {
         self.g61_open = true;
-        self.g61_fast_laps.clear();
+        self.g61_mine = None;
         self.g61_new_token = false;
         if !self.g61_token.trim().is_empty() {
             self.spawn_list_g61_laps(ctx.clone());
@@ -1312,8 +1358,7 @@ impl StintDebriefApp {
     }
 
     fn garage61_popup(&mut self, ctx: &egui::Context) {
-        let mut fetch: Option<(String, bool)> = None;
-        let mut fast_combo: Option<(i64, i64)> = None;
+        let mut click: Option<G61Click> = None;
         let mut close = false;
         let can_set_a = self.session.is_some();
         let idle = !self.loading;
@@ -1326,15 +1371,19 @@ impl StintDebriefApp {
             ui.horizontal(|ui| {
                 let title = if !connected {
                     "Connect to Garage 61"
-                } else if self.g61_fast_laps.is_empty() {
+                } else if self.g61_mine.is_none() {
                     "My recent laps"
                 } else {
-                    "Each driver's fastest lap"
+                    "Fastest laps"
                 };
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = ui.button("Close").clicked();
-                    if !self.g61_fast_laps.is_empty() && ui.button("My recent laps").clicked() {
-                        self.g61_fast_laps.clear();
+                    if connected && self.g61_mine.is_some() {
+                        let back = ui.add_enabled(idle, egui::Button::new("My recent laps"));
+                        if back.clicked() {
+                            self.g61_mine = None;
+                            self.error = None;
+                        }
                     }
                     if !idle {
                         ui.spinner();
@@ -1351,58 +1400,23 @@ impl StintDebriefApp {
                 ui.add_space(8.0);
             }
             ui.add_enabled_ui(idle, |ui| {
+                if let Some(mine) = self.g61_mine.as_ref().filter(|_| connected) {
+                    let loaded = idle && self.error.is_none();
+                    g61_rivals(ui, mine, &self.g61_rivals, loaded, can_set_a, &mut click);
+                    return;
+                }
                 if connected {
-                    let fastest = !self.g61_fast_laps.is_empty();
-                    let laps = match fastest {
-                        true => &self.g61_fast_laps,
-                        false => &self.g61_laps,
-                    };
-                    if laps.is_empty() && idle && self.error.is_none() {
+                    if self.g61_laps.is_empty() && idle && self.error.is_none() {
                         ui.label("Garage 61 has no laps of yours with telemetry.");
                     }
                     egui::ScrollArea::vertical()
-                        .id_salt(fastest)
                         .auto_shrink([false, true])
                         .max_height((screen.y - 260.0).max(120.0))
                         .show(ui, |ui| {
                             ui.set_max_width(ui.available_width() - SCROLL_BAR);
-                            let same = |a: &G61LapSummary, b: &G61LapSummary| {
-                                fastest || (a.track_id, a.car_id) == (b.track_id, b.car_id)
-                            };
-                            for (i, group) in laps.chunk_by(same).enumerate() {
-                                if fastest {
-                                    ui.add(egui::Label::new(g61_combo_text(&group[0])).truncate());
-                                } else {
-                                    ui.add_space(if i > 0 { 4.0 } else { 0.0 });
-                                    g61_group_heading(
-                                        ui,
-                                        &group[0],
-                                        &mut self.g61_unfolded,
-                                        &mut fast_combo,
-                                    );
-                                    let combo = (group[0].track_id, group[0].car_id);
-                                    if self.g61_unfolded != Some(combo) {
-                                        continue;
-                                    }
-                                }
-                                let best = group.iter().map(|l| l.lap_time_sec).reduce(f64::min);
-                                for lap in group {
-                                    let note = if fastest {
-                                        match lap.driver_name.as_str() {
-                                            "" => ("Unknown driver".into(), INK_MUTED),
-                                            name => (name.to_string(), INK_COLOR),
-                                        }
-                                    } else if Some(lap.lap_time_sec) == best {
-                                        ("fastest".into(), GAIN_GREEN)
-                                    } else if day(lap) != day(&group[0]) {
-                                        (day(lap), INK_MUTED)
-                                    } else {
-                                        (String::new(), INK_MUTED)
-                                    };
-                                    // Another driver's lap is there to compare with yours.
-                                    let open = !fastest || !can_set_a;
-                                    g61_lap_row(ui, lap, note, open, can_set_a, &mut fetch);
-                                }
+                            let combo = |l: &G61LapSummary| (l.track_id, l.car_id);
+                            for group in self.g61_laps.chunk_by(|a, b| combo(a) == combo(b)) {
+                                g61_group(ui, group, &mut self.g61_unfolded, can_set_a, &mut click);
                             }
                         });
                 } else {
@@ -1452,13 +1466,19 @@ impl StintDebriefApp {
         if close || modal.should_close() {
             self.g61_open = false;
         }
-        if let Some((track_id, car_id)) = fast_combo {
-            self.spawn_list_g61_fast_laps(track_id, car_id, ctx.clone());
-        } else if let Some((id, as_lap_a)) = fetch {
-            if !as_lap_a {
+        match click {
+            Some(G61Click::Open(id)) => {
                 self.opening_from_g61 = Some(true);
+                self.spawn_fetch_g61_api(id, false, ctx.clone());
             }
-            self.spawn_fetch_g61_api(id, as_lap_a, ctx.clone());
+            Some(G61Click::UseAsA(id)) => self.spawn_fetch_g61_api(id, true, ctx.clone()),
+            Some(G61Click::Others(mine)) => self.spawn_list_g61_rivals(mine, ctx.clone()),
+            Some(G61Click::Compare(rival)) => {
+                if let Some(mine) = self.g61_mine.clone() {
+                    self.spawn_compare_g61(mine, rival, ctx.clone());
+                }
+            }
+            None => {}
         }
     }
 
@@ -2559,32 +2579,40 @@ fn day(lap: &G61LapSummary) -> String {
     }
 }
 
-/// The track and car of your laps below it, which a click folds or unfolds, with a button for
-/// other drivers' laps there.
-fn g61_group_heading(
+/// Your laps with one car and track, by session: a heading that a click folds or unfolds.
+fn g61_group(
     ui: &mut egui::Ui,
-    newest: &G61LapSummary,
+    laps: &[G61LapSummary],
     unfolded: &mut Option<(i64, i64)>,
-    others: &mut Option<(i64, i64)>,
+    can_set_a: bool,
+    click: &mut Option<G61Click>,
 ) {
-    let combo = (newest.track_id, newest.car_id);
+    let by_time =
+        |a: &&G61LapSummary, b: &&G61LapSummary| a.lap_time_sec.total_cmp(&b.lap_time_sec);
+    let Some(best) = laps.iter().min_by(by_time) else {
+        return;
+    };
+    let combo = (best.track_id, best.car_id);
+    let open = *unfolded == Some(combo);
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if combo.0 > 0 && combo.1 > 0 {
                 let button = ui
                     .button("Fastest laps")
-                    .on_hover_text("Each driver's fastest lap with this car and track");
+                    .on_hover_text("Each driver's fastest lap here, to compare with yours");
                 if button.clicked() {
-                    *others = Some(combo);
+                    *click = Some(G61Click::Others(best.clone()));
                 }
             }
             ui.add_space(4.0);
-            ui.label(RichText::new(day(newest)).color(INK_MUTED));
+            let time = RichText::new(format_lap_time(Some(best.lap_time_sec)));
+            ui.label(time.monospace().strong().color(GAIN_GREEN));
+            ui.add_space(4.0);
+            ui.label(RichText::new(day(&laps[0])).color(INK_MUTED));
             ui.add_space(4.0);
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let open = *unfolded == Some(combo);
                 ui.label(RichText::new(if open { "⏷" } else { "⏵" }).color(INK_MUTED));
-                let name = egui::Label::new(g61_combo_text(newest))
+                let name = egui::Label::new(g61_combo_text(best))
                     .truncate()
                     .selectable(false);
                 ui.add(name);
@@ -2599,32 +2627,139 @@ fn g61_group_heading(
             });
         });
     });
+    if !open {
+        return;
+    }
+    let own_buttons = |ui: &mut egui::Ui, lap: &G61LapSummary, click: &mut Option<G61Click>| {
+        if ui.button("Open lap").clicked() {
+            *click = Some(G61Click::Open(lap.id.clone()));
+        }
+        if can_set_a && ui.button("Use as lap A").clicked() {
+            *click = Some(G61Click::UseAsA(lap.id.clone()));
+        }
+    };
+    // On top as well as in its session, which can be far down the list.
+    let note = format!(
+        "Fastest, {} {}",
+        best.session_name.to_lowercase(),
+        day(best)
+    );
+    g61_lap_row(ui, best, &note, true, |ui| own_buttons(ui, best, click));
+    for session in laps.chunk_by(|a, b| a.session == b.session) {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(RichText::new(session[0].session_name).strong());
+            ui.label(RichText::new(day(&session[0])).color(INK_MUTED));
+        });
+        for lap in session {
+            let note = if lap.id == best.id { "fastest" } else { "" };
+            g61_lap_row(ui, lap, note, false, |ui| own_buttons(ui, lap, click));
+        }
+    }
+    ui.add_space(8.0);
 }
 
-/// One lap of a Garage 61 list, with what can be done with it.
+/// Each driver's fastest lap, yours being `mine`, and a way to compare it with a file.
+fn g61_rivals(
+    ui: &mut egui::Ui,
+    mine: &G61LapSummary,
+    rivals: &[G61LapSummary],
+    loaded: bool,
+    can_set_a: bool,
+    click: &mut Option<G61Click>,
+) {
+    ui.add(egui::Label::new(g61_combo_text(mine)).truncate());
+    ui.add_space(8.0);
+    let mut ranking: Vec<&G61LapSummary> = rivals.iter().chain([mine]).collect();
+    ranking.sort_by(|a, b| a.lap_time_sec.total_cmp(&b.lap_time_sec));
+    egui::ScrollArea::vertical()
+        .id_salt("g61_rivals")
+        .auto_shrink([false, true])
+        .max_height((ui.ctx().screen_rect().height() - 360.0).max(90.0))
+        .show(ui, |ui| {
+            ui.set_max_width(ui.available_width() - SCROLL_BAR);
+            for lap in ranking {
+                if lap.id == mine.id {
+                    g61_lap_row(ui, lap, "You", true, |_| {});
+                    continue;
+                }
+                let name = match lap.driver_name.as_str() {
+                    "" => "Unknown driver",
+                    name => name,
+                };
+                g61_lap_row(ui, lap, name, false, |ui| {
+                    if ui.button("Compare").clicked() {
+                        *click = Some(G61Click::Compare(Rival::Listed(lap.clone())));
+                    }
+                    if can_set_a && ui.button("Use as lap A").clicked() {
+                        *click = Some(G61Click::UseAsA(lap.id.clone()));
+                    }
+                });
+            }
+        });
+    if loaded && rivals.is_empty() {
+        ui.label(
+            "Garage 61 gives this app only your laps and your teammates', and they have none here.",
+        );
+    }
+    ui.add_space(8.0);
+    ui.separator();
+    ui.add_space(4.0);
+    ui.label(
+        "Someone missing? Download the CSV of their lap on the Garage 61 website while this is \
+         open, and it is compared with yours.",
+    );
+    ui.add_space(8.0);
+    ui.horizontal(|ui| {
+        let site = theme::primary_button("Open Garage 61", Vec2::ZERO);
+        if ui.add(site).clicked() {
+            ui.ctx()
+                .open_url(egui::OpenUrl::new_tab("https://garage61.net"));
+        }
+        if ui.button("Choose a CSV…").clicked() {
+            let file = rfd::FileDialog::new().add_filter("Garage 61 CSV", &["csv"]);
+            *click = file.pick_file().map(|p| G61Click::Compare(Rival::Csv(p)));
+        }
+    });
+}
+
+/// One lap of a Garage 61 list; `buttons` adds what can be done with it, from the right.
 fn g61_lap_row(
     ui: &mut egui::Ui,
     lap: &G61LapSummary,
-    (note, color): (String, Color32),
-    can_open: bool,
-    can_set_a: bool,
-    fetch: &mut Option<(String, bool)>,
+    note: &str,
+    highlight: bool,
+    buttons: impl FnOnce(&mut egui::Ui),
 ) {
-    ui.horizontal(|ui| {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if can_open && ui.button("Open lap").clicked() {
-                *fetch = Some((lap.id.clone(), false));
-            }
-            if can_set_a && ui.button("Use as lap A").clicked() {
-                *fetch = Some((lap.id.clone(), true));
-            }
-            ui.add_space(12.0);
-            ui.label(RichText::new(lap_conditions(lap)).color(INK_MUTED));
-            ui.add_space(12.0);
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.label(RichText::new(format_lap_time(Some(lap.lap_time_sec))).monospace());
-                ui.add_space(8.0);
-                ui.add(egui::Label::new(RichText::new(note).color(color)).truncate());
+    let (fill, color) = match (highlight, note) {
+        (true, _) => (GAIN_GREEN.gamma_multiply(0.16), GAIN_GREEN),
+        (false, "fastest") => (Color32::TRANSPARENT, GAIN_GREEN),
+        _ => (Color32::TRANSPARENT, INK_COLOR),
+    };
+    let frame = egui::Frame::new()
+        .fill(fill)
+        .corner_radius(4)
+        .inner_margin(egui::Margin::symmetric(8, if highlight { 4 } else { 0 }));
+    frame.show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                buttons(ui);
+                ui.add_space(12.0);
+                ui.label(RichText::new(lap_conditions(lap)).color(INK_MUTED));
+                ui.add_space(12.0);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let time = RichText::new(format_lap_time(Some(lap.lap_time_sec)))
+                        .monospace()
+                        .color(color);
+                    ui.label(if highlight {
+                        time.size(16.0).strong()
+                    } else {
+                        time
+                    });
+                    ui.add_space(8.0);
+                    ui.add(egui::Label::new(RichText::new(note).color(color)).truncate());
+                });
             });
         });
     });
@@ -2715,6 +2850,63 @@ fn lap_label_text(analysis: &DebriefAnalysis, lap_num: i32) -> String {
 
 /// Track temperature (°C) and fuel (L) that Garage 61 lists for a lap.
 type Conditions = (Option<f64>, Option<f64>);
+
+fn listed_conditions(lap: &G61LapSummary) -> Conditions {
+    (lap.track_temp_c, lap.fuel_liters)
+}
+
+/// One Garage 61 lap as a session. The CSV itself has no track, car or conditions.
+fn g61_session(
+    lap_id: &str,
+    csv: String,
+    listed: Option<&G61LapSummary>,
+) -> Result<LoadedSession, String> {
+    let byte_len = csv.len() as u64;
+    let mut analysis = analyze_g61_csv_laps(&[(lap_id.to_string(), csv)], 5000.0)?;
+    if let Some(l) = listed {
+        let track = format!("{} {}", l.track_name, l.track_variant);
+        analysis.meta.track_name = track.trim().to_string();
+        analysis.meta.car_name = l.car_name.clone();
+        for lap in &mut analysis.laps {
+            set_conditions(lap, listed_conditions(l));
+        }
+    }
+    Ok(LoadedSession {
+        analysis,
+        file_name: format!("g61_{lap_id}.csv"),
+        byte_len,
+        sessions: Vec::new(),
+        session_idx: 0,
+        g61_other_car: false,
+    })
+}
+
+/// Your Garage 61 lap as B with another driver's as A.
+fn compare_session(
+    mine: &G61LapSummary,
+    lap_id: &str,
+    my_csv: String,
+    rival_csv: &str,
+    rival_conditions: Conditions,
+) -> Result<LoadedSession, String> {
+    let mut loaded = g61_session(lap_id, my_csv, Some(mine))?;
+    loaded.analysis.default_comp_lap = loaded.analysis.default_ref_lap;
+    import_g61_lap(&mut loaded.analysis, rival_csv, rival_conditions)?;
+    Ok(loaded)
+}
+
+/// Adds a Garage 61 lap as the reference of a session.
+fn import_g61_lap(
+    analysis: &mut DebriefAnalysis,
+    csv: &str,
+    conditions: Conditions,
+) -> Result<i32, String> {
+    let n = overlay_g61_reference_lap(analysis, csv)?;
+    for l in analysis.laps.iter_mut().filter(|l| l.lap_number == n) {
+        set_conditions(l, conditions);
+    }
+    Ok(n)
+}
 
 fn set_conditions(lap: &mut LapSummary, (track_temp, fuel): Conditions) {
     lap.track_temp_c = track_temp.map(|v| v as f32);

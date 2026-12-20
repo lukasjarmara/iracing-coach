@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -134,16 +135,58 @@ fn is_open_for_write(_path: &std::path::Path) -> bool {
     false
 }
 
-/// Windows knows where Documents is; OneDrive often moves it out of the user's folder.
+/// CSV files that appear in Downloads after `start`.
+pub struct NewDownloads {
+    dir: PathBuf,
+    seen: HashSet<PathBuf>,
+}
+
+impl NewDownloads {
+    pub fn start() -> Option<Self> {
+        Some(Self::in_dir(downloads_dir()?))
+    }
+
+    fn in_dir(dir: PathBuf) -> Self {
+        let seen = csv_files(&dir).collect();
+        Self { dir, seen }
+    }
+
+    /// A finished download, once. A browser can hold its place with an empty file.
+    pub fn take(&mut self) -> Option<PathBuf> {
+        let new = csv_files(&self.dir)
+            .find(|p| !self.seen.contains(p) && std::fs::metadata(p).is_ok_and(|m| m.len() > 0))?;
+        self.seen.insert(new.clone());
+        Some(new)
+    }
+}
+
+fn csv_files(dir: &std::path::Path) -> impl Iterator<Item = PathBuf> {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    files
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")))
+}
+
 #[cfg(windows)]
 fn documents_dir() -> Option<PathBuf> {
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Documents)
+}
+
+#[cfg(windows)]
+fn downloads_dir() -> Option<PathBuf> {
+    known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Downloads)
+}
+
+/// Windows knows where a folder is; OneDrive often moves Documents out of the user's folder.
+#[cfg(windows)]
+fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;
     use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{FOLDERID_Documents, SHGetKnownFolderPath};
+    use windows_sys::Win32::UI::Shell::SHGetKnownFolderPath;
     let mut path = std::ptr::null_mut();
     // SAFETY: on success `path` is a NUL-terminated string. It is freed either way, as documented.
     unsafe {
-        let result = SHGetKnownFolderPath(&FOLDERID_Documents, 0, std::ptr::null_mut(), &mut path);
+        let result = SHGetKnownFolderPath(id, 0, std::ptr::null_mut(), &mut path);
         let dir = (result == 0).then(|| {
             let len = (0..).take_while(|&i| *path.add(i) != 0).count();
             std::ffi::OsString::from_wide(std::slice::from_raw_parts(path, len)).into()
@@ -158,9 +201,28 @@ fn documents_dir() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("HOME")?).join("Documents"))
 }
 
+#[cfg(not(windows))]
+fn downloads_dir() -> Option<PathBuf> {
+    Some(PathBuf::from(std::env::var_os("HOME")?).join("Downloads"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn takes_each_new_csv_once_when_it_is_complete() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        std::fs::write(file("old.csv"), "x").unwrap();
+        let mut downloads = NewDownloads::in_dir(dir.path().to_path_buf());
+        std::fs::write(file("lap.csv"), "").unwrap();
+        std::fs::write(file("lap.csv.part"), "x").unwrap();
+        assert_eq!(downloads.take(), None);
+        std::fs::rename(file("lap.csv.part"), file("lap.csv")).unwrap();
+        assert_eq!(downloads.take(), Some(file("lap.csv")));
+        assert_eq!(downloads.take(), None);
+    }
 
     #[test]
     fn finds_a_recording_in_a_folder_created_later() {
