@@ -53,6 +53,16 @@ pub struct G61LapSummary {
     pub session_name: &'static str,
 }
 
+impl G61LapSummary {
+    /// The page of the Garage 61 website with everyone's laps of this track and car.
+    pub fn laps_page(&self) -> String {
+        format!(
+            "https://garage61.net/app/laps/{}/{};a=-1;bw=0,;bp=,0",
+            self.track_id, self.car_id
+        )
+    }
+}
+
 #[derive(Deserialize)]
 struct ApiLapsResponse {
     items: Vec<ApiLapItem>,

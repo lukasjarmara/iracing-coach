@@ -975,6 +975,9 @@ impl StintDebriefApp {
         if !self.loading && self.g61_open {
             if let (Some(mine), Some(downloads)) = (&self.g61_mine, &mut self.g61_downloads) {
                 if let Some(path) = downloads.take() {
+                    // The browser is in front of the app.
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     self.spawn_compare_g61(mine.clone(), Rival::Csv(path), ctx.clone());
                 } else {
                     ctx.request_repaint_after(std::time::Duration::from_secs(1));
@@ -2790,15 +2793,14 @@ fn g61_rivals(
     ui.separator();
     ui.add_space(4.0);
     ui.label(
-        "Someone missing? Download the CSV of their lap on the Garage 61 website while this is \
-         open. It is compared with yours and stays in this list.",
+        "Someone missing? Open this track and car on Garage 61 and download the CSV of their lap. \
+         It opens here against yours and stays in this list.",
     );
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         let site = theme::primary_button("Open Garage 61", Vec2::ZERO);
         if ui.add(site).clicked() {
-            ui.ctx()
-                .open_url(egui::OpenUrl::new_tab("https://garage61.net"));
+            ui.ctx().open_url(egui::OpenUrl::new_tab(mine.laps_page()));
         }
         if ui.button("Choose a CSV…").clicked() {
             let file = rfd::FileDialog::new().add_filter("Garage 61 CSV", &["csv"]);
