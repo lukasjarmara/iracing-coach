@@ -14,6 +14,7 @@ Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so o
 ## What's new in 0.19.4
 
 - **Pick the lap for the beeps while you're in the car.** As soon as you're in a car on a track, a bar under the top bar shows the car, the track and the lap the beeps follow. **Pick a Garage 61 lap** opens that car and track on Garage 61; the CSV you download is used right away. **Lap file…** takes a CSV you already have. **Back to automatic** undoes it.
+- **Charts are full height again.** Since 0.19.1 the lap-time chart of your session squeezed the telemetry charts to half height. It is now in the sidebar under the charts list, and the charts scroll before they get smaller than three quarters of their height.
 - **No beeps from the out lap.** Without another lap to follow, the coach used your first clean lap, even the one straight out of the pits. It now waits until you've driven half a lap off pit road before a lap can count.
 
 ## What's new in 0.19.3

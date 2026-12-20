@@ -657,7 +657,8 @@ impl CoachEngine {
         ))
     }
 
-    fn set_own_lap(&mut self, r: Reference, lap_time_s: f64) {
+    fn set_own_lap(&mut self, mut r: Reference, lap_time_s: f64) {
+        r.source = "your best lap".into();
         print!("{}", r.describe());
         self.set_reference(Some(r));
         self.own_best_s = Some(lap_time_s);

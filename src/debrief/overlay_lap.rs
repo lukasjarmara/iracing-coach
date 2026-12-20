@@ -33,31 +33,34 @@ fn label_path(csv: &Path) -> PathBuf {
 
 /// Saves `lap` as the overlay reference for `combo` (`(car_id, track_id)`).
 pub fn choose(cache_dir: &Path, combo: (i32, i32), lap: &ResampledLap, label: &str) -> Result<()> {
-    std::fs::create_dir_all(cache_dir)
-        .with_context(|| format!("creating {}", cache_dir.display()))?;
-    let path = chosen_reference_path(cache_dir, combo.0, combo.1);
-    let staged = path.with_extension("new");
-    std::fs::write(&staged, lap_csv(lap))?;
-    if let Err(e) = Reference::load(&staged, None, &Config::default(), None) {
-        let _ = std::fs::remove_file(&staged);
-        return Err(e.context("This lap cannot be used on the overlay"));
-    }
-    std::fs::rename(&staged, &path)?;
-    std::fs::write(label_path(&path), label)?;
-    Ok(())
+    publish(cache_dir, combo, label, |staged| {
+        Ok(std::fs::write(staged, lap_csv(lap))?)
+    })
 }
 
 /// Saves the lap in `csv` (a Garage 61 export or a lap saved by the coach) as the overlay
 /// reference for `combo`.
 pub fn choose_csv(cache_dir: &Path, combo: (i32, i32), csv: &Path, label: &str) -> Result<()> {
+    publish(cache_dir, combo, label, |staged| {
+        std::fs::copy(csv, staged).with_context(|| format!("copying {}", csv.display()))?;
+        Ok(())
+    })
+}
+
+fn publish(
+    cache_dir: &Path,
+    combo: (i32, i32),
+    label: &str,
+    write: impl FnOnce(&Path) -> Result<()>,
+) -> Result<()> {
     std::fs::create_dir_all(cache_dir)
         .with_context(|| format!("creating {}", cache_dir.display()))?;
     let path = chosen_reference_path(cache_dir, combo.0, combo.1);
     let staged = path.with_extension("new");
-    std::fs::copy(csv, &staged).with_context(|| format!("copying {}", csv.display()))?;
+    write(&staged)?;
     if let Err(e) = Reference::load(&staged, None, &Config::default(), None) {
         let _ = std::fs::remove_file(&staged);
-        return Err(e.context("This file has no lap the coach can use"));
+        return Err(e.context("This lap cannot be used on the overlay"));
     }
     std::fs::rename(&staged, &path)?;
     std::fs::write(label_path(&path), label)?;

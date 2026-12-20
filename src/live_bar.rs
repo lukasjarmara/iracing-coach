@@ -63,8 +63,8 @@ impl LiveBar {
         if self.read_at.is_none_or(|t| t.elapsed() >= READ_EVERY) {
             self.read_at = Some(Instant::now());
             self.read(&dir);
-            ctx.request_repaint_after(READ_EVERY);
         }
+        ctx.request_repaint_after(READ_EVERY);
         if let Some(rx) = &self.page {
             match rx.try_recv() {
                 Ok(Ok(url)) => {
@@ -110,6 +110,7 @@ impl LiveBar {
         let live = written.ok().and_then(|_| read_live(dir));
         if live.as_ref().map(combo) != self.live.as_ref().map(combo) {
             self.download = None;
+            self.page = None;
             self.error = None;
         }
         self.picked = live

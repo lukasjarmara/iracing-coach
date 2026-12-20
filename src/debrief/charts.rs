@@ -18,7 +18,7 @@ const VALUES_X: f32 = 150.0;
 /// What a chart needs on top of its plot's height.
 pub(super) const TITLE_H: f32 = 27.0;
 /// The lap times' plot, as low as it gets.
-pub(super) const LAP_TIMES_H: f32 = 72.0;
+pub(super) const LAP_TIMES_H: f32 = 96.0;
 /// The shown corner's stretch.
 const FOCUS: Color32 = Color32::from_rgb(0x12, 0x1D, 0x2B);
 const A_WIDTH: f32 = 1.5;
@@ -553,32 +553,25 @@ pub(super) fn clean_laps(analysis: &DebriefAnalysis) -> Vec<[f64; 2]> {
 }
 
 /// The stint's clean laps against the theoretical best.
-pub(super) fn lap_times(
-    ui: &mut egui::Ui,
-    analysis: &DebriefAnalysis,
-    theo: Option<f64>,
-    scale: f32,
-) {
+pub(super) fn lap_times(ui: &mut egui::Ui, analysis: &DebriefAnalysis, theo: Option<f64>) {
     let laps = clean_laps(analysis);
     if laps.is_empty() {
         return;
     }
-    ui.horizontal(|ui| {
-        ui.add_space(Y_AXIS_WIDTH);
-        ui.label(RichText::new("Clean lap times, dashed: theoretical best").size(12.0));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let all = analysis.clean_lap_count + analysis.excluded_lap_count;
-            let mut text = format!("{} of {all} laps clean", analysis.clean_lap_count);
-            if let Some(d) = analysis.pace_drift_sec_per_lap.filter(|d| d.abs() >= 0.005) {
-                let sign = if d > 0.0 { "+" } else { "−" };
-                text += &format!(", trend {sign}{:.2} s/lap", d.abs());
-            }
-            ui.label(RichText::new(text).size(12.0).color(INK_MUTED));
-        });
-    });
+    ui.label("Clean lap times");
+    let all = analysis.clean_lap_count + analysis.excluded_lap_count;
+    let mut text = format!("{} of {all} clean", analysis.clean_lap_count);
+    if let Some(d) = analysis.pace_drift_sec_per_lap.filter(|d| d.abs() >= 0.005) {
+        let sign = if d > 0.0 { "+" } else { "−" };
+        text += &format!(", trend {sign}{:.2} s/lap", d.abs());
+    }
+    if theo.is_some() {
+        text += ". Dashed: theoretical best";
+    }
+    ui.label(RichText::new(text).size(12.0).color(INK_MUTED));
     ui.visuals_mut().widgets.noninteractive.fg_stroke.color = INK_MUTED;
     let out = Plot::new("plot_pace")
-        .height(LAP_TIMES_H * scale.max(1.0))
+        .height(LAP_TIMES_H)
         .show_background(false)
         .show_grid([false, true])
         .custom_y_axes(vec![egui_plot::AxisHints::new_y()

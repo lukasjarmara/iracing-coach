@@ -1840,10 +1840,15 @@ impl StintDebriefApp {
         let theo = self
             .cached_theo_best
             .filter(|_| self.cached_envelope.is_some());
-        if theo.is_none() && analysis.fuel.is_none() {
+        let lap_times = !charts::clean_laps(analysis).is_empty();
+        if theo.is_none() && analysis.fuel.is_none() && !lap_times {
             return;
         }
         section_gap(ui);
+        if lap_times {
+            charts::lap_times(ui, analysis, self.cached_theo_best);
+            ui.add_space(6.0);
+        }
         if let Some((best, theo)) = analysis.best_clean_lap_sec.zip(theo) {
             value_row(
                 ui,
@@ -2437,18 +2442,9 @@ impl StintDebriefApp {
             const TURNS_H: f32 = 20.0;
             let mut width = ui.available_width();
             if fill {
-                // Without two clean laps there is no lap time chart.
-                let (title, lap_times) = match charts::clean_laps(analysis).is_empty() {
-                    true => (0.0, 0.0),
-                    false => (LAP_TIMES_TITLE_H, charts::LAP_TIMES_H),
-                };
                 let scales = if any { TURNS_H + DISTANCE_H } else { 0.0 };
-                let room = ui.available_height() - scales - title - chart_count * charts::TITLE_H;
-                let mut scale = room / (plots + lap_times).max(1.0);
-                if scale < 1.0 {
-                    // The lap times are low already: only the others give way.
-                    scale = (room - lap_times) / plots.max(1.0);
-                }
+                let room = ui.available_height() - scales - chart_count * charts::TITLE_H;
+                let scale = room / plots.max(1.0);
                 if scale < MIN_SCALE {
                     width -= SCROLL_BAR;
                 }
@@ -2473,7 +2469,6 @@ impl StintDebriefApp {
                 if any {
                     charts::distance_axis(ui, charts.link, charts.set_bounds, track_len);
                 }
-                charts::lap_times(ui, analysis, self.cached_theo_best, charts.scale);
             };
             if fill {
                 egui::ScrollArea::vertical()
@@ -2538,10 +2533,9 @@ const SIDE_BY_SIDE: f32 = 960.0;
 /// The scroll bar floats over the content, so content that scrolls leaves this free for it.
 const SCROLL_BAR: f32 = 10.0;
 /// Charts lower than this scroll instead.
-const MIN_SCALE: f32 = 0.5;
+const MIN_SCALE: f32 = 0.75;
 /// Room the distance scale takes.
 const DISTANCE_H: f32 = 20.0;
-const LAP_TIMES_TITLE_H: f32 = 22.0;
 
 /// What the sidebar asks for that needs the session back in place.
 #[derive(Default)]
