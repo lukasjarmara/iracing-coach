@@ -649,7 +649,7 @@ impl StintDebriefApp {
         let (track_id, car_id) = (mine.track_id, mine.car_id);
         let kept_dir = self.kept_dir(&mine);
         self.g61_mine = Some(mine.clone());
-        self.g61_downloads = NewDownloads::start();
+        self.g61_downloads = Some(NewDownloads::start());
         self.g61_rivals.clear();
         self.g61_kept.clear();
         self.loading = true;
@@ -1480,7 +1480,8 @@ impl StintDebriefApp {
                     let loaded = idle && self.error.is_none();
                     let can_set_a = self.session.as_ref().is_some_and(|s| s.fits(mine));
                     let (rivals, kept) = (&self.g61_rivals, &self.g61_kept);
-                    g61_rivals(ui, mine, rivals, kept, loaded, can_set_a, &mut click);
+                    let dirs = self.g61_downloads.as_ref().map_or(&[][..], |d| &d.dirs);
+                    g61_rivals(ui, mine, rivals, kept, dirs, loaded, can_set_a, &mut click);
                     return;
                 }
                 if connected {
@@ -2768,6 +2769,7 @@ fn g61_rivals(
     mine: &G61LapSummary,
     rivals: &[G61LapSummary],
     kept: &[KeptLap],
+    download_dirs: &[PathBuf],
     loaded: bool,
     can_set_a: bool,
     click: &mut Option<G61Click>,
@@ -2827,6 +2829,11 @@ fn g61_rivals(
         "Someone missing? Open this track and car on Garage 61 and download the CSV of their lap. \
          It opens here against yours and stays in this list.",
     );
+    if !download_dirs.is_empty() {
+        let dirs: Vec<_> = download_dirs.iter().map(|d| d.to_string_lossy()).collect();
+        let text = format!("Waiting for it in {}", dirs.join(" and "));
+        ui.label(RichText::new(text).color(INK_MUTED));
+    }
     ui.add_space(8.0);
     ui.horizontal(|ui| {
         let site = theme::primary_button("Open Garage 61", Vec2::ZERO);
@@ -3068,6 +3075,12 @@ fn keep_lap(dir: &std::path::Path, path: &std::path::Path, csv: &str) -> std::io
     std::fs::write(to, csv)
 }
 
+/// Garage 61 names files "Garage 61 - driver - car - track - time - ID".
+fn driver_of(file_stem: &str) -> &str {
+    let named = file_stem.strip_prefix("Garage 61 - ");
+    named.map_or(file_stem, |rest| rest.split(" - ").next().unwrap_or(rest))
+}
+
 /// The files kept for the car and track of `mine`.
 fn kept_laps(dir: &std::path::Path, mine: &G61LapSummary) -> Vec<KeptLap> {
     let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
@@ -3079,7 +3092,7 @@ fn kept_laps(dir: &std::path::Path, mine: &G61LapSummary) -> Vec<KeptLap> {
         let lap = G61LapSummary {
             id: path.to_string_lossy().into_owned(),
             lap_time_sec: read.analysis.laps.first()?.lap_time_sec,
-            driver_name: name.trim_start_matches("Garage 61 - ").to_string(),
+            driver_name: driver_of(&name).to_string(),
             track_temp_c: None,
             fuel_liters: None,
             ..mine.clone()
