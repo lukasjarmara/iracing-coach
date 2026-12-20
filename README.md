@@ -11,6 +11,11 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.19.4
+
+- **Pick the lap for the beeps while you're in the car.** As soon as you're in a car on a track, a bar under the top bar shows the car, the track and the lap the beeps follow. **Pick a Garage 61 lap** opens that car and track on Garage 61; the CSV you download is used right away. **Lap file…** takes a CSV you already have. **Back to automatic** undoes it.
+- **No beeps from the out lap.** Without another lap to follow, the coach used your first clean lap, even the one straight out of the pits. It now waits until you've driven half a lap off pit road before a lap can count.
+
 ## What's new in 0.19.3
 
 - **Updates clean up after themselves.** Each update could leave the old version beside the app as `.iracing-coach.….exe`. The app now deletes old versions when it starts, also the ones already there.

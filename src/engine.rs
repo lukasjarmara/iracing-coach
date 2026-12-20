@@ -14,6 +14,7 @@ use crate::telemetry::{
     load_g61_csv, validate_reference_coverage, Corner, CornerCue, LapComparison, RefLookup, Sample,
 };
 use anyhow::{anyhow, bail, Result};
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
@@ -187,31 +188,41 @@ fn resolve_reference_with_client(
     let chosen = combo
         .map(|(car, track)| chosen_reference_path(Path::new(&cfg.cache_dir), car, track))
         .filter(|p| p.is_file());
-    let path: PathBuf = if let Some(p) = cli_ref {
-        p.to_path_buf()
+    let file_name = |p: &Path| {
+        p.file_stem().map_or_else(
+            || p.display().to_string(),
+            |n| n.to_string_lossy().into_owned(),
+        )
+    };
+    let (path, source): (PathBuf, String) = if let Some(p) = cli_ref {
+        (p.to_path_buf(), file_name(p))
     } else if let Some(p) = chosen {
-        p
+        let label = std::fs::read_to_string(p.with_extension("txt"))
+            .unwrap_or_else(|_| "the lap you picked".into());
+        (p, label)
     } else if let Some(p) = cfg
         .reference_csv
         .as_deref()
         .filter(|p| !p.trim().is_empty())
     {
-        PathBuf::from(p)
+        (PathBuf::from(p), file_name(Path::new(p)))
     } else if let Some((car_id, track_id)) = combo {
-        garage61.get_reference_csv(
+        let path = garage61.get_reference_csv(
             car_id,
             track_id,
             cfg.g61_target_rank,
             cfg.g61_max_age,
             cfg.sample_hz,
-        )?
+        )?;
+        (path, "a Garage 61 lap".into())
     } else {
         bail!("iRacing did not report CarID/TrackID yet");
     };
     let cache_dir = Path::new(&cfg.cache_dir);
     let turns = combo.and_then(|c| load_turns(cache_dir, c));
     let known = turns.is_some();
-    let r = Reference::load(&path, track_len, cfg, turns)?;
+    let mut r = Reference::load(&path, track_len, cfg, turns)?;
+    r.source = source;
     if let Some(combo) = combo.filter(|_| !known) {
         save_turns(cache_dir, combo, &r.corners);
     }
@@ -370,6 +381,56 @@ pub struct EngineOptions {
     pub headless: bool,
 }
 
+/// The car and track the coach is in and the lap its beeps follow, for the main window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveCombo {
+    pub car_id: i32,
+    pub track_id: i32,
+    pub car: String,
+    pub track: String,
+    pub beeps_from: Option<String>,
+    pub lap_s: Option<f64>,
+}
+
+pub fn live_path(cache_dir: &Path) -> PathBuf {
+    cache_dir.join("live.json")
+}
+
+pub fn read_live(cache_dir: &Path) -> Option<LiveCombo> {
+    serde_json::from_slice(&std::fs::read(live_path(cache_dir)).ok()?).ok()
+}
+
+/// Writes what the coach is in to `path` off the engine thread; `None` removes it.
+fn live_writer(path: PathBuf) -> Sender<Option<LiveCombo>> {
+    let (tx, rx) = mpsc::channel::<Option<LiveCombo>>();
+    let _ = std::thread::Builder::new()
+        .name("live-combo".into())
+        .spawn(move || {
+            while let Ok(mut latest) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    latest = newer;
+                }
+                let done = match latest {
+                    Some(c) => serde_json::to_vec(&c)
+                        .map_err(Into::into)
+                        .and_then(|json| write_atomic(&path, &json)),
+                    None => match std::fs::remove_file(&path) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+                        _ => Ok(()),
+                    },
+                };
+                if let Err(e) = done {
+                    eprintln!("[live] {e:#}");
+                }
+            }
+        });
+    tx
+}
+
+/// Laps driven off pit road before a lap starts, for it to become the reference by itself:
+/// the first lap after leaving the pits is on cold tyres.
+const WARM_UP_LAPS: f64 = 0.5;
+
 const NO_REFERENCE: &str = "No reference lap yet. Finish a clean lap to set one.";
 /// Seconds a delivered radio call stays on the overlay.
 const RADIO_SHOW_S: f64 = 12.0;
@@ -411,6 +472,11 @@ pub struct CoachEngine {
     lap_incidents: i32,
     /// The lap's start was seen, not estimated from where the telemetry began.
     lap_from_line: bool,
+    /// Laps driven since the car left the pits, joined or was reset.
+    driven_since_pits: f64,
+    /// The lap started after `WARM_UP_LAPS` of driving.
+    lap_warm: bool,
+    live: Option<Sender<Option<LiveCombo>>>,
     last_pct: Option<f32>,
     last_time: Option<f64>,
     wraps: i64,
@@ -451,6 +517,9 @@ impl CoachEngine {
             lap_valid: false,
             lap_incidents: 0,
             lap_from_line: false,
+            driven_since_pits: 0.0,
+            lap_warm: false,
+            live: None,
             last_pct: None,
             last_time: None,
             wraps: 0,
@@ -495,6 +564,30 @@ impl CoachEngine {
         }
         self.reference = r;
         self.own_best_s = None;
+        self.publish_live();
+    }
+
+    /// Keep `cache_dir`'s `live.json` up to date for the main window.
+    pub fn publish_live_in(&mut self, cache_dir: &Path) {
+        self.live = Some(live_writer(live_path(cache_dir)));
+    }
+
+    fn publish_live(&self) {
+        let Some(tx) = &self.live else {
+            return;
+        };
+        let live = self.combo.map(|(car_id, track_id)| {
+            let st = lock(&self.state);
+            LiveCombo {
+                car_id,
+                track_id,
+                car: st.car.clone(),
+                track: st.track.clone(),
+                beeps_from: self.reference.as_ref().map(|r| r.source.clone()),
+                lap_s: self.reference.as_ref().map(|r| r.lookup.lap_time_s),
+            }
+        });
+        let _ = tx.send(live);
     }
 
     /// With no other reference for this car and track, the driver's best lap so far becomes it.
@@ -504,7 +597,11 @@ impl CoachEngine {
             Some(best) => lap_time_s < best,
             None => self.reference.is_none(),
         };
-        if !wanted || !self.lap_from_line || !self.lap_complete() || incidents > self.lap_incidents
+        if !wanted
+            || !self.lap_from_line
+            || !self.lap_warm
+            || !self.lap_complete()
+            || incidents > self.lap_incidents
         {
             return;
         }
@@ -601,9 +698,12 @@ impl CoachEngine {
             self.turns = None;
             self.reset_lap_tracking();
         }
-        let mut st = lock(&self.state);
-        st.track = si.track_display_name.clone();
-        st.car = si.car_screen_name.clone();
+        {
+            let mut st = lock(&self.state);
+            st.track = si.track_display_name.clone();
+            st.car = si.car_screen_name.clone();
+        }
+        self.publish_live();
     }
 
     /// Lost the sim: forget lap progress, countdown state and queued radio calls.
@@ -611,6 +711,7 @@ impl CoachEngine {
         self.reset_session_progress();
         self.combo = None;
         self.turns = None;
+        self.publish_live();
         let mut st = lock(&self.state);
         st.status = msg.to_string();
         st.connected = false;
@@ -652,6 +753,7 @@ impl CoachEngine {
         self.lap_buf.clear();
         self.lap_start = None;
         self.lap_valid = false;
+        self.driven_since_pits = 0.0;
         self.last_pct = None;
         if let Some(s) = &mut self.scheduler {
             s.reset();
@@ -789,6 +891,15 @@ impl CoachEngine {
         }
         if self.lap_buf.is_empty() {
             self.lap_incidents = s.incidents;
+        }
+        match self.last_pct {
+            _ if s.on_pit_road || jumped => self.driven_since_pits = 0.0,
+            Some(last) => {
+                // Over the line, `pct` starts again from 0.
+                let d = f64::from(pct - last);
+                self.driven_since_pits += if d < -0.5 { d + 1.0 } else { d.max(0.0) };
+            }
+            None => {}
         }
         self.last_pct = Some(pct);
         self.last_time = Some(s.session_time);
@@ -949,6 +1060,7 @@ impl CoachEngine {
         self.new_lap_seq();
         self.lap_start = Some(t0);
         self.lap_from_line = false;
+        self.lap_warm = self.driven_since_pits >= WARM_UP_LAPS;
         self.lap_valid = true;
         self.lap_buf.clear();
     }
@@ -1019,6 +1131,7 @@ pub fn run_live(
     cli_ref: Option<PathBuf>,
     shutdown: Shutdown,
 ) {
+    engine.publish_live_in(Path::new(&cfg.cache_dir));
     let mut reader = IrsdkReader::new();
     let garage61 = Garage61Client::new(&cfg.garage61_token, &cfg.cache_dir);
     let mut combo = ComboTracker::default();
@@ -1437,6 +1550,30 @@ mod tests {
         e.tick(&at_line);
         let d = lock(&state).delta_s.unwrap();
         assert!(d.abs() < 0.1, "delta at the line: {d}");
+    }
+
+    #[test]
+    fn the_first_lap_out_of_the_pits_is_not_the_reference() {
+        let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
+        let (mut e, _) = engine_with(&lap, false);
+        e.set_reference(None);
+        let lap_s = lap.last().unwrap().elapsed_s + 1.0 / 60.0;
+        // Pit exit just before the line.
+        for s in lap.iter().filter(|s| s.dist > 0.6) {
+            let mut frame = live(s, s.elapsed_s);
+            frame.on_pit_road = s.dist < 0.95;
+            e.tick(&frame);
+        }
+        for pass in 1..=2 {
+            for s in &lap {
+                e.tick(&live(s, pass as f64 * lap_s + s.elapsed_s));
+            }
+        }
+        assert!(e.reference().is_none(), "the out lap");
+        for s in lap.iter().take(5) {
+            e.tick(&live(s, 3.0 * lap_s + s.elapsed_s));
+        }
+        assert!(e.reference().is_some(), "the next lap");
     }
 
     #[test]

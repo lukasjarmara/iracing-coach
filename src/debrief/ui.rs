@@ -1046,7 +1046,7 @@ impl StintDebriefApp {
 
 impl StintDebriefApp {
     pub fn render_ui(&mut self, ctx: &egui::Context) {
-        self.render_ui_with(ctx, &mut |_| {});
+        self.render_ui_with(ctx, &mut |_| {}, &mut |_| {});
     }
 
     /// A token that was entered here and accepted by Garage 61, once.
@@ -1101,7 +1101,13 @@ impl StintDebriefApp {
     }
 
     /// Renders the debrief; `app_bar` draws app-level controls at the right end of the top bar.
-    pub fn render_ui_with(&mut self, ctx: &egui::Context, app_bar: &mut dyn FnMut(&mut egui::Ui)) {
+    /// `app_bar` adds to the right of the top bar; `under_bar` adds panels under it.
+    pub fn render_ui_with(
+        &mut self,
+        ctx: &egui::Context,
+        app_bar: &mut dyn FnMut(&mut egui::Ui),
+        under_bar: &mut dyn FnMut(&egui::Context),
+    ) {
         self.poll_background(ctx);
         self.advance_playback(ctx);
 
@@ -1126,6 +1132,7 @@ impl StintDebriefApp {
         }
 
         self.top_bar(ctx, app_bar);
+        under_bar(ctx);
         if self.g61_open {
             // It shows the errors itself: the bar would be out of reach behind it.
             self.garage61_popup(ctx);

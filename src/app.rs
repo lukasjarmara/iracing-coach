@@ -3,6 +3,7 @@
 
 use crate::config::Config;
 use crate::debrief::ui::StintDebriefApp;
+use crate::live_bar::LiveBar;
 use crate::storage;
 use crate::supervisor::{CoachState, Supervisor};
 use crate::theme::{self, BRAKE_RED, GAIN_GREEN, INK_MUTED};
@@ -253,6 +254,7 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
 
 struct MainApp {
     debrief: StintDebriefApp,
+    live: LiveBar,
     shell: Shell,
 }
 
@@ -271,7 +273,8 @@ impl MainApp {
         config: PathBuf,
     ) -> Self {
         let mut debrief = StintDebriefApp::new(cc, initial_file);
-        apply_settings(&mut debrief, &config);
+        let mut live = LiveBar::default();
+        apply_settings(&mut debrief, &mut live, &config);
         let ctx = cc.egui_ctx.clone();
         let coach = Supervisor::start(exe, config, move || ctx.request_repaint());
 
@@ -280,6 +283,7 @@ impl MainApp {
 
         Self {
             debrief,
+            live,
             shell: Shell {
                 coach,
                 updater,
@@ -290,8 +294,9 @@ impl MainApp {
 }
 
 /// Hands the debrief what it shares with the coach.
-fn apply_settings(debrief: &mut StintDebriefApp, config: &Path) {
+fn apply_settings(debrief: &mut StintDebriefApp, live: &mut LiveBar, config: &Path) {
     let cfg = Config::load_file(config).ok().flatten().unwrap_or_default();
+    live.set_settings(cfg.cache_dir_from(config), &cfg.garage61_token);
     debrief.set_settings_token(&cfg.garage61_token);
     debrief.set_open_from_g61(cfg.open_from_garage61);
     debrief.set_overlay_cache(cfg.cache_dir_from(config));
@@ -494,7 +499,15 @@ impl eframe::App for MainApp {
         }
 
         if shell.coach.take_settings_changed() {
-            apply_settings(&mut self.debrief, shell.coach.config_path());
+            apply_settings(&mut self.debrief, &mut self.live, shell.coach.config_path());
+        }
+
+        self.live
+            .poll(ctx, shell.coach.state() == CoachState::Running);
+        if self.live.take_changed() {
+            shell.coach.restart();
+            // The Laps panel shows the lap picked for this car and track too.
+            apply_settings(&mut self.debrief, &mut self.live, shell.coach.config_path());
         }
 
         // Minimized: keep the window idle (playback would repaint every frame).
@@ -503,8 +516,12 @@ impl eframe::App for MainApp {
             self.debrief.poll_download(ctx);
             return;
         }
-        self.debrief
-            .render_ui_with(ctx, &mut |ui: &mut egui::Ui| shell.app_bar(ui));
+        let live = &mut self.live;
+        self.debrief.render_ui_with(
+            ctx,
+            &mut |ui: &mut egui::Ui| shell.app_bar(ui),
+            &mut |ctx: &egui::Context| live.show(ctx),
+        );
         if let Some(token) = self.debrief.take_g61_token_to_save() {
             match save_token(shell.coach.config_path(), &token) {
                 Ok(()) => shell.coach.use_new_settings(),

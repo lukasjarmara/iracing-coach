@@ -47,6 +47,23 @@ pub fn choose(cache_dir: &Path, combo: (i32, i32), lap: &ResampledLap, label: &s
     Ok(())
 }
 
+/// Saves the lap in `csv` (a Garage 61 export or a lap saved by the coach) as the overlay
+/// reference for `combo`.
+pub fn choose_csv(cache_dir: &Path, combo: (i32, i32), csv: &Path, label: &str) -> Result<()> {
+    std::fs::create_dir_all(cache_dir)
+        .with_context(|| format!("creating {}", cache_dir.display()))?;
+    let path = chosen_reference_path(cache_dir, combo.0, combo.1);
+    let staged = path.with_extension("new");
+    std::fs::copy(csv, &staged).with_context(|| format!("copying {}", csv.display()))?;
+    if let Err(e) = Reference::load(&staged, None, &Config::default(), None) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e.context("This file has no lap the coach can use"));
+    }
+    std::fs::rename(&staged, &path)?;
+    std::fs::write(label_path(&path), label)?;
+    Ok(())
+}
+
 /// What the overlay shows for `combo`, when a lap was picked.
 pub fn chosen_label(cache_dir: &Path, combo: (i32, i32)) -> Option<String> {
     let path = chosen_reference_path(cache_dir, combo.0, combo.1);

@@ -405,6 +405,15 @@ impl Garage61Client {
         }
     }
 
+    /// The page of the Garage 61 website with everyone's laps of this iRacing car and track.
+    pub fn laps_page(&self, car_id: i32, track_id: i32) -> Result<String> {
+        let car = match_platform_id(&self.get_json("/cars", &[])?, car_id, "car")?;
+        let track = match_platform_id(&self.get_json("/tracks", &[])?, track_id, "track")?;
+        Ok(format!(
+            "https://garage61.net/app/laps/{track}/{car};a=-1;bw=0,;bp=,0"
+        ))
+    }
+
     fn fetch_reference(
         &self,
         combo: &str,

@@ -8,6 +8,7 @@ pub mod debrief;
 pub mod engine;
 pub mod garage61;
 pub mod irsdk;
+pub mod live_bar;
 pub mod nim;
 pub mod overlay;
 pub mod storage;
