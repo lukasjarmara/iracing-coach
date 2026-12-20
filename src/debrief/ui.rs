@@ -83,7 +83,9 @@ enum LoadResult {
     },
     G61Connected(String),
     G61LapList(Vec<G61LapSummary>),
-    G61Rivals(Vec<G61LapSummary>, Vec<KeptLap>),
+    G61Rivals(Result<Vec<G61LapSummary>, String>, Vec<KeptLap>),
+    /// A comparison, and what went wrong with keeping its file.
+    Compared(LoadedSession, Option<String>),
     Err(String),
 }
 
@@ -134,7 +136,7 @@ impl ChartSelection {
         let pedals = if self.pedals_combined {
             [112.0, 0.0]
         } else {
-            [80.0, 80.0]
+            [72.0, 72.0]
         };
         [
             (self.gap, 86.0),
@@ -161,7 +163,7 @@ impl Default for ChartSelection {
         Self {
             speed: true,
             pedals: true,
-            pedals_combined: true,
+            pedals_combined: false,
             steering: true,
             steer_force: false,
             gear: false,
@@ -656,14 +658,9 @@ impl StintDebriefApp {
         self.pending_rx = Some(rx);
 
         thread::spawn(move || {
-            let res = match list_g61_fast_laps(&token, track_id, car_id, 50) {
-                Ok(laps) => {
-                    let kept = kept_dir.map_or_else(Vec::new, |dir| kept_laps(&dir, &mine));
-                    LoadResult::G61Rivals(laps, kept)
-                }
-                Err(msg) => LoadResult::Err(msg),
-            };
-            let _ = tx.send(res);
+            let laps = list_g61_fast_laps(&token, track_id, car_id, 50);
+            let kept = kept_dir.map_or_else(Vec::new, |dir| kept_laps(&dir, &mine));
+            let _ = tx.send(LoadResult::G61Rivals(laps, kept));
             ctx.request_repaint();
         });
     }
@@ -696,13 +693,16 @@ impl StintDebriefApp {
                 };
                 let (id, my_csv) = fetch_g61_lap_csv(&mine.id, &token)?;
                 let loaded = compare_session(&mine, &id, my_csv, &csv, conditions)?;
-                if let (Rival::Csv(path), Some(dir)) = (&rival, kept_dir) {
-                    // Without it the comparison still works, the file just isn't listed later.
-                    let _ = keep_lap(&dir, path, &csv);
-                }
-                Ok(loaded)
+                let kept = match (&rival, kept_dir) {
+                    (Rival::Csv(path), Some(dir)) => keep_lap(&dir, path, &csv),
+                    _ => Ok(()),
+                };
+                let warning = kept.err().map(|e| {
+                    format!("This lap won't stay in Fastest laps, its file could not be saved: {e}")
+                });
+                Ok(LoadResult::Compared(loaded, warning))
             };
-            let _ = tx.send(compare().map_or_else(LoadResult::Err, LoadResult::Ok));
+            let _ = tx.send(compare().unwrap_or_else(LoadResult::Err));
             ctx.request_repaint();
         });
     }
@@ -878,6 +878,17 @@ impl StintDebriefApp {
                 self.loading = false;
                 self.pending_rx = None;
                 let opening = self.opening_from_g61.take();
+                let result = match result {
+                    LoadResult::Compared(loaded, warning) => {
+                        self.error = warning;
+                        LoadResult::Ok(loaded)
+                    }
+                    LoadResult::G61Rivals(Err(msg), kept) => {
+                        self.g61_kept = kept;
+                        LoadResult::Err(msg)
+                    }
+                    other => other,
+                };
                 match result {
                     LoadResult::Ok(loaded) => {
                         if let Some(from_g61) = opening {
@@ -941,7 +952,7 @@ impl StintDebriefApp {
                         self.g61_unfolded = None;
                         self.g61_laps = laps;
                     }
-                    LoadResult::G61Rivals(mut laps, kept) => {
+                    LoadResult::G61Rivals(Ok(mut laps), kept) => {
                         // The list has your own lap too.
                         if let Some(mine) = &self.g61_mine {
                             laps.retain(|l| {
@@ -952,6 +963,7 @@ impl StintDebriefApp {
                         self.g61_rivals = laps;
                         self.g61_kept = kept;
                     }
+                    LoadResult::Compared(..) | LoadResult::G61Rivals(Err(_), _) => unreachable!(),
                     LoadResult::Err(msg) => {
                         self.g61_new_token |= msg == TOKEN_REJECTED;
                         self.error = Some(msg);
@@ -2465,7 +2477,7 @@ const SIDE_BY_SIDE: f32 = 960.0;
 /// The scroll bar floats over the content, so content that scrolls leaves this free for it.
 const SCROLL_BAR: f32 = 10.0;
 /// Charts lower than this scroll instead.
-const MIN_SCALE: f32 = 0.58;
+const MIN_SCALE: f32 = 0.5;
 /// Room the distance scale takes.
 const DISTANCE_H: f32 = 20.0;
 const LAP_TIMES_TITLE_H: f32 = 22.0;

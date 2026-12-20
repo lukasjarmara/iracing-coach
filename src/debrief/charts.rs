@@ -251,7 +251,8 @@ impl Charts<'_> {
         });
     }
 
-    /// Throttle and brake: A is the shaded area, B the line.
+    /// Throttle and brake: in one chart A is the shaded area and B the line, on their own both
+    /// are lines in the colours of the laps.
     pub fn pedals(&mut self, ui: &mut egui::Ui, title: &str, throttle: bool, brake: bool) {
         let values = self.both(|s, l| {
             let pct = |v: &[f32]| s.at_cursor(v).map(|v| format!("{v:.0}"));
@@ -261,12 +262,16 @@ impl Charts<'_> {
                 _ => pct(&l.brake_pct),
             }
         });
-        let key = if self.b.is_some() {
+        let combined = throttle && brake;
+        let abs = |l: &ResampledLap| l.abs_active.as_ref().is_some_and(|on| on.contains(&true));
+        let key = if combined && self.b.is_some() {
             "A shaded, B line"
+        } else if brake && !combined && (abs(self.a) || self.b.is_some_and(abs)) {
+            "yellow: ABS on"
         } else {
             ""
         };
-        let height = if throttle && brake { 112.0 } else { 80.0 };
+        let height = if combined { 112.0 } else { 72.0 };
         let id = format!("p_pedals_{throttle}_{brake}");
         self.plot(
             ui,
@@ -277,40 +282,55 @@ impl Charts<'_> {
             Some(pct_marks),
             |s, plot_ui| {
                 s.fit(plot_ui, Y::Range([-3.0, 104.0]), &[]);
+                if !combined {
+                    let laps = [(Some(s.a), REF_BLUE, A_WIDTH), (s.b, COMP_ORANGE, B_WIDTH)];
+                    let laps = laps.map(|(l, color, width)| l.map(|l| (l, color, width)));
+                    if brake {
+                        for (lap, ..) in laps.into_iter().flatten() {
+                            s.abs(plot_ui, lap, 6.0, ABS_AMBER.gamma_multiply(0.5));
+                        }
+                    }
+                    for (lap, color, width) in laps.into_iter().flatten() {
+                        let pct = if brake {
+                            &lap.brake_pct
+                        } else {
+                            &lap.throttle_pct
+                        };
+                        plot_ui.line(Line::new(s.points(pct)).color(color).width(width));
+                    }
+                    return;
+                }
                 let shown = |l: &ResampledLap| {
                     [
-                        throttle.then(|| (s.points(&l.throttle_pct), GAIN_GREEN)),
-                        brake.then(|| (s.points(&l.brake_pct), BRAKE_RED)),
+                        (s.points(&l.throttle_pct), GAIN_GREEN),
+                        (s.points(&l.brake_pct), BRAKE_RED),
                     ]
-                    .into_iter()
-                    .flatten()
                 };
+                // Next to B, an outline of A would be one more line of the same colour.
+                let outline = if s.b.is_some() { 0.0 } else { A_WIDTH };
                 for (points, color) in shown(s.a) {
                     plot_ui.line(
                         Line::new(points)
-                            .color(color.gamma_multiply(0.7))
+                            .color(color)
                             .fill(0.0)
-                            .fill_alpha(0.06)
-                            .width(1.2),
+                            .fill_alpha(0.3)
+                            .width(outline),
                     );
                 }
-                if brake {
-                    s.abs(plot_ui, s.a, 1.4);
+                let Some(b) = s.b else {
+                    s.abs(plot_ui, s.a, 1.4, ABS_AMBER);
+                    return;
+                };
+                for (points, color) in shown(b) {
+                    plot_ui.line(Line::new(points).color(color).width(B_WIDTH));
                 }
-                if let Some(b) = s.b {
-                    for (points, color) in shown(b) {
-                        plot_ui.line(Line::new(points).color(color).width(B_WIDTH));
-                    }
-                    if brake {
-                        s.abs(plot_ui, b, 2.8);
-                    }
-                }
+                s.abs(plot_ui, b, 2.8, ABS_AMBER);
             },
         );
     }
 
     /// The parts of the brake trace where ABS was working.
-    fn abs(&self, plot_ui: &mut egui_plot::PlotUi, lap: &ResampledLap, width: f32) {
+    fn abs(&self, plot_ui: &mut egui_plot::PlotUi, lap: &ResampledLap, width: f32, color: Color32) {
         let Some(on) = &lap.abs_active else { return };
         let mut from = 0;
         for run in on.chunk_by(|a, b| a == b) {
@@ -319,7 +339,7 @@ impl Charts<'_> {
                 let points: PlotPoints = (from..(to + 1).min(lap.bins))
                     .map(|b| [self.x(b, lap.bins), f64::from(lap.brake_pct[b])])
                     .collect();
-                plot_ui.line(Line::new(points).color(ABS_AMBER).width(width));
+                plot_ui.line(Line::new(points).color(color).width(width));
             }
             from = to;
         }

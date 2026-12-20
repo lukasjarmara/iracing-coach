@@ -16,6 +16,7 @@ Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so o
 - **Compare your fastest lap with another driver's.** **Fastest laps** next to each track now ranks your lap among your teammates', and **Compare** opens one of theirs against yours. For anyone else's lap, download its CSV on the Garage 61 website while that list is open: the app finds it in Downloads, opens it against yours and keeps it in the list for that car and track. **Choose a CSV…** takes a file you already have. No recording has to be open. Garage 61 gives apps no laps of drivers outside your teams unless it approves the app for that.
 - **Your laps are split into sessions.** Practice, qualifying and race each have their own heading, the latest session first.
 - **Your fastest lap stands out.** Its time is next to the track, and the lap itself is highlighted at the top when you open the track. The list starts with all tracks folded.
+- **You can tell the pedals of two laps apart.** Throttle and brake are separate charts now, with lap A in blue and lap B in orange like everywhere else, and a yellow glow where ABS was on. With **Split pedals** off they share a chart, where lap A is now only shaded.
 - **Use as lap A** only shows for laps from the track that is open.
 - **Lap times of Garage 61 laps are exact.** They were estimated from the speed and could be a tenth off.
 - **A Garage 61 lap shows its track and car** in the top bar instead of a long ID.
