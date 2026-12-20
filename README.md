@@ -11,6 +11,12 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.18.1
+
+- **Reliable in-app updates.** Update checks now read a `latest.json` manifest from GitHub's download CDN instead of the rate-limited GitHub API (falling back to the API only if missing), check every 30 minutes instead of every 6 hours, and retry failed checks after 30 s, 2 min and 10 min.
+- **Check for updates on demand.** The top bar shows your installed version (e.g. `v0.18.1`); click it any time to check for updates. Failed checks show why they failed instead of staying silent, and failed installs offer **Try again** and **Open release page**.
+- **Safer Windows installs.** The live coach keeps running during the download and pauses only while the exe is swapped, retrying briefly if Windows Defender holds a scan lock on the new file.
+
 ## What's new in 0.18.0
 
 - **Values sit next to each chart's name**, A and B always in the same place, and one line marks the cursor through all the charts. The part of the lap that belongs to the open corner is highlighted.
@@ -127,7 +133,7 @@ Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so o
 - **Minimize and forget it.** A minimized main window does no work, and when iRacing is not running nothing polls except a two-second check for the sim.
 - **Your lap against any lap, in sync with the beeps.** The overlay shows the reference lap over yours, looking further ahead. A tick marks where the reference hears each countdown beep and a dot marks where you heard it, so a beep that lands off its tick shows up immediately. In the debrief, **Use lap A** in the Laps panel makes any lap (your own or a Garage 61 lap) the overlay reference for that car and track; **Use Garage 61 lap** goes back to the automatic one. Turn it off in **Settings → Show the reference lap and beep marks**.
 - **Settings** sits at the right end of the top bar.
-- **In-app updates.** When a newer release exists, the top bar shows **Update to vX.Y.Z** and the window title says *update available*. One click downloads the new exe, checks it against the SHA-256 that GitHub publishes for it, replaces the running exe and restarts. `config.json` is kept.
+- **In-app updates.** When a newer release exists, the top bar shows **Update to vX.Y.Z** and the window title says *update available*. One click downloads the new exe, checks it against the release's SHA-256, replaces the running exe and restarts. The coach keeps running during the download. `config.json` is kept. Otherwise the top bar shows the version you have; click it to check for updates.
 
 ## What's new in 0.2.0
 
@@ -222,7 +228,7 @@ Setup saves entered keys locally in this file. `GARAGE61_TOKEN` and `NVIDIA_NIM_
 | `src/overlay.rs` | The eframe/egui (glow) overlay: solid surface, Win32 `WS_EX_LAYERED`/`WS_EX_TRANSPARENT`/`HWND_TOPMOST` styling, pedal and steering traces. |
 | `src/nim.rs` | NVIDIA NIM chat completions on a background thread, the feet-and-hands local fallback, the radio-rule filter, the delivery gate (incl. the 4.5 s cue quiet zone) and Windows TTS. |
 | `src/app.rs`, `src/supervisor.rs` | The main window. The supervisor probes the iRacing header every 2 s and runs `--live` as a child process while the sim is connected (stopped 20 s after it disconnects, not restarted after the overlay is closed until iRacing restarts). |
-| `src/update.rs` | Reads `releases/latest` from GitHub at start and every 6 h, offers only a newer non-draft release whose `iracing-coach.exe` asset has a `sha256` digest, verifies size and digest after download and swaps the exe with `self-replace`. |
+| `src/update.rs` | Reads the latest release's `latest.json` from GitHub's download CDN (no API rate limit), or the GitHub API if that fails. Offers only a newer stable release with a SHA-256, verifies size and digest after download and swaps the exe with `self-replace`. `src/app.rs` checks at start and every 30 min, and after a failed check in 30 s, 2 min, 10 min, then every 30 min. |
 | `src/debrief/` | The debrief: `.ibt` parser, lap segmentation and corner analysis, Garage 61 token check and lap import, the debrief UI. |
 | `src/engine.rs` | The 60 Hz loop shared by live and replay modes. On each tick it plays any due cue first, then updates lap recording, delta and radio, then publishes `LiveState`. Closing the overlay sets a shared shutdown flag; the worker stops within ~50 ms and is joined before exit. |
 
@@ -237,4 +243,4 @@ cargo build --release      # target\release\iracing-coach.exe
 
 CI (`.github/workflows/build-windows.yml`) runs both commands on `windows-latest` and uploads the exe.
 
-To release: bump `version` in `Cargo.toml`, merge, then push a matching tag (`git tag v0.3.1 && git push origin v0.3.1`). `.github/workflows/release.yml` builds the exe and attaches it to that release, which makes the update button appear in installed copies.
+To release: bump `version` in `Cargo.toml`, merge, then push a matching tag (`git tag v0.3.1 && git push origin v0.3.1`). `.github/workflows/release.yml` builds the exe and attaches it and `latest.json` to that release, which makes the update button appear in installed copies.

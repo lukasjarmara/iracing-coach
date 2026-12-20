@@ -22,6 +22,8 @@ pub enum CoachState {
     Running,
     /// Another window of this app has the coach; two would play every beep twice.
     Elsewhere,
+    /// Stopped while an update replaces the exe.
+    Paused,
     /// The coach exited on its own (overlay closed or an error); not restarted until
     /// iRacing restarts or the user asks.
     Exited(String),
@@ -35,6 +37,7 @@ impl CoachState {
             CoachState::WaitingForSim => "Coach waiting for iRacing",
             CoachState::Running => "Coach running",
             CoachState::Elsewhere => "Coach in another window",
+            CoachState::Paused => "Coach paused",
             CoachState::Exited(_) => "Coach stopped",
         }
     }
@@ -51,8 +54,27 @@ struct Inner {
     hold: bool,
     failures: u32,
     sim_last_seen: Option<Instant>,
+    /// No coach starts while the exe is being replaced.
+    paused: bool,
     shutdown: bool,
     settings_changed: bool,
+}
+
+impl Inner {
+    fn new() -> Self {
+        Inner {
+            enabled: true,
+            child: None,
+            claim: None,
+            state: CoachState::WaitingForSim,
+            hold: false,
+            failures: 0,
+            sim_last_seen: None,
+            paused: false,
+            shutdown: false,
+            settings_changed: false,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -66,17 +88,7 @@ impl Supervisor {
     /// Starts the background loop; `on_change` runs (on that thread) when the state changes.
     pub fn start(exe: PathBuf, config: PathBuf, on_change: impl Fn() + Send + 'static) -> Self {
         let sup = Supervisor {
-            inner: Arc::new(Mutex::new(Inner {
-                enabled: true,
-                child: None,
-                claim: None,
-                state: CoachState::WaitingForSim,
-                hold: false,
-                failures: 0,
-                sim_last_seen: None,
-                shutdown: false,
-                settings_changed: false,
-            })),
+            inner: Arc::new(Mutex::new(Inner::new())),
             exe,
             config,
         };
@@ -97,7 +109,12 @@ impl Supervisor {
     }
 
     pub fn state(&self) -> CoachState {
-        self.lock().state.clone()
+        let g = self.lock();
+        if g.paused {
+            CoachState::Paused
+        } else {
+            g.state.clone()
+        }
     }
 
     pub fn enabled(&self) -> bool {
@@ -125,12 +142,32 @@ impl Supervisor {
         g.state = CoachState::WaitingForSim;
     }
 
-    /// Stops the coach for good (app exit or update).
+    /// Stops the coach and starts none until `resume`. Keeps other windows from taking it.
+    pub fn pause(&self) {
+        let mut g = self.lock();
+        g.paused = true;
+        if g.child.is_some() {
+            kill(&mut g.child);
+            g.state = CoachState::WaitingForSim;
+        }
+    }
+
+    /// Lets the coach start again, unless it was off or stopped before `pause`.
+    pub fn resume(&self) {
+        self.lock().paused = false;
+    }
+
+    /// Pauses and lets the updated app, which starts before this one is gone, take the coach.
+    pub fn hand_over(&self) {
+        self.pause();
+        self.lock().claim = None;
+    }
+
+    /// Stops the coach for good (app exit).
     pub fn shutdown(&self) {
         let mut g = self.lock();
         g.shutdown = true;
         kill(&mut g.child);
-        // An updated app starts before this one is gone.
         g.claim = None;
     }
 
@@ -191,6 +228,9 @@ impl Supervisor {
             kill(&mut g.child);
             return false;
         }
+        if g.paused {
+            return true;
+        }
         // Switched off, a window still has to notice iRacing closing to let go of the coach.
         if !g.enabled && g.claim.is_none() {
             return true;
@@ -225,6 +265,9 @@ impl Supervisor {
         let mut g = self.lock();
         if g.shutdown {
             return false;
+        }
+        if g.paused {
+            return true;
         }
         if sim {
             g.sim_last_seen = Some(now);
@@ -320,10 +363,46 @@ fn prepare(cmd: &mut Command, exe: &Path) {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn pause_stops_the_coach_until_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let sup = Supervisor {
+            inner: Arc::new(Mutex::new(Inner::new())),
+            exe: "/bin/true".into(),
+            config: dir.path().join("config.json"),
+        };
+        {
+            let mut g = sup.lock();
+            g.child = Some(Command::new("sleep").arg("60").spawn().unwrap());
+            g.state = CoachState::Running;
+        }
+        sup.pause();
+        assert!(sup.lock().child.is_none());
+        // Neither a poll nor the coach menu gets it going.
+        assert!(sup.tick());
+        sup.restart();
+        assert_eq!(sup.state(), CoachState::Paused);
+        sup.resume();
+        assert_eq!(sup.state(), CoachState::WaitingForSim);
+
+        // A coach the user closed stays closed.
+        let closed = CoachState::Exited("Overlay closed".into());
+        sup.lock().state = closed.clone();
+        sup.pause();
+        sup.resume();
+        assert_eq!(sup.state(), closed);
+
+        sup.shutdown();
+        sup.resume();
+        assert!(!sup.tick());
+    }
+
+    #[cfg(windows)]
     #[test]
     fn only_one_window_gets_the_coach() {
         let dir = tempfile::tempdir().unwrap();

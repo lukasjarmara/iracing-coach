@@ -1,6 +1,6 @@
 # Pushing a tag like v0.3.1 builds iracing-coach.exe on Windows and attaches it to the
-# GitHub release of that tag (created if missing). The app's "Update" button downloads
-# that exe and checks it against the SHA-256 digest GitHub publishes for the asset.
+# GitHub release of that tag (created if missing), along with a latest.json manifest that
+# the in-app updater fetches from GitHub's download CDN (avoiding GitHub API rate limits).
 name: release
 
 on:
@@ -40,6 +40,9 @@ jobs:
         run: cargo build --release --locked
 
       - name: Stage assets
+        env:
+          TAG: ${{ github.ref_name }}
+          REPO: ${{ github.repository }}
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           Copy-Item target/release/iracing-coach.exe dist/
@@ -47,15 +50,30 @@ jobs:
           Copy-Item README.md dist/
           Compress-Archive -Path dist/* -DestinationPath iracing-coach-windows-x64.zip -Force
 
+          $exe = Get-Item dist/iracing-coach.exe
+          $sha256 = (Get-FileHash $exe.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $manifest = [ordered]@{
+            tag    = $env:TAG
+            asset  = "iracing-coach.exe"
+            size   = [int64]$exe.Length
+            sha256 = $sha256
+            url    = "https://github.com/$($env:REPO)/releases/download/$($env:TAG)/iracing-coach.exe"
+          } | ConvertTo-Json
+          $manifestPath = Join-Path (Resolve-Path dist) "latest.json"
+          [System.IO.File]::WriteAllText($manifestPath, "$manifest`n", [System.Text.UTF8Encoding]::new($false))
+
       - name: Publish release assets
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
+          $assets = @("dist/iracing-coach.exe", "iracing-coach-windows-x64.zip", "dist/latest.json")
           gh release view $env:TAG *> $null
           if ($LASTEXITCODE -eq 0) {
-            gh release upload $env:TAG dist/iracing-coach.exe iracing-coach-windows-x64.zip --clobber
+            gh release upload $env:TAG @assets --clobber
           } else {
-            gh release create $env:TAG dist/iracing-coach.exe iracing-coach-windows-x64.zip --title "iRacing Coach $env:TAG" --generate-notes
+            $createArgs = @($env:TAG) + $assets + @("--title", "iRacing Coach $env:TAG", "--generate-notes")
+            if ($env:TAG -match '-') { $createArgs += "--prerelease" }
+            gh release create @createArgs
           }
           if ($LASTEXITCODE -ne 0) { throw "publishing release assets failed" }

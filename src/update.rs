@@ -1,16 +1,25 @@
-//! In-app updates from GitHub releases: check the latest release, download its
-//! `iracing-coach.exe`, verify the SHA-256 GitHub publishes for it and swap it in.
+//! In-app updates from GitHub releases: check the latest release via the release-asset
+//! `latest.json` manifest (CDN, no GitHub API rate limit, with API fallback), download
+//! `iracing-coach.exe`, verify its size and SHA-256 digest, and swap it in.
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::io::Read;
+#[cfg(any(windows, test))]
+use std::io::ErrorKind;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 pub const REPO: &str = "lukasjarmara/iracing-coach";
 pub const ASSET_NAME: &str = "iracing-coach.exe";
+pub const MANIFEST_NAME: &str = "latest.json";
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_EXE_BYTES: u64 = 200 * 1024 * 1024;
+#[cfg(any(windows, test))]
+const REPLACE_RETRY_DELAYS_MS: &[u64] = &[150, 250, 400, 500, 600, 600, 600];
+const STALE_UPDATE_AGE: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {
@@ -20,6 +29,21 @@ pub struct Release {
     pub size: u64,
     /// Lowercase hex SHA-256 of the asset.
     pub sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StagedUpdate {
+    pub exe: PathBuf,
+    pub staged: PathBuf,
+}
+
+#[derive(Deserialize)]
+struct ManifestRelease {
+    tag: String,
+    asset: String,
+    size: u64,
+    sha256: String,
+    url: String,
 }
 
 #[derive(Deserialize)]
@@ -51,40 +75,117 @@ pub fn parse_version(s: &str) -> Option<(u64, u64, u64)> {
     it.next().is_none().then_some(v)
 }
 
+/// True when `s` carries a semver pre-release suffix (`-rc1`, `-beta.1`, etc.).
+pub fn is_prerelease_tag(s: &str) -> bool {
+    let no_build = s.trim().split('+').next().unwrap_or("");
+    no_build.contains('-')
+}
+
 pub fn current_version() -> (u64, u64, u64) {
     parse_version(env!("CARGO_PKG_VERSION")).expect("crate version is semver")
 }
 
-/// Parses a `/releases/latest` body. `None` when it is not newer than `current` or
-/// has no usable Windows exe.
+pub fn current_version_tag() -> String {
+    format!("v{}", env!("CARGO_PKG_VERSION"))
+}
+
+pub fn release_page_url(tag: &str) -> String {
+    format!("https://github.com/{REPO}/releases/tag/{tag}")
+}
+
+fn is_newer_stable(
+    candidate_tag: &str,
+    current: (u64, u64, u64),
+    current_prerelease: bool,
+) -> Option<(u64, u64, u64)> {
+    if is_prerelease_tag(candidate_tag) {
+        return None;
+    }
+    let version = parse_version(candidate_tag)?;
+    let newer = version > current || (version == current && current_prerelease);
+    newer.then_some(version)
+}
+
+fn normalize_sha256(raw: &str) -> Option<String> {
+    let hex = raw.trim().strip_prefix("sha256:").unwrap_or(raw.trim());
+    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| hex.to_ascii_lowercase())
+}
+
+fn expected_asset_url(tag: &str) -> String {
+    format!("https://github.com/{REPO}/releases/download/{tag}/{ASSET_NAME}")
+}
+
+/// Parses a `latest.json` release manifest. `Ok(None)` when the manifest is valid but not
+/// eligible by version (same/older or pre-release); `Err` when manifest metadata is invalid.
+pub fn manifest_release(
+    json: &str,
+    current: (u64, u64, u64),
+    current_prerelease: bool,
+) -> Result<Option<Release>> {
+    let m: ManifestRelease = serde_json::from_str(json.trim_start_matches('\u{feff}'))
+        .context("parsing update manifest")?;
+    if parse_version(&m.tag).is_none() {
+        bail!("invalid version tag in update manifest: {}", m.tag);
+    }
+    let Some(version) = is_newer_stable(&m.tag, current, current_prerelease) else {
+        return Ok(None);
+    };
+    if m.asset != ASSET_NAME {
+        bail!("unexpected asset in update manifest: {}", m.asset);
+    }
+    if m.size == 0 || m.size > MAX_EXE_BYTES {
+        bail!("invalid asset size in update manifest: {}", m.size);
+    }
+    let Some(sha256) = normalize_sha256(&m.sha256) else {
+        bail!("invalid sha256 in update manifest");
+    };
+    if m.url != expected_asset_url(&m.tag) {
+        bail!("unexpected download url in update manifest");
+    }
+    Ok(Some(Release {
+        tag: m.tag,
+        version,
+        url: m.url,
+        size: m.size,
+        sha256,
+    }))
+}
+
+/// Parses a GitHub `/releases/latest` API body. `None` when it is not newer than `current`
+/// or has no usable Windows exe with a published SHA-256 digest.
 pub fn newer_release(json: &str, current: (u64, u64, u64)) -> Result<Option<Release>> {
+    newer_release_from(json, current, false)
+}
+
+fn newer_release_from(
+    json: &str,
+    current: (u64, u64, u64),
+    current_prerelease: bool,
+) -> Result<Option<Release>> {
     let r: ApiRelease = serde_json::from_str(json).context("parsing GitHub release")?;
     if r.draft || r.prerelease {
         return Ok(None);
     }
-    let Some(version) = parse_version(&r.tag_name) else {
+    let Some(version) = is_newer_stable(&r.tag_name, current, current_prerelease) else {
         return Ok(None);
     };
-    if version <= current {
-        return Ok(None);
-    }
     let Some(asset) = r.assets.into_iter().find(|a| a.name == ASSET_NAME) else {
         return Ok(None);
     };
+    if asset.size == 0 || asset.size > MAX_EXE_BYTES {
+        return Ok(None);
+    }
     // Without a published digest the download cannot be verified: do not offer it.
     let Some(sha256) = asset
         .digest
         .as_deref()
         .and_then(|d| d.strip_prefix("sha256:"))
-        .filter(|h| h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit()))
-        .map(str::to_ascii_lowercase)
+        .and_then(normalize_sha256)
     else {
         return Ok(None);
     };
-    if !asset
-        .browser_download_url
-        .starts_with(&format!("https://github.com/{REPO}/releases/download/"))
-    {
+    if asset.browser_download_url != expected_asset_url(&r.tag_name) {
         return Ok(None);
     }
     Ok(Some(Release {
@@ -96,26 +197,90 @@ pub fn newer_release(json: &str, current: (u64, u64, u64)) -> Result<Option<Rele
     }))
 }
 
-fn agent() -> ureq::Agent {
+fn check_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
-        .timeout(Duration::from_secs(120))
+        .timeout(Duration::from_secs(20))
+        .redirects(5)
         .user_agent(concat!("iracing-coach/", env!("CARGO_PKG_VERSION")))
         .build()
 }
 
-/// Asks GitHub for the latest release; `Ok(None)` when this build is up to date.
-pub fn check() -> Result<Option<Release>> {
-    let body = agent()
+fn download_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(10))
+        .timeout(Duration::from_secs(180))
+        .redirects(5)
+        .user_agent(concat!("iracing-coach/", env!("CARGO_PKG_VERSION")))
+        .build()
+}
+
+fn read_text_capped(resp: ureq::Response, max_bytes: u64) -> Result<String> {
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .context("reading update response")?;
+    if bytes.len() as u64 > max_bytes {
+        bail!("update response exceeded {max_bytes} bytes");
+    }
+    String::from_utf8(bytes).context("decoding update response as UTF-8")
+}
+
+fn check_manifest(
+    current: (u64, u64, u64),
+    current_prerelease: bool,
+) -> std::result::Result<Option<Release>, (bool, anyhow::Error)> {
+    let url = format!("https://github.com/{REPO}/releases/latest/download/{MANIFEST_NAME}");
+    let resp = check_agent()
+        .get(&url)
+        .set("Cache-Control", "no-cache")
+        .call()
+        .map_err(|e| {
+            let is_404 = matches!(&e, ureq::Error::Status(404, _));
+            (is_404, anyhow!("fetching update manifest: {e}"))
+        })?;
+    let body = read_text_capped(resp, MAX_MANIFEST_BYTES).map_err(|e| (false, e))?;
+    manifest_release(&body, current, current_prerelease).map_err(|e| (false, e))
+}
+
+fn check_github_api(current: (u64, u64, u64), current_prerelease: bool) -> Result<Option<Release>> {
+    let resp = check_agent()
         .get(&format!(
             "https://api.github.com/repos/{REPO}/releases/latest"
         ))
         .set("Accept", "application/vnd.github+json")
         .call()
-        .map_err(|e| anyhow!("checking for updates: {e}"))?
-        .into_string()
-        .context("reading GitHub response")?;
-    newer_release(&body, current_version())
+        .map_err(|e| match e {
+            ureq::Error::Status(403, _) => {
+                anyhow!("GitHub API rate limit exceeded; try again shortly")
+            }
+            other => anyhow!("checking GitHub API for updates: {other}"),
+        })?;
+    let body = read_text_capped(resp, MAX_MANIFEST_BYTES * 8)?;
+    newer_release_from(&body, current, current_prerelease)
+}
+
+/// Checks GitHub for a newer release; `Ok(None)` when this build is up to date.
+///
+/// Prefers the static `latest.json` release asset served from GitHub's download CDN (which
+/// has no API rate limit) and falls back to the GitHub Releases API if the manifest is missing.
+pub fn check() -> Result<Option<Release>> {
+    let current = current_version();
+    let current_prerelease = is_prerelease_tag(env!("CARGO_PKG_VERSION"));
+    match check_manifest(current, current_prerelease) {
+        Ok(rel) => Ok(rel),
+        Err((manifest_404, manifest_err)) => match check_github_api(current, current_prerelease) {
+            Ok(rel) => Ok(rel),
+            Err(api_err) => {
+                if manifest_404 {
+                    Err(api_err)
+                } else {
+                    Err(manifest_err)
+                }
+            }
+        },
+    }
 }
 
 /// Hex SHA-256 of `bytes`.
@@ -145,16 +310,13 @@ pub fn verify(bytes: &[u8], release: &Release) -> Result<()> {
     Ok(())
 }
 
-/// Downloads and verifies the release, then replaces the running exe. The caller
-/// restarts (see [`restart`]); the old process keeps running until then.
-pub fn install(release: &Release) -> Result<PathBuf> {
-    if release.size > MAX_EXE_BYTES {
-        bail!(
-            "release asset is unexpectedly large ({} bytes)",
-            release.size
-        );
+/// Downloads and verifies the release into a staged file next to the running exe.
+/// Safe to run on a background thread while the live coach is still running.
+pub fn download(release: &Release) -> Result<StagedUpdate> {
+    if release.size == 0 || release.size > MAX_EXE_BYTES {
+        bail!("release asset size is invalid ({} bytes)", release.size);
     }
-    let resp = agent()
+    let resp = download_agent()
         .get(&release.url)
         .call()
         .map_err(|e| anyhow!("downloading {}: {e}", release.tag))?;
@@ -167,18 +329,174 @@ pub fn install(release: &Release) -> Result<PathBuf> {
 
     let exe = std::env::current_exe().context("locating the running exe")?;
     let staged = staged_path(&exe);
-    std::fs::write(&staged, &bytes).with_context(|| format!("writing {}", staged.display()))?;
-    let replaced =
-        self_replace::self_replace(&staged).with_context(|| format!("replacing {}", exe.display()));
-    let _ = std::fs::remove_file(&staged);
-    replaced?;
-    Ok(exe)
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::File::create(&staged)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e).with_context(|| format!("writing {}", staged.display()));
+    }
+    Ok(StagedUpdate { exe, staged })
+}
+
+#[cfg(any(windows, test))]
+fn is_transient_replace_error(err: &std::io::Error) -> bool {
+    if err.kind() == ErrorKind::PermissionDenied {
+        return true;
+    }
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(5 | 32 | 33)) {
+        return true;
+    }
+    false
+}
+
+#[cfg(any(windows, test))]
+fn retry_locked<F>(mut op: F) -> std::io::Result<()>
+where
+    F: FnMut() -> std::io::Result<()>,
+{
+    for attempt in 0..=REPLACE_RETRY_DELAYS_MS.len() {
+        match op() {
+            Ok(()) => return Ok(()),
+            Err(e) if is_transient_replace_error(&e) && attempt < REPLACE_RETRY_DELAYS_MS.len() => {
+                std::thread::sleep(Duration::from_millis(REPLACE_RETRY_DELAYS_MS[attempt]));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    unreachable!()
+}
+
+/// Moves `target` aside to `backup`, moves `staged` into `target`, and restores `target`
+/// from `backup` if the second move fails.
+#[cfg(any(windows, test))]
+fn swap_with_rollback(target: &Path, staged: &Path, backup: &Path) -> std::io::Result<()> {
+    retry_locked(|| std::fs::rename(target, backup))?;
+    match retry_locked(|| std::fs::rename(staged, target)) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if let Err(restore_err) = retry_locked(|| std::fs::rename(backup, target)) {
+                let msg = format!(
+                    "{e}; restoring {} from {} also failed ({restore_err}); rename {} back to recover",
+                    target.display(),
+                    backup.display(),
+                    backup.display()
+                );
+                eprintln!("[update] {msg}");
+                return Err(std::io::Error::new(e.kind(), msg));
+            }
+            Err(e)
+        }
+    }
+}
+
+/// Replaces the running exe with a previously downloaded and verified update.
+/// Call after pausing child processes (like `--live`). On Windows, moves the running exe
+/// aside, moves the staged file into place with retries for transient antivirus locks,
+/// restores the original exe on failure, and schedules the old exe for deletion only
+/// after the replacement succeeds.
+pub fn apply(update: &StagedUpdate) -> Result<PathBuf> {
+    #[cfg(windows)]
+    let res = {
+        let backup = unique_sibling(&update.exe, "old");
+        let swapped = swap_with_rollback(&update.exe, &update.staged, &backup);
+        match swapped {
+            Ok(()) => {
+                if let Err(e) = self_replace::self_delete_at(&backup) {
+                    eprintln!(
+                        "[update] could not schedule cleanup of {}: {e}",
+                        backup.display()
+                    );
+                }
+                Ok(())
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&update.staged);
+                Err(e)
+            }
+        }
+    };
+    #[cfg(not(windows))]
+    let res = {
+        let r = self_replace::self_replace(&update.staged);
+        let _ = std::fs::remove_file(&update.staged);
+        r
+    };
+    res.with_context(|| format!("replacing {}", update.exe.display()))?;
+    Ok(update.exe.clone())
+}
+
+/// Best-effort cleanup of leftover `.update` / `.old` files from interrupted updates.
+/// Skips files modified recently so opening a second window cannot delete an active download.
+pub fn cleanup_stale_updates(exe: &Path) {
+    cleanup_stale_updates_older_than(exe, STALE_UPDATE_AGE);
+}
+
+fn is_generated_temp_name(base: &str, name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(base).and_then(|s| s.strip_prefix('.')) else {
+        return false;
+    };
+    if rest == "update" {
+        return true;
+    }
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if let Some(mid) = rest.strip_suffix(".update") {
+        // Matches `<base>.<pid>.update` and `<base>.<pid>.<seq>.update`.
+        return is_digits(mid)
+            || mid
+                .split_once('.')
+                .is_some_and(|(a, b)| is_digits(a) && is_digits(b));
+    }
+    if let Some(mid) = rest.strip_suffix(".old") {
+        // Matches `<base>.<pid>.<seq>.old`.
+        return mid
+            .split_once('.')
+            .is_some_and(|(a, b)| is_digits(a) && is_digits(b));
+    }
+    false
+}
+
+fn cleanup_stale_updates_older_than(exe: &Path, min_age: Duration) {
+    let Some(dir) = exe.parent() else { return };
+    let Some(base) = exe.file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if is_generated_temp_name(base, name) {
+            let old_enough = min_age.is_zero()
+                || entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age >= min_age);
+            if old_enough {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_sibling(exe: &Path, ext: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut name = exe.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.{seq}.{ext}", std::process::id()));
+    exe.with_file_name(name)
 }
 
 fn staged_path(exe: &Path) -> PathBuf {
-    let mut name = exe.file_name().unwrap_or_default().to_os_string();
-    name.push(".update");
-    exe.with_file_name(name)
+    unique_sibling(exe, "update")
 }
 
 /// Starts the (updated) exe with no arguments; the caller exits right after.
@@ -205,6 +523,12 @@ mod tests {
         )
     }
 
+    fn manifest_json(tag: &str, sha256: &str, url: &str) -> String {
+        format!(
+            r#"{{"tag":"{tag}","asset":"{ASSET_NAME}","size":3,"sha256":"{sha256}","url":"{url}"}}"#
+        )
+    }
+
     #[test]
     fn versions_compare_numerically() {
         assert_eq!(parse_version("v0.10.2"), Some((0, 10, 2)));
@@ -212,6 +536,9 @@ mod tests {
         assert_eq!(parse_version("v1.2.3-rc1"), Some((1, 2, 3)));
         assert_eq!(parse_version("nightly"), None);
         assert!(parse_version("v0.10.0") > parse_version("v0.9.9"));
+        assert!(is_prerelease_tag("v0.18.1-rc1"));
+        assert!(!is_prerelease_tag("v0.18.1"));
+        assert!(!is_prerelease_tag("v0.18.1+build1"));
     }
 
     #[test]
@@ -226,15 +553,128 @@ mod tests {
         assert!(verify(b"exf", &r).is_err());
         assert!(verify(b"exe!", &r).is_err());
 
-        // Same or older version, or no digest to verify against: nothing offered.
+        // Same or older version, prerelease tag, or no digest to verify against: nothing offered.
         assert!(newer_release(&release_json("v0.3.0", Some(&d)), (0, 3, 0))
             .unwrap()
             .is_none());
         assert!(newer_release(&release_json("v0.2.9", Some(&d)), (0, 3, 0))
             .unwrap()
             .is_none());
+        assert!(
+            newer_release(&release_json("v0.4.0-rc1", Some(&d)), (0, 3, 0))
+                .unwrap()
+                .is_none()
+        );
         assert!(newer_release(&release_json("v0.4.0", None), (0, 3, 0))
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn parses_manifest_and_validates_fields() {
+        let hash = sha256_hex(b"exe");
+        let url = expected_asset_url("v0.18.1");
+        let bom_json = format!("\u{feff}{}", manifest_json("v0.18.1", &hash, &url));
+        let r = manifest_release(&bom_json, (0, 18, 0), false)
+            .unwrap()
+            .expect("newer manifest release");
+        assert_eq!(r.tag, "v0.18.1");
+        assert_eq!(r.version, (0, 18, 1));
+        assert_eq!(r.sha256, hash);
+        verify(b"exe", &r).unwrap();
+
+        // Pre-release build updates to its own final stable tag.
+        assert!(
+            manifest_release(&manifest_json("v0.18.1", &hash, &url), (0, 18, 1), true)
+                .unwrap()
+                .is_some()
+        );
+        // Stable build never updates to same version or prerelease.
+        assert!(
+            manifest_release(&manifest_json("v0.18.1", &hash, &url), (0, 18, 1), false)
+                .unwrap()
+                .is_none()
+        );
+        let rc_url = expected_asset_url("v0.19.0-rc1");
+        assert!(manifest_release(
+            &manifest_json("v0.19.0-rc1", &hash, &rc_url),
+            (0, 18, 1),
+            false
+        )
+        .unwrap()
+        .is_none());
+        // Invalid metadata on a newer manifest returns Err so check() falls back to the API.
+        let bad_url = "https://evil.example/iracing-coach.exe";
+        assert!(
+            manifest_release(&manifest_json("v0.18.1", &hash, bad_url), (0, 18, 0), false).is_err()
+        );
+        let wrong_tag_url = expected_asset_url("v0.18.0");
+        assert!(manifest_release(
+            &manifest_json("v0.18.1", &hash, &wrong_tag_url),
+            (0, 18, 0),
+            false
+        )
+        .is_err());
+        assert!(manifest_release(
+            &manifest_json("v0.18.1", "not-a-hash", &url),
+            (0, 18, 0),
+            false
+        )
+        .is_err());
+        assert!(
+            manifest_release(&manifest_json("nightly", &hash, &url), (0, 18, 0), false).is_err()
+        );
+    }
+
+    #[test]
+    fn swap_with_rollback_restores_original_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("iracing-coach.exe");
+        let missing = dir.path().join("iracing-coach.exe.missing.update");
+        let backup = dir.path().join("iracing-coach.exe.1.old");
+        std::fs::write(&target, b"old-exe").unwrap();
+
+        assert!(swap_with_rollback(&target, &missing, &backup).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"old-exe");
+        assert!(!backup.exists());
+
+        let staged = dir.path().join("iracing-coach.exe.1.update");
+        std::fs::write(&staged, b"new-exe").unwrap();
+        swap_with_rollback(&target, &staged, &backup).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new-exe");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"old-exe");
+        assert!(!staged.exists());
+    }
+
+    #[test]
+    fn cleans_up_stale_update_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("iracing-coach.exe");
+        let legacy = dir.path().join("iracing-coach.exe.update");
+        let pid_staged = dir.path().join("iracing-coach.exe.1234.0.update");
+        let pid_old = dir.path().join("iracing-coach.exe.1234.0.old");
+        let manual_old = dir.path().join("iracing-coach.exe.manual.old");
+        let other = dir.path().join("config.json");
+        std::fs::write(&exe, b"bin").unwrap();
+        std::fs::write(&legacy, b"old").unwrap();
+        std::fs::write(&pid_staged, b"old").unwrap();
+        std::fs::write(&pid_old, b"old").unwrap();
+        std::fs::write(&manual_old, b"keep").unwrap();
+        std::fs::write(&other, b"{}").unwrap();
+
+        // Recent downloads are left alone (e.g. a second window opening mid-update).
+        cleanup_stale_updates(&exe);
+        assert!(legacy.exists());
+        assert!(pid_staged.exists());
+        assert!(pid_old.exists());
+
+        cleanup_stale_updates_older_than(&exe, Duration::ZERO);
+
+        assert!(exe.exists());
+        assert!(other.exists());
+        assert!(manual_old.exists());
+        assert!(!legacy.exists());
+        assert!(!pid_staged.exists());
+        assert!(!pid_old.exists());
     }
 }
