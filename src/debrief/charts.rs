@@ -317,10 +317,8 @@ impl Charts<'_> {
                             .width(outline),
                     );
                 }
-                let Some(b) = s.b else {
-                    s.abs(plot_ui, s.a, 1.4, ABS_AMBER);
-                    return;
-                };
+                s.abs(plot_ui, s.a, 1.4, ABS_AMBER);
+                let Some(b) = s.b else { return };
                 for (points, color) in shown(b) {
                     plot_ui.line(Line::new(points).color(color).width(B_WIDTH));
                 }
