@@ -153,8 +153,11 @@ impl NewDownloads {
 
     /// A finished download, once. A browser can hold its place with an empty file.
     pub fn take(&mut self) -> Option<PathBuf> {
-        let new = csv_files(&self.dir)
-            .find(|p| !self.seen.contains(p) && std::fs::metadata(p).is_ok_and(|m| m.len() > 0))?;
+        let new = csv_files(&self.dir).find(|p| {
+            !self.seen.contains(p)
+                && std::fs::metadata(p).is_ok_and(|m| m.len() > 0)
+                && !is_open_for_write(p)
+        })?;
         self.seen.insert(new.clone());
         Some(new)
     }

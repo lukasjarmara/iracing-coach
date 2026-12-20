@@ -697,6 +697,7 @@ mod tests {
             track_variant: String::new(),
             start_time: String::new(),
             track_id: 1,
+            iracing_track: None,
             car_id: 1,
             driver_name: String::new(),
             can_view_telemetry: vis,

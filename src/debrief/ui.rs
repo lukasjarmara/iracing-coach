@@ -37,6 +37,16 @@ struct LoadedSession {
     session_idx: usize,
     /// The imported Garage 61 lap is not known to be from this car.
     g61_other_car: bool,
+    /// iRacing's ID of the track, when the laps came from the Garage 61 list.
+    g61_track: Option<i32>,
+}
+
+impl LoadedSession {
+    /// Whether a listed lap can be lap A here: not when it is known to be from another track.
+    fn fits(&self, lap: &G61LapSummary) -> bool {
+        let here = self.analysis.meta.combo.map(|c| c.1).or(self.g61_track);
+        here.is_none() || lap.iracing_track.is_none() || here == lap.iracing_track
+    }
 }
 
 /// Another driver's lap to compare yours with.
@@ -45,11 +55,20 @@ enum Rival {
     Csv(PathBuf),
 }
 
+/// Another driver's lap from a file that you compared yours with before.
+struct KeptLap {
+    path: PathBuf,
+    lap: G61LapSummary,
+}
+
 /// What a click in a Garage 61 list asks for.
 enum G61Click {
     Open(String),
     UseAsA(String),
     Compare(Rival),
+    UseFileAsA(PathBuf),
+    /// Forget a file that an earlier comparison kept.
+    Remove(PathBuf),
     /// Other drivers' laps with the car and track of this lap of yours.
     Others(G61LapSummary),
 }
@@ -64,7 +83,7 @@ enum LoadResult {
     },
     G61Connected(String),
     G61LapList(Vec<G61LapSummary>),
-    G61Rivals(Vec<G61LapSummary>),
+    G61Rivals(Vec<G61LapSummary>, Vec<KeptLap>),
     Err(String),
 }
 
@@ -205,6 +224,7 @@ pub struct StintDebriefApp {
     /// Picks up the lap you download from the website meanwhile.
     g61_downloads: Option<NewDownloads>,
     g61_rivals: Vec<G61LapSummary>,
+    g61_kept: Vec<KeptLap>,
     /// The last lap was opened from Garage 61, so the next one is too.
     open_from_g61: bool,
     /// The way picked for the lap that is loading; it counts once the lap opens.
@@ -276,6 +296,7 @@ impl StintDebriefApp {
             g61_mine: None,
             g61_downloads: None,
             g61_rivals: Vec::new(),
+            g61_kept: Vec::new(),
             open_from_g61: false,
             opening_from_g61: None,
             open_from_g61_to_save: None,
@@ -300,6 +321,7 @@ impl StintDebriefApp {
             sessions: Vec::new(),
             session_idx: 0,
             g61_other_car: false,
+            g61_track: None,
         });
     }
 
@@ -313,6 +335,7 @@ impl StintDebriefApp {
             sessions: Vec::new(),
             session_idx: 0,
             g61_other_car: false,
+            g61_track: None,
         });
     }
 
@@ -453,6 +476,7 @@ impl StintDebriefApp {
                         sessions: Vec::new(),
                         session_idx: 0,
                         g61_other_car: false,
+                        g61_track: None,
                     }),
                     Err(msg) => LoadResult::Err(format!("{file_name}: {msg}")),
                 }
@@ -472,6 +496,7 @@ impl StintDebriefApp {
                             sessions,
                             session_idx,
                             g61_other_car: false,
+                            g61_track: None,
                         })
                     }
                     Err(msg) => LoadResult::Err(format!("{file_name}: {msg}")),
@@ -527,6 +552,7 @@ impl StintDebriefApp {
                         sessions: Vec::new(),
                         session_idx: 0,
                         g61_other_car: false,
+                        g61_track: None,
                     }),
                     Err(msg) => LoadResult::Err(msg),
                 }
@@ -619,9 +645,11 @@ impl StintDebriefApp {
     fn spawn_list_g61_rivals(&mut self, mine: G61LapSummary, ctx: egui::Context) {
         let token = self.g61_token.clone();
         let (track_id, car_id) = (mine.track_id, mine.car_id);
-        self.g61_mine = Some(mine);
+        let kept_dir = self.kept_dir(&mine);
+        self.g61_mine = Some(mine.clone());
         self.g61_downloads = NewDownloads::start();
         self.g61_rivals.clear();
+        self.g61_kept.clear();
         self.loading = true;
         self.error = None;
         let (tx, rx) = mpsc::channel();
@@ -629,7 +657,10 @@ impl StintDebriefApp {
 
         thread::spawn(move || {
             let res = match list_g61_fast_laps(&token, track_id, car_id, 50) {
-                Ok(laps) => LoadResult::G61Rivals(laps),
+                Ok(laps) => {
+                    let kept = kept_dir.map_or_else(Vec::new, |dir| kept_laps(&dir, &mine));
+                    LoadResult::G61Rivals(laps, kept)
+                }
                 Err(msg) => LoadResult::Err(msg),
             };
             let _ = tx.send(res);
@@ -637,9 +668,16 @@ impl StintDebriefApp {
         });
     }
 
+    /// Where files compared with laps of this car and track are kept.
+    fn kept_dir(&self, mine: &G61LapSummary) -> Option<PathBuf> {
+        let combo = format!("car_{}__track_{}", mine.car_id, mine.track_id);
+        Some(self.overlay_cache.as_ref()?.join("compared").join(combo))
+    }
+
     /// Opens your lap as B with another driver's as A.
     fn spawn_compare_g61(&mut self, mine: G61LapSummary, rival: Rival, ctx: egui::Context) {
         let token = self.g61_token.clone();
+        let kept_dir = self.kept_dir(&mine);
         self.opening_from_g61 = Some(true);
         self.loading = true;
         self.error = None;
@@ -657,7 +695,12 @@ impl StintDebriefApp {
                     }
                 };
                 let (id, my_csv) = fetch_g61_lap_csv(&mine.id, &token)?;
-                compare_session(&mine, &id, my_csv, &csv, conditions)
+                let loaded = compare_session(&mine, &id, my_csv, &csv, conditions)?;
+                if let (Rival::Csv(path), Some(dir)) = (&rival, kept_dir) {
+                    // Without it the comparison still works, the file just isn't listed later.
+                    let _ = keep_lap(&dir, path, &csv);
+                }
+                Ok(loaded)
             };
             let _ = tx.send(compare().map_or_else(LoadResult::Err, LoadResult::Ok));
             ctx.request_repaint();
@@ -685,6 +728,7 @@ impl StintDebriefApp {
                         sessions: Vec::new(),
                         session_idx: 0,
                         g61_other_car: false,
+                        g61_track: None,
                     })
                 }
                 Err(msg) => LoadResult::Err(msg),
@@ -897,7 +941,7 @@ impl StintDebriefApp {
                         self.g61_unfolded = None;
                         self.g61_laps = laps;
                     }
-                    LoadResult::G61Rivals(mut laps) => {
+                    LoadResult::G61Rivals(mut laps, kept) => {
                         // The list has your own lap too.
                         if let Some(mine) = &self.g61_mine {
                             laps.retain(|l| {
@@ -906,6 +950,7 @@ impl StintDebriefApp {
                         }
                         laps.retain(|l| !self.g61_laps.iter().any(|own| own.id == l.id));
                         self.g61_rivals = laps;
+                        self.g61_kept = kept;
                     }
                     LoadResult::Err(msg) => {
                         self.g61_new_token |= msg == TOKEN_REJECTED;
@@ -1402,7 +1447,9 @@ impl StintDebriefApp {
             ui.add_enabled_ui(idle, |ui| {
                 if let Some(mine) = self.g61_mine.as_ref().filter(|_| connected) {
                     let loaded = idle && self.error.is_none();
-                    g61_rivals(ui, mine, &self.g61_rivals, loaded, can_set_a, &mut click);
+                    let can_set_a = self.session.as_ref().is_some_and(|s| s.fits(mine));
+                    let (rivals, kept) = (&self.g61_rivals, &self.g61_kept);
+                    g61_rivals(ui, mine, rivals, kept, loaded, can_set_a, &mut click);
                     return;
                 }
                 if connected {
@@ -1416,6 +1463,8 @@ impl StintDebriefApp {
                             ui.set_max_width(ui.available_width() - SCROLL_BAR);
                             let combo = |l: &G61LapSummary| (l.track_id, l.car_id);
                             for group in self.g61_laps.chunk_by(|a, b| combo(a) == combo(b)) {
+                                let can_set_a =
+                                    self.session.as_ref().is_some_and(|s| s.fits(&group[0]));
                                 g61_group(ui, group, &mut self.g61_unfolded, can_set_a, &mut click);
                             }
                         });
@@ -1472,6 +1521,13 @@ impl StintDebriefApp {
                 self.spawn_fetch_g61_api(id, false, ctx.clone());
             }
             Some(G61Click::UseAsA(id)) => self.spawn_fetch_g61_api(id, true, ctx.clone()),
+            Some(G61Click::UseFileAsA(path)) => {
+                self.spawn_load_g61_csv_files(vec![path], true, ctx.clone());
+            }
+            Some(G61Click::Remove(path)) => match std::fs::remove_file(&path) {
+                Ok(()) => self.g61_kept.retain(|k| k.path != path),
+                Err(e) => self.error = Some(format!("Could not remove the lap: {e}")),
+            },
             Some(G61Click::Others(mine)) => self.spawn_list_g61_rivals(mine, ctx.clone()),
             Some(G61Click::Compare(rival)) => {
                 if let Some(mine) = self.g61_mine.clone() {
@@ -2665,21 +2721,25 @@ fn g61_rivals(
     ui: &mut egui::Ui,
     mine: &G61LapSummary,
     rivals: &[G61LapSummary],
+    kept: &[KeptLap],
     loaded: bool,
     can_set_a: bool,
     click: &mut Option<G61Click>,
 ) {
     ui.add(egui::Label::new(g61_combo_text(mine)).truncate());
     ui.add_space(8.0);
-    let mut ranking: Vec<&G61LapSummary> = rivals.iter().chain([mine]).collect();
-    ranking.sort_by(|a, b| a.lap_time_sec.total_cmp(&b.lap_time_sec));
+    let listed = rivals.iter().chain([mine]).map(|l| (l, None));
+    let mut ranking: Vec<(&G61LapSummary, Option<&PathBuf>)> = listed
+        .chain(kept.iter().map(|k| (&k.lap, Some(&k.path))))
+        .collect();
+    ranking.sort_by(|a, b| a.0.lap_time_sec.total_cmp(&b.0.lap_time_sec));
     egui::ScrollArea::vertical()
         .id_salt("g61_rivals")
         .auto_shrink([false, true])
         .max_height((ui.ctx().screen_rect().height() - 360.0).max(90.0))
         .show(ui, |ui| {
             ui.set_max_width(ui.available_width() - SCROLL_BAR);
-            for lap in ranking {
+            for (lap, file) in ranking {
                 if lap.id == mine.id {
                     g61_lap_row(ui, lap, "You", true, |_| {});
                     continue;
@@ -2690,15 +2750,26 @@ fn g61_rivals(
                 };
                 g61_lap_row(ui, lap, name, false, |ui| {
                     if ui.button("Compare").clicked() {
-                        *click = Some(G61Click::Compare(Rival::Listed(lap.clone())));
+                        *click = Some(G61Click::Compare(match file {
+                            Some(path) => Rival::Csv(path.clone()),
+                            None => Rival::Listed(lap.clone()),
+                        }));
                     }
                     if can_set_a && ui.button("Use as lap A").clicked() {
-                        *click = Some(G61Click::UseAsA(lap.id.clone()));
+                        *click = Some(match file {
+                            Some(path) => G61Click::UseFileAsA(path.clone()),
+                            None => G61Click::UseAsA(lap.id.clone()),
+                        });
+                    }
+                    if let Some(path) = file {
+                        if ui.button("Remove").clicked() {
+                            *click = Some(G61Click::Remove(path.clone()));
+                        }
                     }
                 });
             }
         });
-    if loaded && rivals.is_empty() {
+    if loaded && rivals.is_empty() && kept.is_empty() {
         ui.label(
             "Garage 61 gives this app only your laps and your teammates', and they have none here.",
         );
@@ -2708,7 +2779,7 @@ fn g61_rivals(
     ui.add_space(4.0);
     ui.label(
         "Someone missing? Download the CSV of their lap on the Garage 61 website while this is \
-         open, and it is compared with yours.",
+         open. It is compared with yours and stays in this list.",
     );
     ui.add_space(8.0);
     ui.horizontal(|ui| {
@@ -2878,6 +2949,7 @@ fn g61_session(
         sessions: Vec::new(),
         session_idx: 0,
         g61_other_car: false,
+        g61_track: listed.and_then(|l| l.iracing_track),
     })
 }
 
@@ -2893,6 +2965,44 @@ fn compare_session(
     loaded.analysis.default_comp_lap = loaded.analysis.default_ref_lap;
     import_g61_lap(&mut loaded.analysis, rival_csv, rival_conditions)?;
     Ok(loaded)
+}
+
+/// Keeps a file that was compared, so it only has to be downloaded once.
+fn keep_lap(dir: &std::path::Path, path: &std::path::Path, csv: &str) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    let same = |f: std::fs::DirEntry| std::fs::read(f.path()).is_ok_and(|c| c == csv.as_bytes());
+    if std::fs::read_dir(dir)?.flatten().any(same) {
+        return Ok(());
+    }
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut to = dir.join(format!("{stem}.csv"));
+    let mut n = 2;
+    while to.exists() {
+        to = dir.join(format!("{stem} {n}.csv"));
+        n += 1;
+    }
+    std::fs::write(to, csv)
+}
+
+/// The files kept for the car and track of `mine`.
+fn kept_laps(dir: &std::path::Path, mine: &G61LapSummary) -> Vec<KeptLap> {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    let kept = files.filter_map(|f| {
+        let path = f.path();
+        let name = path.file_stem()?.to_string_lossy().into_owned();
+        let csv = std::fs::read_to_string(&path).ok()?;
+        let read = g61_session(&name, csv, None).ok()?;
+        let lap = G61LapSummary {
+            id: path.to_string_lossy().into_owned(),
+            lap_time_sec: read.analysis.laps.first()?.lap_time_sec,
+            driver_name: name.trim_start_matches("Garage 61 - ").to_string(),
+            track_temp_c: None,
+            fuel_liters: None,
+            ..mine.clone()
+        };
+        Some(KeptLap { path, lap })
+    });
+    kept.collect()
 }
 
 /// Adds a Garage 61 lap as the reference of a session.

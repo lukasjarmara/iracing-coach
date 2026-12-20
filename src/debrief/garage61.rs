@@ -40,6 +40,8 @@ pub struct G61LapSummary {
     pub track_variant: String,
     pub start_time: String,
     pub track_id: i64,
+    /// iRacing's own ID of the track and layout.
+    pub iracing_track: Option<i32>,
     pub car_id: i64,
     pub driver_name: String,
     pub can_view_telemetry: bool,
@@ -114,6 +116,10 @@ struct ApiTrackInfo {
     name: String,
     #[serde(default)]
     variant: String,
+    #[serde(default)]
+    platform: String,
+    #[serde(default)]
+    platform_id: String,
 }
 
 /// A request to Garage 61 that gives up instead of waiting forever.
@@ -168,6 +174,9 @@ pub fn parse_g61_laps_json(json: &str) -> Result<Vec<G61LapSummary>, String> {
             lap_number: it.lap_number,
             clean: it.clean,
             track_id: it.track.id,
+            iracing_track: (it.track.platform == "iracing")
+                .then(|| it.track.platform_id.parse().ok())
+                .flatten(),
             car_id: it.car.id,
             car_name: it.car.name,
             track_name: it.track.name,
@@ -675,26 +684,12 @@ fn parse_single_g61_csv(
         track_length_meters
     };
 
-    // Time channel: use explicit time if complete & increasing, else integrate ds / v
+    // Garage 61 exports have no time, but a row for every 1/60 s.
     let mut session_time: Vec<f64> = if raw_time.len() == n && raw_time[n - 1] > raw_time[0] + 1.0 {
         let t0 = raw_time[0];
         raw_time.iter().map(|&t| t - t0).collect()
     } else {
-        let mut t = Vec::with_capacity(n);
-        t.push(0.0);
-        let mut acc = 0.0;
-        for i in 1..n {
-            let dd = (lap_dist_pct[i] - lap_dist_pct[i - 1]).max(0.0) as f64;
-            let avg_v = ((speed_ms[i] + speed_ms[i - 1]) * 0.5).max(3.0) as f64;
-            acc += (dd * effective_track_len) / avg_v;
-            t.push(acc);
-        }
-        // Garage 61 exports have no time, but a row for every 1/60 s: use it when it fits.
-        let at_60_hz = (n - 1) as f64 / 60.0;
-        if (acc - at_60_hz).abs() < at_60_hz * 0.1 {
-            t = (0..n).map(|i| i as f64 / 60.0).collect();
-        }
-        t
+        (0..n).map(|i| i as f64 / 60.0).collect()
     };
 
     // Times count from the line, which is up to one sample before the first row.
