@@ -1,6 +1,6 @@
 [package]
 name = "iracing-coach"
-version = "0.19.2"
+version = "0.19.3"
 edition = "2021"
 rust-version = "1.88"
 description = "Ultra-lightweight iRacing career pace coach (brake/lift beeps, live overlay, NVIDIA NIM race engineer) with a post-session .ibt / Garage 61 debrief and in-app updates."
@@ -27,7 +27,6 @@ egui_plot = "0.31"
 memmap2 = "0.9"
 notify = "8"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
-self-replace = "1"
 sha2 = "0.10"
 webbrowser = "1"
 

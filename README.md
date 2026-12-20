@@ -11,6 +11,10 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.19.3
+
+- **Updates clean up after themselves.** Each update could leave the old version beside the app as `.iracing-coach.….exe`. The app now deletes old versions when it starts, also the ones already there.
+
 ## What's new in 0.19.2
 
 - **Settings are in Documents.** `config.json`, the cache and `coach.log` are now in `Documents\iRacing Coach` instead of beside the exe. The first start moves the ones you have. If Windows does not let the app write there, they stay where they are.
@@ -258,7 +262,7 @@ The file is in `Documents\iRacing Coach`. Setup saves entered keys locally in it
 | `src/overlay.rs` | The eframe/egui (glow) overlay: solid surface, Win32 `WS_EX_LAYERED`/`WS_EX_TRANSPARENT`/`HWND_TOPMOST` styling, pedal and steering traces. |
 | `src/nim.rs` | NVIDIA NIM chat completions on a background thread, the feet-and-hands local fallback, the radio-rule filter, the delivery gate (incl. the 4.5 s cue quiet zone) and Windows TTS. |
 | `src/app.rs`, `src/supervisor.rs` | The main window. The supervisor probes the iRacing header every 2 s and runs `--live` as a child process while the sim is connected (stopped 20 s after it disconnects, not restarted after the overlay is closed until iRacing restarts). |
-| `src/update.rs` | Reads the latest release's `latest.json` from GitHub's download CDN (no API rate limit), or the GitHub API if that fails. Offers only a newer stable release with a SHA-256, verifies size and digest after download and swaps the exe with `self-replace`. `src/app.rs` checks at start and every 30 min, and after a failed check in 30 s, 2 min, 10 min, then every 30 min. |
+| `src/update.rs` | Reads the latest release's `latest.json` from GitHub's download CDN (no API rate limit), or the GitHub API if that fails. Offers only a newer stable release with a SHA-256, verifies size and digest after download and swaps the exe. The next start deletes the old one. `src/app.rs` checks at start and every 30 min, and after a failed check in 30 s, 2 min, 10 min, then every 30 min. |
 | `src/storage.rs` | Finds `Documents\iRacing Coach` and moves the files of versions before 0.19.2 there. |
 | `src/debrief/` | The debrief: `.ibt` parser, lap segmentation and corner analysis, Garage 61 token check and lap import, the debrief UI. |
 | `src/engine.rs` | The 60 Hz loop shared by live and replay modes. On each tick it plays any due cue first, then updates lap recording, delta and radio, then publishes `LiveState`. Closing the overlay sets a shared shutdown flag; the worker stops within ~50 ms and is joined before exit. |

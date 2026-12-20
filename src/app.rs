@@ -234,7 +234,7 @@ impl Updater {
 
 pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
-    update::cleanup_stale_updates(&exe);
+    update::clean_up_after_updates(exe.clone());
     let config = storage::config_path(&exe);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

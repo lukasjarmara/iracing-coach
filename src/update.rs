@@ -5,7 +5,6 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-#[cfg(any(windows, test))]
 use std::io::ErrorKind;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -17,7 +16,6 @@ pub const ASSET_NAME: &str = "iracing-coach.exe";
 pub const MANIFEST_NAME: &str = "latest.json";
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
 const MAX_EXE_BYTES: u64 = 200 * 1024 * 1024;
-#[cfg(any(windows, test))]
 const REPLACE_RETRY_DELAYS_MS: &[u64] = &[150, 250, 400, 500, 600, 600, 600];
 const STALE_UPDATE_AGE: Duration = Duration::from_secs(5 * 60);
 
@@ -342,7 +340,6 @@ pub fn download(release: &Release) -> Result<StagedUpdate> {
     Ok(StagedUpdate { exe, staged })
 }
 
-#[cfg(any(windows, test))]
 fn is_transient_replace_error(err: &std::io::Error) -> bool {
     if err.kind() == ErrorKind::PermissionDenied {
         return true;
@@ -354,7 +351,6 @@ fn is_transient_replace_error(err: &std::io::Error) -> bool {
     false
 }
 
-#[cfg(any(windows, test))]
 fn retry_locked<F>(mut op: F) -> std::io::Result<()>
 where
     F: FnMut() -> std::io::Result<()>,
@@ -373,7 +369,6 @@ where
 
 /// Moves `target` aside to `backup`, moves `staged` into `target`, and restores `target`
 /// from `backup` if the second move fails.
-#[cfg(any(windows, test))]
 fn swap_with_rollback(target: &Path, staged: &Path, backup: &Path) -> std::io::Result<()> {
     retry_locked(|| std::fs::rename(target, backup))?;
     match retry_locked(|| std::fs::rename(staged, target)) {
@@ -395,95 +390,93 @@ fn swap_with_rollback(target: &Path, staged: &Path, backup: &Path) -> std::io::R
 }
 
 /// Replaces the running exe with a previously downloaded and verified update.
-/// Call after pausing child processes (like `--live`). On Windows, moves the running exe
-/// aside, moves the staged file into place with retries for transient antivirus locks,
-/// restores the original exe on failure, and schedules the old exe for deletion only
-/// after the replacement succeeds.
+/// Call after pausing child processes (like `--live`). Moves the running exe aside, moves
+/// the staged file into place with retries for transient antivirus locks, and restores the
+/// original exe on failure. Windows cannot delete a running exe, so the next start deletes
+/// the old one.
 pub fn apply(update: &StagedUpdate) -> Result<PathBuf> {
-    #[cfg(windows)]
-    let res = {
-        let backup = unique_sibling(&update.exe, "old");
-        let swapped = swap_with_rollback(&update.exe, &update.staged, &backup);
-        match swapped {
-            Ok(()) => {
-                if let Err(e) = self_replace::self_delete_at(&backup) {
-                    eprintln!(
-                        "[update] could not schedule cleanup of {}: {e}",
-                        backup.display()
-                    );
-                }
-                Ok(())
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&update.staged);
-                Err(e)
-            }
-        }
-    };
-    #[cfg(not(windows))]
-    let res = {
-        let r = self_replace::self_replace(&update.staged);
+    let backup = unique_sibling(&update.exe, "old");
+    if let Err(e) = swap_with_rollback(&update.exe, &update.staged, &backup) {
         let _ = std::fs::remove_file(&update.staged);
-        r
-    };
-    res.with_context(|| format!("replacing {}", update.exe.display()))?;
+        return Err(e).with_context(|| format!("replacing {}", update.exe.display()));
+    }
     Ok(update.exe.clone())
 }
 
-/// Best-effort cleanup of leftover `.update` / `.old` files from interrupted updates.
-/// Skips files modified recently so opening a second window cannot delete an active download.
-pub fn cleanup_stale_updates(exe: &Path) {
-    cleanup_stale_updates_older_than(exe, STALE_UPDATE_AGE);
+/// Deletes the versions that updates replaced and downloads that were interrupted. Runs in
+/// the background: after an update, the old version can take a moment to close.
+pub fn clean_up_after_updates(exe: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("update-cleanup".into())
+        .spawn(move || {
+            for _ in 0..30 {
+                if delete_leftovers(&exe, STALE_UPDATE_AGE) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_secs(2));
+            }
+        });
 }
 
-fn is_generated_temp_name(base: &str, name: &str) -> bool {
-    let Some(rest) = name.strip_prefix(base).and_then(|s| s.strip_prefix('.')) else {
-        return false;
-    };
-    if rest == "update" {
+/// False if an old version could not be deleted yet.
+fn delete_leftovers(exe: &Path, min_download_age: Duration) -> bool {
+    let (Some(dir), Some(base)) = (exe.parent(), exe.file_name().and_then(|n| n.to_str())) else {
         return true;
-    }
-    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if let Some(mid) = rest.strip_suffix(".update") {
-        // Matches `<base>.<pid>.update` and `<base>.<pid>.<seq>.update`.
-        return is_digits(mid)
-            || mid
-                .split_once('.')
-                .is_some_and(|(a, b)| is_digits(a) && is_digits(b));
-    }
-    if let Some(mid) = rest.strip_suffix(".old") {
-        // Matches `<base>.<pid>.<seq>.old`.
-        return mid
-            .split_once('.')
-            .is_some_and(|(a, b)| is_digits(a) && is_digits(b));
-    }
-    false
-}
-
-fn cleanup_stale_updates_older_than(exe: &Path, min_age: Duration) {
-    let Some(dir) = exe.parent() else { return };
-    let Some(base) = exe.file_name().and_then(|n| n.to_str()) else {
-        return;
     };
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
+    let mut done = true;
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if is_generated_temp_name(base, name) {
-            let old_enough = min_age.is_zero()
-                || entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.elapsed().ok())
-                    .is_some_and(|age| age >= min_age);
-            if old_enough {
+        let name = name.to_str().unwrap_or_default();
+        if is_old_version(base, name) {
+            done &= std::fs::remove_file(entry.path()).is_ok();
+        } else if is_download(base, name) {
+            // A recent one can be in progress in another window.
+            let modified = entry.metadata().and_then(|m| m.modified()).ok();
+            let age = modified.and_then(|t| t.elapsed().ok());
+            if age.is_some_and(|age| age >= min_download_age) {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
     }
+    done
+}
+
+/// `<base>.<pid>.<seq>.old`, or what updates before 0.19.3 left:
+/// `.<base without .exe>.<32 letters>.__relocated__.exe` and the like.
+fn is_old_version(base: &str, name: &str) -> bool {
+    let numbered = name
+        .strip_prefix(base)
+        .and_then(|n| n.strip_prefix('.')?.strip_suffix(".old"))
+        .and_then(|n| n.split_once('.'))
+        .is_some_and(|(pid, seq)| is_digits(pid) && is_digits(seq));
+    let random = name
+        .strip_prefix('.')
+        .and_then(|n| {
+            n.strip_prefix(base.strip_suffix(".exe")?)?
+                .strip_prefix('.')
+        })
+        .and_then(|n| n.split_once('.'))
+        .is_some_and(|(letters, kind)| {
+            letters.len() == 32
+                && letters.bytes().all(|b| b.is_ascii_lowercase())
+                && ["__relocated__.exe", "__selfdelete__.exe", "__temp__.exe"].contains(&kind)
+        });
+    numbered || random
+}
+
+/// `<base>.update`, `<base>.<pid>.update` or `<base>.<pid>.<seq>.update`.
+fn is_download(base: &str, name: &str) -> bool {
+    name.strip_prefix(base)
+        .and_then(|n| n.strip_suffix(".update"))
+        .is_some_and(|n| {
+            n.is_empty()
+                || n.strip_prefix('.')
+                    .is_some_and(|n| n.split('.').all(is_digits))
+        })
+}
+
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -511,6 +504,7 @@ pub fn restart(exe: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
 
     fn release_json(tag: &str, digest: Option<&str>) -> String {
         let digest = digest
@@ -647,34 +641,43 @@ mod tests {
     }
 
     #[test]
-    fn cleans_up_stale_update_files_only() {
+    fn deletes_old_versions_and_interrupted_downloads_only() {
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("iracing-coach.exe");
-        let legacy = dir.path().join("iracing-coach.exe.update");
-        let pid_staged = dir.path().join("iracing-coach.exe.1234.0.update");
-        let pid_old = dir.path().join("iracing-coach.exe.1234.0.old");
-        let manual_old = dir.path().join("iracing-coach.exe.manual.old");
-        let other = dir.path().join("config.json");
-        std::fs::write(&exe, b"bin").unwrap();
-        std::fs::write(&legacy, b"old").unwrap();
-        std::fs::write(&pid_staged, b"old").unwrap();
-        std::fs::write(&pid_old, b"old").unwrap();
-        std::fs::write(&manual_old, b"keep").unwrap();
-        std::fs::write(&other, b"{}").unwrap();
+        let random = "abcdefghijklmnopqrstuvwxyzabcdef";
+        let old = [
+            "iracing-coach.exe.1234.0.old".to_string(),
+            format!(".iracing-coach.{random}.__relocated__.exe"),
+            format!(".iracing-coach.{random}.__selfdelete__.exe"),
+        ];
+        let downloads = [
+            "iracing-coach.exe.update",
+            "iracing-coach.exe.1234.0.update",
+        ];
+        let others = [
+            "iracing-coach.exe",
+            "iracing-coach.exe.manual.old",
+            ".iracing-coach.backup.exe",
+            "config.json",
+        ];
+        let names = || {
+            let files = std::fs::read_dir(dir.path()).unwrap().flatten();
+            BTreeSet::from_iter(files.map(|f| f.file_name().into_string().unwrap()))
+        };
+        let expect =
+            |lists: &[&[&str]]| BTreeSet::from_iter(lists.concat().iter().map(|n| n.to_string()));
+        for name in old
+            .iter()
+            .map(String::as_str)
+            .chain(downloads)
+            .chain(others)
+        {
+            std::fs::write(dir.path().join(name), b"x").unwrap();
+        }
 
-        // Recent downloads are left alone (e.g. a second window opening mid-update).
-        cleanup_stale_updates(&exe);
-        assert!(legacy.exists());
-        assert!(pid_staged.exists());
-        assert!(pid_old.exists());
-
-        cleanup_stale_updates_older_than(&exe, Duration::ZERO);
-
-        assert!(exe.exists());
-        assert!(other.exists());
-        assert!(manual_old.exists());
-        assert!(!legacy.exists());
-        assert!(!pid_staged.exists());
-        assert!(!pid_old.exists());
+        assert!(delete_leftovers(&exe, STALE_UPDATE_AGE));
+        assert_eq!(names(), expect(&[&downloads, &others]));
+        delete_leftovers(&exe, Duration::ZERO);
+        assert_eq!(names(), expect(&[&others]));
     }
 }
