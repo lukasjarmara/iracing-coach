@@ -22,7 +22,8 @@ use ibt::{format_delta, format_lap_time};
 pub fn print_cli_debrief(args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| a == "--g61-list") {
         let token = std::env::var("GARAGE61_TOKEN").unwrap_or_default();
-        let laps = list_g61_laps(&token, 15)?;
+        let mut laps = list_g61_laps(&token)?;
+        laps.truncate(15);
         println!("Garage 61 — recent telemetry laps ({}):", laps.len());
         for l in laps {
             println!(

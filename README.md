@@ -11,6 +11,14 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.18.2
+
+- **My recent laps are the recent ones.** The Garage 61 popup listed the 15 fastest laps of a few tracks in no order, so a short track from last week could hide everything since. It now lists the last 8 combinations of track and car you drove, the latest on top and unfolded. Each has all your clean laps from the period the list covers, the newest first and the fastest marked. Click a track to see its laps.
+- **Garage 61 laps no longer say "No complete lap" at random.** Garage 61 leaves out the first sample after the start/finish line, and the check for whole laps was too strict for that. It turned away about 4 in 10 laps, also as lap A.
+- **A lap on its own starts at the first turn.** With no other lap to compare, the full lap always picked the last turn.
+- **Fastest laps can be opened without a recording.** Its rows had no button until a recording was open.
+- **Choose another lap opens what you used last.** The new button in the top bar goes straight to your Garage 61 laps or to the file picker, whichever the last lap came from, also after a restart. The arrow next to it has the other ways. The start screen puts the last used one first.
+
 ## What's new in 0.18.1
 
 - **Reliable in-app updates.** Update checks now read a `latest.json` manifest from GitHub's download CDN instead of the rate-limited GitHub API (falling back to the API only if missing), check every 30 minutes instead of every 6 hours, and retry failed checks after 30 s, 2 min and 10 min.
@@ -215,6 +223,7 @@ Setup saves entered keys locally in this file. `GARAGE61_TOKEN` and `NVIDIA_NIM_
 | `g61_max_age` | `-1` | Current season (`-1`), last two seasons (`-2`), last N days (positive), or all time (`null`). The search widens if the date filter finds no usable laps. |
 | `reference_csv` | `null` | Always use this local CSV, except for a car and track where a lap was picked with **Use lap A** (`cache/chosen_car_<CarID>__track_<TrackID>.csv`) |
 | `cache_dir` | `cache` | Stores your own best laps (`own_car_<CarID>__track_<TrackID>.csv`, wet ones end in `__wet.csv`; delete one to start over) and downloads by car, track, rank, and age filter. With a Garage 61 token, downloads are refreshed when a combo loads after 24 hours. Old car/track-only files are available offline. |
+| `open_from_garage61` | `false` | Set by the app: whether the last lap opened in the debrief came from Garage 61 |
 | `overlay.*` | | `x`, `y`, `width`, `height` (default 480×220), `fps` (repaint rate while on track, default 60; ~4 Hz while disconnected), `trace_seconds`, `background_alpha` (whole-window opacity on Windows, default `215`, clamped to `120..255` so it can never become invisible), `show_reference` (reference lap and beep marks, default `true`) |
 
 ## How it works

@@ -183,7 +183,14 @@ pub struct StintDebriefApp {
     /// A token entered here, for the app to save to the settings.
     g61_token_to_save: Option<String>,
     g61_laps: Vec<G61LapSummary>,
+    /// Track and car whose laps are unfolded in the list of recent laps.
+    g61_unfolded: Option<(i64, i64)>,
     g61_fast_laps: Vec<G61LapSummary>,
+    /// The last lap was opened from Garage 61, so the next one is too.
+    open_from_g61: bool,
+    /// The way picked for the lap that is loading; it counts once the lap opens.
+    opening_from_g61: Option<bool>,
+    open_from_g61_to_save: Option<bool>,
 
     /// Where the coach looks for a lap picked for the overlay (unset: no overlay section).
     overlay_cache: Option<PathBuf>,
@@ -246,7 +253,11 @@ impl StintDebriefApp {
             g61_token_input: String::new(),
             g61_token_to_save: None,
             g61_laps: Vec::new(),
+            g61_unfolded: None,
             g61_fast_laps: Vec::new(),
+            open_from_g61: false,
+            opening_from_g61: None,
+            open_from_g61_to_save: None,
             overlay_cache: None,
             overlay_choice: None,
             overlay_csv: None,
@@ -588,7 +599,7 @@ impl StintDebriefApp {
         self.pending_rx = Some(rx);
 
         thread::spawn(move || {
-            let res = match list_g61_laps(&token, 15) {
+            let res = match list_g61_laps(&token) {
                 Ok(laps) => LoadResult::G61LapList(laps),
                 Err(msg) => LoadResult::Err(msg),
             };
@@ -787,8 +798,12 @@ impl StintDebriefApp {
             if let Some(result) = result {
                 self.loading = false;
                 self.pending_rx = None;
+                let opening = self.opening_from_g61.take();
                 match result {
                     LoadResult::Ok(loaded) => {
+                        if let Some(from_g61) = opening {
+                            self.opened_from_g61(from_g61);
+                        }
                         self.apply_loaded(loaded);
                         self.g61_open = false;
                     }
@@ -850,6 +865,7 @@ impl StintDebriefApp {
                         self.spawn_list_g61_laps(ctx.clone());
                     }
                     LoadResult::G61LapList(laps) => {
+                        self.g61_unfolded = laps.first().map(|l| (l.track_id, l.car_id));
                         self.g61_laps = laps;
                     }
                     LoadResult::G61FastLaps(laps) => {
@@ -910,6 +926,31 @@ impl StintDebriefApp {
     /// A token that was entered here and accepted by Garage 61, once.
     pub fn take_g61_token_to_save(&mut self) -> Option<String> {
         self.g61_token_to_save.take()
+    }
+
+    /// Whether the last lap came from Garage 61, once after it changed.
+    pub fn take_open_from_g61_to_save(&mut self) -> Option<bool> {
+        self.open_from_g61_to_save.take()
+    }
+
+    pub fn set_open_from_g61(&mut self, from_g61: bool) {
+        self.open_from_g61 = from_g61;
+    }
+
+    fn opened_from_g61(&mut self, from_g61: bool) {
+        if self.open_from_g61 != from_g61 {
+            self.open_from_g61 = from_g61;
+            self.open_from_g61_to_save = Some(from_g61);
+        }
+    }
+
+    /// Opens another lap the way the last one was opened.
+    fn choose_lap(&mut self, ctx: &egui::Context) {
+        if self.open_from_g61 {
+            self.open_g61(ctx);
+        } else {
+            self.pick_recording(ctx);
+        }
     }
 
     pub fn show_error(&mut self, message: String) {
@@ -1051,6 +1092,7 @@ impl StintDebriefApp {
             .add_filter("Telemetry (.ibt, Garage 61 .csv)", &["ibt", "csv"])
             .pick_file()
         {
+            self.opening_from_g61 = Some(false);
             self.spawn_load_file(path, ctx.clone());
         }
     }
@@ -1075,14 +1117,14 @@ impl StintDebriefApp {
                     app_bar(ui);
                     // Without a recording the start screen has these.
                     if self.session.is_some() {
-                        if ui
-                            .add_enabled(!self.loading, egui::Button::new("Garage 61"))
-                            .clicked()
-                        {
-                            self.open_g61(ctx);
-                        }
                         ui.add_enabled_ui(!self.loading, |ui| {
-                            ui.menu_button("Open ⏷", |ui| self.open_menu(ui));
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            ui.menu_button("⏷", |ui| self.open_menu(ui))
+                                .response
+                                .on_hover_text("Other ways to open a lap");
+                            if ui.button("Choose another lap").clicked() {
+                                self.choose_lap(ctx);
+                            }
                         });
                         if self.loading {
                             ui.spinner();
@@ -1098,6 +1140,10 @@ impl StintDebriefApp {
 
     fn open_menu(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        if ui.button("Garage 61 laps").clicked() {
+            ui.close_menu();
+            self.open_g61(&ctx);
+        }
         if ui.button("Recording or CSV…").clicked() {
             ui.close_menu();
             self.pick_recording(&ctx);
@@ -1188,21 +1234,24 @@ impl StintDebriefApp {
             }
             ui.label(RichText::new("Open a recording").size(24.0).strong());
             ui.add_space(14.0);
-            if ui
-                .add(theme::primary_button(
-                    "Choose .ibt or .csv",
-                    Vec2::new(220.0, 36.0),
-                ))
-                .clicked()
-            {
-                self.pick_recording(ctx);
-            }
+            let size = Vec2::new(220.0, 36.0);
+            let from_g61 = self.open_from_g61;
+            let name = |g61| {
+                if g61 {
+                    "Garage 61 laps"
+                } else {
+                    "Choose .ibt or .csv"
+                }
+            };
+            let last_used = ui.add(theme::primary_button(name(from_g61), size));
             ui.add_space(6.0);
-            if ui
-                .add(egui::Button::new("Garage 61 laps").min_size(Vec2::new(220.0, 36.0)))
-                .clicked()
-            {
-                self.open_g61(ctx);
+            let other = ui.add(egui::Button::new(name(!from_g61)).min_size(size));
+            if last_used.clicked() || other.clicked() {
+                if from_g61 == last_used.clicked() {
+                    self.open_g61(ctx);
+                } else {
+                    self.pick_recording(ctx);
+                }
             }
             ui.add_space(6.0);
             if ui
@@ -1243,11 +1292,11 @@ impl StintDebriefApp {
             if ui
                 .add_enabled(
                     !self.loading,
-                    theme::primary_button("Choose another recording", Vec2::new(220.0, 36.0)),
+                    theme::primary_button("Choose another lap", Vec2::new(220.0, 36.0)),
                 )
                 .clicked()
             {
-                self.pick_recording(ctx);
+                self.choose_lap(ctx);
             }
         });
     }
@@ -1321,11 +1370,38 @@ impl StintDebriefApp {
                                 fastest || (a.track_id, a.car_id) == (b.track_id, b.car_id)
                             };
                             for (i, group) in laps.chunk_by(same).enumerate() {
-                                ui.add_space(if i > 0 { 12.0 } else { 0.0 });
-                                let others = (!fastest).then_some(&mut fast_combo);
-                                g61_group_heading(ui, &group[0], others);
+                                if fastest {
+                                    ui.add(egui::Label::new(g61_combo_text(&group[0])).truncate());
+                                } else {
+                                    ui.add_space(if i > 0 { 4.0 } else { 0.0 });
+                                    g61_group_heading(
+                                        ui,
+                                        &group[0],
+                                        &mut self.g61_unfolded,
+                                        &mut fast_combo,
+                                    );
+                                    let combo = (group[0].track_id, group[0].car_id);
+                                    if self.g61_unfolded != Some(combo) {
+                                        continue;
+                                    }
+                                }
+                                let best = group.iter().map(|l| l.lap_time_sec).reduce(f64::min);
                                 for lap in group {
-                                    g61_lap_row(ui, lap, fastest, can_set_a, &mut fetch);
+                                    let note = if fastest {
+                                        match lap.driver_name.as_str() {
+                                            "" => ("Unknown driver".into(), INK_MUTED),
+                                            name => (name.to_string(), INK_COLOR),
+                                        }
+                                    } else if Some(lap.lap_time_sec) == best {
+                                        ("fastest".into(), GAIN_GREEN)
+                                    } else if day(lap) != day(&group[0]) {
+                                        (day(lap), INK_MUTED)
+                                    } else {
+                                        (String::new(), INK_MUTED)
+                                    };
+                                    // Another driver's lap is there to compare with yours.
+                                    let open = !fastest || !can_set_a;
+                                    g61_lap_row(ui, lap, note, open, can_set_a, &mut fetch);
                                 }
                             }
                         });
@@ -1357,6 +1433,7 @@ impl StintDebriefApp {
                     let csv = || rfd::FileDialog::new().add_filter("Garage 61 CSV", &["csv"]);
                     if ui.button("Open CSV files…").clicked() {
                         if let Some(paths) = csv().pick_files() {
+                            self.opening_from_g61 = Some(true);
                             self.spawn_load_g61_csv_files(paths, false, ctx.clone());
                         }
                     }
@@ -1378,6 +1455,9 @@ impl StintDebriefApp {
         if let Some((track_id, car_id)) = fast_combo {
             self.spawn_list_g61_fast_laps(track_id, car_id, ctx.clone());
         } else if let Some((id, as_lap_a)) = fetch {
+            if !as_lap_a {
+                self.opening_from_g61 = Some(true);
+            }
             self.spawn_fetch_g61_api(id, as_lap_a, ctx.clone());
         }
     }
@@ -1721,7 +1801,9 @@ impl StintDebriefApp {
         let [from, to] = self.zoomed;
         let apex = |s: &CornerSegment| s.apex_pct * track_len;
         let in_view = all.clone().filter(|s| (from..=to).contains(&apex(s)));
+        // Of equal ones `max_by` takes the last, and a lap on its own loses nothing anywhere.
         in_view
+            .rev()
             .max_by(|a, b| a.median_loss_sec.total_cmp(&b.median_loss_sec))
             .or_else(|| {
                 let away = |s: &CornerSegment| (apex(s) - (from + to) / 2.0).abs();
@@ -2452,30 +2534,68 @@ fn table_row(ui: &mut egui::Ui, pick: Option<(&str, bool)>, cells: &[Cell]) -> e
     resp
 }
 
-/// The track and car of the laps below it, with a button for other drivers' laps there.
+/// The track and car of a Garage 61 lap.
+fn g61_combo_text(lap: &G61LapSummary) -> egui::text::LayoutJob {
+    let track = format!("{} {}", lap.track_name, lap.track_variant);
+    let mut text = egui::text::LayoutJob::default();
+    for (part, color) in [(track.trim(), INK_COLOR), (&lap.car_name, INK_MUTED)] {
+        let font = egui::TextFormat::simple(FontId::proportional(14.0), color);
+        text.append(part, if text.is_empty() { 0.0 } else { 10.0 }, font);
+    }
+    text
+}
+
+/// The day a Garage 61 lap was driven, `19 Dec`.
+fn day(lap: &G61LapSummary) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let mut parts = lap.start_time.get(..10).unwrap_or("").split('-').skip(1);
+    let mut next = || parts.next()?.parse::<usize>().ok();
+    let month = next().and_then(|m| MONTHS.get(m.wrapping_sub(1)));
+    match (month, next()) {
+        (Some(month), Some(day)) => format!("{day} {month}"),
+        _ => String::new(),
+    }
+}
+
+/// The track and car of your laps below it, which a click folds or unfolds, with a button for
+/// other drivers' laps there.
 fn g61_group_heading(
     ui: &mut egui::Ui,
-    lap: &G61LapSummary,
-    others: Option<&mut Option<(i64, i64)>>,
+    newest: &G61LapSummary,
+    unfolded: &mut Option<(i64, i64)>,
+    others: &mut Option<(i64, i64)>,
 ) {
+    let combo = (newest.track_id, newest.car_id);
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if let Some(combo) = others.filter(|_| lap.track_id > 0 && lap.car_id > 0) {
+            if combo.0 > 0 && combo.1 > 0 {
                 let button = ui
                     .button("Fastest laps")
                     .on_hover_text("Each driver's fastest lap with this car and track");
                 if button.clicked() {
-                    *combo = Some((lap.track_id, lap.car_id));
+                    *others = Some(combo);
                 }
             }
+            ui.add_space(4.0);
+            ui.label(RichText::new(day(newest)).color(INK_MUTED));
+            ui.add_space(4.0);
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let track = format!("{} {}", lap.track_name, lap.track_variant);
-                let mut text = egui::text::LayoutJob::default();
-                for (part, color) in [(track.trim(), INK_COLOR), (&lap.car_name, INK_MUTED)] {
-                    let font = egui::TextFormat::simple(FontId::proportional(14.0), color);
-                    text.append(part, if text.is_empty() { 0.0 } else { 10.0 }, font);
+                let open = *unfolded == Some(combo);
+                ui.label(RichText::new(if open { "⏷" } else { "⏵" }).color(INK_MUTED));
+                let name = egui::Label::new(g61_combo_text(newest))
+                    .truncate()
+                    .selectable(false);
+                ui.add(name);
+                let row = ui.interact(
+                    ui.max_rect(),
+                    ui.id().with(("g61_combo", combo)),
+                    egui::Sense::click(),
+                );
+                if row.clicked() {
+                    *unfolded = (!open).then_some(combo);
                 }
-                ui.add(egui::Label::new(text).truncate());
             });
         });
     });
@@ -2485,13 +2605,14 @@ fn g61_group_heading(
 fn g61_lap_row(
     ui: &mut egui::Ui,
     lap: &G61LapSummary,
-    fastest: bool,
+    (note, color): (String, Color32),
+    can_open: bool,
     can_set_a: bool,
     fetch: &mut Option<(String, bool)>,
 ) {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if !fastest && ui.button("Open lap").clicked() {
+            if can_open && ui.button("Open lap").clicked() {
                 *fetch = Some((lap.id.clone(), false));
             }
             if can_set_a && ui.button("Use as lap A").clicked() {
@@ -2503,12 +2624,7 @@ fn g61_lap_row(
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.label(RichText::new(format_lap_time(Some(lap.lap_time_sec))).monospace());
                 ui.add_space(8.0);
-                let (text, color) = match (fastest, lap.driver_name.as_str()) {
-                    (true, "") => ("Unknown driver", INK_MUTED),
-                    (true, name) => (name, INK_COLOR),
-                    _ => (if lap.clean { "" } else { "not clean" }, INK_MUTED),
-                };
-                ui.add(egui::Label::new(RichText::new(text).color(color)).truncate());
+                ui.add(egui::Label::new(RichText::new(note).color(color)).truncate());
             });
         });
     });

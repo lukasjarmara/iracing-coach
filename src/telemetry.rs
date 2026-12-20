@@ -58,12 +58,13 @@ pub(crate) fn at_line(pct: f64) -> f64 {
 }
 
 /// Time left to cover `gap` of a lap when the last telemetry step covered `step` in `dt`.
-/// `None` when the line is more than a step away: the lap was not driven up to it.
+/// `None` when the line is further away: the lap was not driven up to it. Garage 61 leaves out the
+/// first sample after the line, so a whole lap can start up to two steps into it.
 pub(crate) fn time_to_line(gap: f32, step: f32, dt: f64) -> Option<f64> {
     if gap == 0.0 && step >= 0.0 {
         return Some(0.0);
     }
-    (gap > 0.0 && step > 0.0 && gap <= step * 1.5).then(|| f64::from(gap / step) * dt)
+    (gap > 0.0 && step > 0.0 && gap <= step * 2.5).then(|| f64::from(gap / step) * dt)
 }
 
 /// Lap points before the first sample and after the last one: from 0 at the line, and up to
@@ -1829,5 +1830,8 @@ mod tests {
         assert_eq!(time_to_line(0.0, 0.0, 1.0 / 60.0), Some(0.0));
         assert_eq!(time_to_line(0.0, -0.01, 1.0 / 60.0), None);
         assert_eq!(time_to_line(0.001, 0.0, 1.0 / 60.0), None);
+        // A Cadwell Park lap from Garage 61, and one that starts further into the lap.
+        assert!(time_to_line(0.00108, 0.00058, 1.0 / 60.0).is_some());
+        assert_eq!(time_to_line(0.00174, 0.00058, 1.0 / 60.0), None);
     }
 }
