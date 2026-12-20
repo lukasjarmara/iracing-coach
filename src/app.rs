@@ -4,7 +4,7 @@
 use crate::config::Config;
 use crate::debrief::ui::StintDebriefApp;
 use crate::supervisor::{CoachState, Supervisor};
-use crate::theme::{self, BRAKE_RED, GAIN_GREEN, INK_MUTED};
+use crate::theme::{self, BRAKE_RED, GAIN_GREEN, INK_MUTED, REF_BLUE};
 use crate::update::{self, Release};
 use eframe::egui::{self, RichText};
 use std::path::{Path, PathBuf};
@@ -99,6 +99,7 @@ fn apply_settings(debrief: &mut StintDebriefApp, config: &Path) {
     // The coach runs from the exe's folder, so its relative cache dir starts there.
     let base = config.parent().unwrap_or(Path::new("."));
     debrief.set_overlay_cache(base.join(cfg.cache_dir));
+    debrief.set_overlay_csv(cfg.reference_csv.as_deref());
 }
 
 fn save_token(config: &Path, token: &str) -> anyhow::Result<()> {
@@ -145,7 +146,7 @@ impl Shell {
         match self.update_state() {
             UpdateState::Available(release) => {
                 if ui
-                    .button(format!("Update to {}", release.tag))
+                    .button(RichText::new(format!("Update to {}", release.tag)).color(REF_BLUE))
                     .on_hover_text("Downloads the new version and restarts the app and the coach")
                     .clicked()
                 {
@@ -209,7 +210,8 @@ impl Shell {
                 ui.close_menu();
             }
         });
-        // Right-to-left layout: the dot lands left of the status.
+        // Right-to-left layout: the dot lands left of the status, close to it.
+        ui.add_space(4.0 - ui.spacing().item_spacing.x);
         let (dot_rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
         ui.painter().circle_filled(dot_rect.center(), 4.0, dot);
         ui.add_space(8.0);

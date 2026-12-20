@@ -11,7 +11,7 @@
 //! The overlay only *reads* `LiveState`; the 60 Hz telemetry/beep loop runs on its own
 //! thread and never waits for rendering.
 
-use crate::beeps::BeepMark;
+use crate::beeps::{steps_for, BeepMark};
 use crate::config::{Config, OverlayConfig};
 use crate::telemetry::{CueKind, RefLookup};
 use eframe::egui::{
@@ -471,7 +471,10 @@ impl eframe::App for OverlayApp {
 /// Everything in the overlay window.
 fn draw_overlay(ui: &mut egui::Ui, s: &LiveState, show_reference: bool) {
     if !s.connected {
-        ui.add(egui::Label::new(RichText::new(&s.status).size(16.0).color(grey())).truncate());
+        ui.centered_and_justified(|ui| {
+            let status = RichText::new(&s.status).size(16.0).color(grey());
+            ui.add(egui::Label::new(status).truncate());
+        });
         return;
     }
     draw_hud(ui, s);
@@ -483,7 +486,8 @@ fn draw_overlay(ui: &mut egui::Ui, s: &LiveState, show_reference: bool) {
         ui.label(job);
     }
     ui.add_space(2.0);
-    draw_trace(ui, s, show_reference);
+    // Without a reference lap there are no beeps to leave room for.
+    draw_trace(ui, s, show_reference && s.reference.is_some());
 }
 
 fn draw_hud(ui: &mut egui::Ui, s: &LiveState) {
@@ -509,17 +513,18 @@ fn draw_hud(ui: &mut egui::Ui, s: &LiveState) {
         ui.add_space(6.0);
 
         if let Some(nc) = &s.next_cue {
+            // Filled from the first beat of the countdown.
+            let (fill, text) = if nc.time_s <= steps_for(nc.kind)[0].0 {
+                (cue_color(nc.kind), Color32::BLACK)
+            } else {
+                (Color32::from_rgb(0x24, 0x2B, 0x34), Color32::from_gray(235))
+            };
             egui::Frame::NONE
-                .fill(with_alpha(cue_color(nc.kind), 80))
+                .fill(fill)
                 .corner_radius(4.0)
                 .inner_margin(egui::Margin::symmetric(6, 2))
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(nc.text())
-                            .monospace()
-                            .size(15.0)
-                            .color(Color32::WHITE),
-                    );
+                    ui.label(RichText::new(nc.text()).monospace().size(15.0).color(text));
                 });
         }
 

@@ -370,7 +370,7 @@ pub struct EngineOptions {
     pub headless: bool,
 }
 
-const NO_REFERENCE: &str = "No reference lap yet. Your best lap will be it.";
+const NO_REFERENCE: &str = "No reference lap yet. Finish a clean lap to set one.";
 /// Seconds a delivered radio call stays on the overlay.
 const RADIO_SHOW_S: f64 = 12.0;
 /// Seconds the time won or lost in a corner stays on the overlay.

@@ -11,6 +11,17 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.18.0
+
+- **Values sit next to each chart's name**, A and B always in the same place, and one line marks the cursor through all the charts. The part of the lap that belongs to the open corner is highlighted.
+- **Gap is on from the start** and uses the whole height of its chart. **Default** brings back gap, speed, pedals and steering.
+- **Sort the corner losses** by track order, by your median against lap A, or by lap B: click the column's header.
+- **Corners open from the map too.** **Zoom to T7** and **Full lap** say what they do. The corner panel also shows how much your braking point and minimum speed vary from lap to lap, and links to your fastest clean lap there when it beat A and isn't already B.
+- **Lap times.** Point at a lap for its exact time. The line breaks where a lap is missing.
+- **Garage 61.** The popup is smaller, with your laps and the fastest ones in groups. When Garage 61 does not let your token open a lap, it says so instead of asking for a new token.
+- **The debrief says which lap the in-car overlay uses**, also when it is the CSV from **Settings**. You can now browse for that CSV.
+- **Overlay.** The next cue fills with colour when its countdown starts. Without a reference lap there is no empty space for beeps.
+
 ## What's new in 0.17.0
 
 - **The corner that costs you most is open from the start.** In a wide enough window the map, corner losses and the corner's details sit side by side: where lap B loses the time, and what you did differently there. Click another turn to zoom in to it.
@@ -133,7 +144,7 @@ Fixes from live, track-tested driving on Windows:
 
 1. Download `iracing-coach.exe` from the [latest release](https://github.com/lukasjarmara/iracing-coach/releases/latest), or build it yourself (see below). Later versions install from the app's **Update** button.
 2. Run iRacing in **Borderless Windowed** mode: *Options → Graphics*, **uncheck "Fullscreen"** and **uncheck "Border"**. The locked overlay passes clicks through to the sim.
-3. Double-click `iracing-coach.exe`. Without a `config.json` the top bar says *Coach needs setup*: click **Settings**, then enter a Garage 61 token for automatic lap downloads or paste the path to a local reference CSV. The NVIDIA key is optional. **Save** creates `config.json` next to the exe. Upgrades can use an existing `config.json`.
+3. Double-click `iracing-coach.exe`. Without a `config.json` the top bar says *Coach needs setup*: click **Settings**, then enter a Garage 61 token for automatic lap downloads or choose a local reference CSV. The NVIDIA key is optional. **Save** creates `config.json` next to the exe. Upgrades can use an existing `config.json`.
 4. Leave the window open or minimized. The coach (overlay, beeps, radio) runs while iRacing runs. Its output goes to `coach.log` next to the exe.
 
 Other launch options from the folder containing the exe:

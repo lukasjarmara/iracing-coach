@@ -5,6 +5,7 @@ use egui_plot::{
     GridInput, GridMark, HLine, Line, Plot, PlotBounds, PlotPoint, PlotPoints, Points, VLine,
 };
 
+use crate::debrief::ibt::format_lap_time;
 use crate::debrief::ibt::types::{
     CornerSegment, DebriefAnalysis, LapSummary, ResampledLap, StintEnvelope, G61_LAP,
 };
@@ -12,10 +13,14 @@ use crate::theme::*;
 
 /// The same for every chart, so a spot on the track is at the same x in all of them.
 const Y_AXIS_WIDTH: f32 = 62.0;
+/// From here on (after the axis) a title leaves room for the values.
+const VALUES_X: f32 = 150.0;
 /// What a chart needs on top of its plot's height.
-pub(super) const TITLE_H: f32 = 31.0;
+pub(super) const TITLE_H: f32 = 27.0;
 /// The lap times' plot, as low as it gets.
-pub(super) const LAP_TIMES_H: f32 = 94.0;
+pub(super) const LAP_TIMES_H: f32 = 72.0;
+/// The shown corner's stretch.
+const FOCUS: Color32 = Color32::from_rgb(0x12, 0x1D, 0x2B);
 const A_WIDTH: f32 = 1.5;
 const B_WIDTH: f32 = 1.8;
 
@@ -24,6 +29,8 @@ pub(super) enum Y {
     Range([f64; 2]),
     /// Symmetric around zero: at least this, more when the visible stretch needs it.
     AroundZero(f64),
+    /// What the visible stretch spans together with zero, at least this much.
+    WithZero(f64),
 }
 
 type Marks = fn(GridInput) -> Vec<GridMark>;
@@ -38,6 +45,10 @@ pub(super) struct Charts<'a> {
     pub b: Option<&'a ResampledLap>,
     pub cursor_m: Option<f64>,
     pub hovered_m: Option<f64>,
+    /// Whether the pointer over a chart moves the cursor.
+    pub follow_pointer: bool,
+    /// A stretch (m) to shade.
+    pub focus: Option<[f64; 2]>,
     /// The stretch (m) the charts ended up showing.
     pub view: Option<[f64; 2]>,
     /// Where the turns are (m), marked in every chart.
@@ -71,18 +82,21 @@ impl Charts<'_> {
     ) -> Vec<(String, Color32)> {
         [("A", Some(self.a), REF_BLUE), ("B", self.b, COMP_ORANGE)]
             .into_iter()
-            .filter_map(|(tag, lap, color)| Some((format!("{tag} {}", text(self, lap?)?), color)))
+            .filter_map(|(tag, lap, color)| {
+                // Padded, so B's values line up from chart to chart.
+                Some((format!("{tag} {:<8}", text(self, lap?)?), color))
+            })
             .collect()
     }
 
     #[allow(clippy::too_many_arguments)]
-    /// The chart's name with the values at the cursor, then the plot. Returns what `draw`
-    /// returned with the plot's final transform.
+    /// The chart's name with the values at the cursor and how to read it, then the plot.
+    /// Returns what `draw` returned with the plot's final transform.
     fn plot<R>(
         &mut self,
         ui: &mut egui::Ui,
         id: &str,
-        title: &str,
+        (title, note): (&str, &str),
         height: f32,
         values: Vec<(String, Color32)>,
         marks: Option<Marks>,
@@ -90,18 +104,18 @@ impl Charts<'_> {
     ) -> egui_plot::PlotResponse<R> {
         ui.horizontal(|ui| {
             ui.add_space(Y_AXIS_WIDTH);
-            ui.label(RichText::new(title).size(12.0).color(INK_COLOR));
+            let name = ui.label(RichText::new(title).size(12.0).color(INK_COLOR));
+            ui.add_space((VALUES_X - name.rect.width()).max(0.0));
+            for (text, color) in values {
+                ui.label(RichText::new(text).monospace().size(12.0).color(color));
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                for (text, color) in values.into_iter().rev() {
-                    ui.label(RichText::new(text).monospace().size(12.0).color(color));
-                    ui.add_space(6.0);
-                }
+                ui.label(RichText::new(note).size(12.0).color(INK_MUTED));
             });
         });
         let mut plot = Plot::new(id.to_string())
             .height(height * self.scale)
             .link_axis(self.link, [true, false])
-            .link_cursor(self.link, [true, false])
             .show_axes([false, true])
             .show_grid([false, true])
             .show_background(false)
@@ -110,8 +124,9 @@ impl Charts<'_> {
                 .label_spacing(egui::Rangef::new(8.0, 14.0))
                 .formatter(|m, _| format!("{}", (m.value * 1000.0).round() / 1000.0))])
             .grid_spacing(egui::Rangef::new(20.0, 700.0))
+            .show_x(false)
+            .show_y(false)
             .label_formatter(|_, _| String::new())
-            .cursor_color(INK_MUTED)
             .allow_boxed_zoom(false)
             .allow_drag(false)
             .allow_zoom([true, false])
@@ -126,25 +141,64 @@ impl Charts<'_> {
                 ui.visuals_mut().widgets.noninteractive.fg_stroke.color = INK_MUTED;
                 plot.show(ui, |plot_ui| {
                     plot_background(plot_ui);
+                    // Below the lines; placed once the plot's scale is final.
+                    let painter = plot_ui
+                        .ctx()
+                        .layer_painter(plot_ui.response().layer_id)
+                        .with_clip_rect(plot_ui.response().interact_rect);
+                    let focus = painter.add(egui::Shape::Noop);
                     for x in &self.turns {
                         plot_ui.vline(VLine::new(*x).color(BORDER_COLOR).width(1.0));
                     }
                     drag_select_zoom(plot_ui);
-                    draw(self, plot_ui)
+                    let drawn = draw(self, plot_ui);
+                    if let Some(x) = self.cursor_m {
+                        plot_ui.vline(VLine::new(x).color(INK_MUTED).width(1.0));
+                    }
+                    (drawn, painter, focus)
                 })
             })
             .inner;
+        let (drawn, painter, focus) = out.inner;
+        let out = egui_plot::PlotResponse {
+            inner: drawn,
+            response: out.response,
+            transform: out.transform,
+            hovered_plot_item: out.hovered_plot_item,
+        };
+        if let Some(range) = self.focus {
+            let x = range.map(|m| {
+                let at = PlotPoint::new(m, 0.0);
+                out.transform.position_from_point(&at).x
+            });
+            let band = egui::Rect::from_x_y_ranges(x[0]..=x[1], out.response.rect.y_range());
+            painter.set(focus, egui::Shape::rect_filled(band, 0.0, FOCUS));
+        }
         let shown = out.transform.bounds();
         self.view = Some([shown.min()[0], shown.max()[0]]);
-        if let Some(p) = out.response.hover_pos() {
-            self.hovered_m = Some(out.transform.value_from_position(p).x);
+        if let Some(p) = out.response.hover_pos().filter(|_| self.follow_pointer) {
+            let x = out.transform.value_from_position(p).x;
+            self.hovered_m = Some(x.clamp(0.0, self.track_len));
         }
-        ui.add_space(6.0);
+        ui.add_space(4.0);
         out
     }
 
     fn fit(&self, plot_ui: &mut egui_plot::PlotUi, y: Y, laps: &[&[f32]]) {
         match y {
+            Y::WithZero(floor) => {
+                let [x0, x1] = visible_x(plot_ui, self.set_bounds);
+                let (lo, hi) = laps
+                    .iter()
+                    .flat_map(|v| v.iter().enumerate().map(|(b, y)| (b, v.len(), y)))
+                    .filter(|(b, n, y)| y.is_finite() && (x0..=x1).contains(&self.x(*b, *n)))
+                    .fold((0.0, 0.0), |(lo, hi), (_, _, y)| {
+                        (f64::min(lo, f64::from(*y)), f64::max(hi, f64::from(*y)))
+                    });
+                let pad = ((hi - lo) * 0.08).max((floor - (hi - lo)) / 2.0);
+                fit_y_bounds(plot_ui, self.set_bounds, [lo - pad, hi + pad]);
+                plot_ui.hline(HLine::new(0.0).color(BORDER_COLOR));
+            }
             Y::Range(range) => fit_y_bounds(plot_ui, self.set_bounds, range),
             Y::AroundZero(floor) => {
                 fit_symmetric_y(plot_ui, self.set_bounds, floor, |x0, x1| {
@@ -166,7 +220,7 @@ impl Charts<'_> {
         &mut self,
         ui: &mut egui::Ui,
         id: &str,
-        title: &str,
+        title: (&str, &str),
         height: f32,
         decimals: usize,
         y: Y,
@@ -178,7 +232,7 @@ impl Charts<'_> {
             let share = limit.map_or(String::new(), |max| {
                 format!(" ({:.0}%)", f64::from(v.abs()) / max * 100.0)
             });
-            Some(format!("{v:+.decimals$}{share}"))
+            Some(format!("{}{share}", signed(v, decimals)))
         });
         let marks: Option<Marks> = matches!(y, Y::AroundZero(_)).then_some(symmetric_marks);
         self.plot(ui, id, title, height, values, marks, |s, plot_ui| {
@@ -208,7 +262,7 @@ impl Charts<'_> {
             }
         });
         let key = if self.b.is_some() {
-            ", A shaded, B line"
+            "A shaded, B line"
         } else {
             ""
         };
@@ -217,7 +271,7 @@ impl Charts<'_> {
         self.plot(
             ui,
             &id,
-            &format!("{title}{key}"),
+            (title, key),
             height,
             values,
             Some(pct_marks),
@@ -234,10 +288,10 @@ impl Charts<'_> {
                 for (points, color) in shown(s.a) {
                     plot_ui.line(
                         Line::new(points)
-                            .color(color.gamma_multiply(0.45))
+                            .color(color.gamma_multiply(0.7))
                             .fill(0.0)
-                            .fill_alpha(0.45)
-                            .width(1.0),
+                            .fill_alpha(0.06)
+                            .width(1.2),
                     );
                 }
                 if brake {
@@ -274,18 +328,14 @@ impl Charts<'_> {
     /// Speed, over the range of your clean laps.
     pub fn speed(&mut self, ui: &mut egui::Ui, envelope: Option<&StintEnvelope>, laps: &str) {
         let values = self.both(|s, l| Some(format!("{:.0}", s.at_cursor(&l.speed_kph)?)));
-        let title = if envelope.is_some() {
-            format!("Speed (km/h), shaded: your {laps} laps")
-        } else {
-            "Speed (km/h)".to_string()
-        };
+        let note = envelope.map_or(String::new(), |_| format!("shaded: your {laps} laps"));
         let out = self.plot(
             ui,
             "p_speed",
-            &title,
+            ("Speed (km/h)", &note),
             112.0,
             values,
-            Some(speed_marks),
+            Some(round_marks),
             |s, plot_ui| {
                 let [x0, x1] = visible_x(plot_ui, s.set_bounds);
                 let range = s.speed_range(envelope, x0, x1);
@@ -364,7 +414,7 @@ impl Charts<'_> {
         self.plot(
             ui,
             "p_gear",
-            "Gear",
+            ("Gear", ""),
             78.0,
             values,
             Some(gear_marks),
@@ -382,7 +432,7 @@ impl Charts<'_> {
         &mut self,
         ui: &mut egui::Ui,
         id: &str,
-        title: &str,
+        title: (&str, &str),
         decimals: usize,
         unit: &str,
         floor: f64,
@@ -390,16 +440,16 @@ impl Charts<'_> {
     ) {
         let text = self
             .at_cursor(values)
-            .map(|v| (format!("{v:+.decimals$} {unit}"), COMP_ORANGE));
+            .map(|v| (format!("{} {unit}", signed(v, decimals)), COMP_ORANGE));
         self.plot(
             ui,
             id,
             title,
             86.0,
             text.into_iter().collect(),
-            Some(symmetric_marks),
+            Some(round_marks),
             |s, plot_ui| {
-                s.fit(plot_ui, Y::AroundZero(floor), &[values]);
+                s.fit(plot_ui, Y::WithZero(floor), &[values]);
                 plot_ui.line(
                     Line::new(s.points(values))
                         .color(COMP_ORANGE)
@@ -407,6 +457,16 @@ impl Charts<'_> {
                 );
             },
         );
+    }
+}
+
+/// With its sign, and a plain 0 for what rounds to nothing.
+fn signed(v: f32, decimals: usize) -> String {
+    let text = format!("{v:+.decimals$}");
+    if text.contains(|c| ('1'..='9').contains(&c)) {
+        text
+    } else {
+        text[1..].to_string()
     }
 }
 
@@ -433,7 +493,7 @@ fn pct_marks(_: GridInput) -> Vec<GridMark> {
 }
 
 /// The widest round step that puts two values or more on the scale.
-fn speed_marks(input: GridInput) -> Vec<GridMark> {
+fn round_marks(input: GridInput) -> Vec<GridMark> {
     let (lo, hi) = input.bounds;
     let marks = |step: f64| {
         ((lo / step).ceil() as i32..=(hi / step).floor() as i32)
@@ -443,7 +503,10 @@ fn speed_marks(input: GridInput) -> Vec<GridMark> {
             })
             .collect::<Vec<_>>()
     };
-    [100.0, 50.0, 20.0, 10.0, 5.0]
+    let steps = [
+        100.0, 50.0, 20.0, 10.0, 5.0, 2.0, 1.0, 0.5, 0.2, 0.1, 0.05, 0.02,
+    ];
+    steps
         .into_iter()
         .map(marks)
         .find(|m| m.len() >= 2)
@@ -494,7 +557,7 @@ pub(super) fn lap_times(
         });
     });
     ui.visuals_mut().widgets.noninteractive.fg_stroke.color = INK_MUTED;
-    Plot::new("plot_pace")
+    let out = Plot::new("plot_pace")
         .height(LAP_TIMES_H * scale.max(1.0))
         .show_background(false)
         .show_grid([false, true])
@@ -506,7 +569,10 @@ pub(super) fn lap_times(
                 format!("{min:.0}:{sec:04.1}")
             })])
         .custom_x_axes(vec![
-            egui_plot::AxisHints::new_x().label_spacing(egui::Rangef::new(20.0, 30.0))
+            // The unused axis name takes a line of its own height.
+            egui_plot::AxisHints::new_x()
+                .label(RichText::new("").size(1.0))
+                .label_spacing(egui::Rangef::new(20.0, 30.0)),
         ])
         .x_grid_spacer(lap_marks)
         .y_grid_spacer(time_marks)
@@ -528,9 +594,21 @@ pub(super) fn lap_times(
                         .style(egui_plot::LineStyle::Dashed { length: 6.0 }),
                 );
             }
-            plot_ui.line(Line::new(laps.clone()).color(INK_MUTED).width(1.5));
-            plot_ui.points(Points::new(laps).color(INK_COLOR).radius(3.5));
+            // No line across laps that are left out.
+            for run in laps.chunk_by(|a, b| b[0] - a[0] < 1.5) {
+                plot_ui.line(Line::new(run.to_vec()).color(INK_MUTED).width(1.5));
+            }
+            plot_ui.points(Points::new(laps.clone()).color(INK_COLOR).radius(3.5));
         });
+    if let Some(p) = out.response.hover_pos() {
+        let x = out.transform.value_from_position(p).x;
+        let away = |l: &&[f64; 2]| (l[0] - x).abs();
+        if let Some([lap, sec]) = laps.iter().min_by(|a, b| away(a).total_cmp(&away(b))) {
+            let time = format_lap_time(Some(*sec));
+            out.response
+                .on_hover_text_at_pointer(format!("Lap {lap:.0}  {time}"));
+        }
+    }
 }
 
 /// Painted here because `Plot` would paint it over anything a chart puts below its lines.
@@ -546,11 +624,11 @@ fn plot_background(plot_ui: &egui_plot::PlotUi) {
     );
 }
 
-/// Two to four round times.
+/// Up to three round times.
 fn time_marks(input: GridInput) -> Vec<GridMark> {
     let (from, to) = input.bounds;
     let steps = [0.1, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 20.0, 60.0];
-    let Some(step) = steps.into_iter().find(|s| (to - from) / s <= 4.0) else {
+    let Some(step) = steps.into_iter().find(|s| (to - from) / s <= 3.0) else {
         return Vec::new();
     };
     ((from / step).ceil() as i64..=(to / step).floor() as i64)
@@ -627,6 +705,7 @@ pub(super) fn plot_turn_labels(
     link_group: egui::Id,
     set_bounds: Option<[f64; 2]>,
     segments: &[CornerSegment],
+    shown: Option<&CornerSegment>,
     track_len: f64,
 ) {
     Plot::new("p_turns")
@@ -652,10 +731,17 @@ pub(super) fn plot_turn_labels(
             let mut free_from = f64::NEG_INFINITY;
             let mut in_order: Vec<&CornerSegment> = segments.iter().collect();
             in_order.sort_by(|a, b| a.apex_pct.total_cmp(&b.apex_pct));
-            for s in in_order {
-                let x = s.apex_pct * track_len;
+            let is_shown = |s: &CornerSegment| shown.is_some_and(|shown| shown.id == s.id);
+            let extent = |s: &CornerSegment| {
                 let half = s.label.chars().count() as f64 * 3.6 * m_per_px;
-                if x - half < free_from {
+                let x = s.apex_pct * track_len;
+                (x, half, [x - half, x + half + 4.0 * m_per_px])
+            };
+            let reserved = shown.map(|s| extent(s).2);
+            for s in in_order {
+                let (x, half, [from, to]) = extent(s);
+                let covers_shown = reserved.is_some_and(|r| from < r[1] && to > r[0]);
+                if x - half < free_from || (covers_shown && !is_shown(s)) {
                     continue;
                 }
                 free_from = x + half + 4.0 * m_per_px;
@@ -664,7 +750,7 @@ pub(super) fn plot_turn_labels(
                         PlotPoint::new(x, 0.5),
                         RichText::new(&s.label).size(11.0),
                     )
-                    .color(INK_MUTED),
+                    .color(if is_shown(s) { INK_COLOR } else { INK_MUTED }),
                 );
             }
         });
