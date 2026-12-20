@@ -14,6 +14,7 @@ Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so o
 ## What's new in 0.18.2
 
 - **My recent laps are the recent ones.** The Garage 61 popup listed the 15 fastest laps of a few tracks in no order, so a short track from last week could hide everything since. It now lists the last 8 combinations of track and car you drove, the latest on top and unfolded. Each has all your clean laps from the period the list covers, the newest first and the fastest marked. Click a track to see its laps.
+- **Garage 61 laps no longer say "No complete lap" at random.** Garage 61 leaves out the first sample after the start/finish line, and the check for whole laps was too strict for that. It turned away about 4 in 10 laps, also as lap A.
 - **Fastest laps can be opened without a recording.** Its rows had no button until a recording was open.
 - **Choose another lap opens what you used last.** The new button in the top bar goes straight to your Garage 61 laps or to the file picker, whichever the last lap came from, also after a restart. The arrow next to it has the other ways. The start screen puts the last used one first.
 

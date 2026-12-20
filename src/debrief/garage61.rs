@@ -196,6 +196,8 @@ struct ApiStatItem {
 
 /// How many car and track combinations "My recent laps" goes back.
 const RECENT_COMBOS: usize = 8;
+/// The most laps Garage 61 sends at once.
+const LAPS_PAGE: usize = 1000;
 
 /// The search for your clean laps of the combinations you drove last, as a `/laps` query.
 /// Garage 61 promises no order for the statistics, so the day decides.
@@ -226,7 +228,7 @@ fn recent_laps_query(stats_json: &str) -> Result<Option<String>, String> {
     };
     // Without `after`, the fastest laps of all time would fill the list.
     Ok(Some(format!(
-        "drivers=me&tracks={}&cars={}&group=none&after={}T00:00:00Z&limit=1000",
+        "drivers=me&tracks={}&cars={}&group=none&after={}T00:00:00Z&limit={LAPS_PAGE}",
         ids(|c| c.track),
         ids(|c| c.car),
         oldest.day
@@ -273,12 +275,23 @@ pub fn list_g61_laps(bearer_token: &str) -> Result<Vec<G61LapSummary>, String> {
     let Some(query) = recent_laps_query(&stats)? else {
         return Ok(Vec::new());
     };
-    let body = g61_get(&format!("https://garage61.net/api/v1/laps?{query}"), token)?
-        .call()
-        .map_err(|e| format!("Failed listing Garage 61 laps: {}", e))?
-        .into_string()
-        .map_err(|e| format!("Failed reading Garage 61 /laps body: {}", e))?;
-    Ok(newest_first(parse_g61_laps_json(&body)?))
+    // The fastest come first, so the newest can be on any page.
+    let mut laps = Vec::new();
+    loop {
+        let offset = laps.len();
+        let url = format!("https://garage61.net/api/v1/laps?{query}&offset={offset}");
+        let body = g61_get(&url, token)?
+            .call()
+            .map_err(|e| format!("Failed listing Garage 61 laps: {}", e))?
+            .into_string()
+            .map_err(|e| format!("Failed reading Garage 61 /laps body: {}", e))?;
+        let page = parse_g61_laps_json(&body)?;
+        let last = page.len() < LAPS_PAGE;
+        laps.extend(page);
+        if last {
+            return Ok(newest_first(laps));
+        }
+    }
 }
 
 /// Fastest lap per driver on one track + car combination, among the laps this token may see

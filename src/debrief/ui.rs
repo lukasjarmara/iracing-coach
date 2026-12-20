@@ -188,6 +188,8 @@ pub struct StintDebriefApp {
     g61_fast_laps: Vec<G61LapSummary>,
     /// The last lap was opened from Garage 61, so the next one is too.
     open_from_g61: bool,
+    /// The way picked for the lap that is loading; it counts once the lap opens.
+    opening_from_g61: Option<bool>,
     open_from_g61_to_save: Option<bool>,
 
     /// Where the coach looks for a lap picked for the overlay (unset: no overlay section).
@@ -254,6 +256,7 @@ impl StintDebriefApp {
             g61_unfolded: None,
             g61_fast_laps: Vec::new(),
             open_from_g61: false,
+            opening_from_g61: None,
             open_from_g61_to_save: None,
             overlay_cache: None,
             overlay_choice: None,
@@ -795,8 +798,12 @@ impl StintDebriefApp {
             if let Some(result) = result {
                 self.loading = false;
                 self.pending_rx = None;
+                let opening = self.opening_from_g61.take();
                 match result {
                     LoadResult::Ok(loaded) => {
+                        if let Some(from_g61) = opening {
+                            self.opened_from_g61(from_g61);
+                        }
                         self.apply_loaded(loaded);
                         self.g61_open = false;
                     }
@@ -1085,7 +1092,7 @@ impl StintDebriefApp {
             .add_filter("Telemetry (.ibt, Garage 61 .csv)", &["ibt", "csv"])
             .pick_file()
         {
-            self.opened_from_g61(false);
+            self.opening_from_g61 = Some(false);
             self.spawn_load_file(path, ctx.clone());
         }
     }
@@ -1426,7 +1433,7 @@ impl StintDebriefApp {
                     let csv = || rfd::FileDialog::new().add_filter("Garage 61 CSV", &["csv"]);
                     if ui.button("Open CSV files…").clicked() {
                         if let Some(paths) = csv().pick_files() {
-                            self.opened_from_g61(true);
+                            self.opening_from_g61 = Some(true);
                             self.spawn_load_g61_csv_files(paths, false, ctx.clone());
                         }
                     }
@@ -1449,7 +1456,7 @@ impl StintDebriefApp {
             self.spawn_list_g61_fast_laps(track_id, car_id, ctx.clone());
         } else if let Some((id, as_lap_a)) = fetch {
             if !as_lap_a {
-                self.opened_from_g61(true);
+                self.opening_from_g61 = Some(true);
             }
             self.spawn_fetch_g61_api(id, as_lap_a, ctx.clone());
         }
