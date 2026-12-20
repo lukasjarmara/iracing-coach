@@ -466,13 +466,14 @@ fn is_old_version(base: &str, name: &str) -> bool {
 
 /// `<base>.update`, `<base>.<pid>.update` or `<base>.<pid>.<seq>.update`.
 fn is_download(base: &str, name: &str) -> bool {
-    name.strip_prefix(base)
+    let Some(rest) = name
+        .strip_prefix(base)
         .and_then(|n| n.strip_suffix(".update"))
-        .is_some_and(|n| {
-            n.is_empty()
-                || n.strip_prefix('.')
-                    .is_some_and(|n| n.split('.').all(is_digits))
-        })
+    else {
+        return false;
+    };
+    let numbers = rest.strip_prefix('.').map(|n| n.split('.'));
+    rest.is_empty() || numbers.is_some_and(|mut n| n.clone().count() <= 2 && n.all(is_digits))
 }
 
 fn is_digits(s: &str) -> bool {
@@ -657,6 +658,7 @@ mod tests {
         let others = [
             "iracing-coach.exe",
             "iracing-coach.exe.manual.old",
+            "iracing-coach.exe.0.19.2.update",
             ".iracing-coach.backup.exe",
             "config.json",
         ];
