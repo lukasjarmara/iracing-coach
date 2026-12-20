@@ -694,12 +694,16 @@ impl StintDebriefApp {
                 };
                 let mut laps = vec![(mine.clone(), fetch_g61_lap_csv(&mine.id, &token)?.1)];
                 // The comparison works without these.
-                let fetch = |l: G61LapSummary| Some((fetch_g61_lap_csv(&l.id, &token).ok()?.1, l));
+                let fetch = |l: G61LapSummary| {
+                    let (id, csv) = fetch_g61_lap_csv(&l.id, &token).ok()?;
+                    g61_session(&id, csv.clone(), None).ok()?;
+                    Some((l, csv))
+                };
                 laps.extend(thread::scope(|s| {
                     let running: Vec<_> =
                         others.into_iter().map(|l| s.spawn(|| fetch(l))).collect();
                     let done = running.into_iter().filter_map(|t| t.join().ok().flatten());
-                    done.map(|(csv, l)| (l, csv)).collect::<Vec<_>>()
+                    done.collect::<Vec<_>>()
                 }));
                 let loaded = compare_session(&mine, laps, &csv, conditions)?;
                 let kept = match (&rival, kept_dir) {
@@ -1819,10 +1823,14 @@ impl StintDebriefApp {
             });
     }
 
+    /// Whether more than one lap of yours counts; one has no median of its own.
+    fn several_laps(&self) -> bool {
+        self.cached_segments.iter().any(|s| s.clean_lap_count > 1)
+    }
+
     fn stint_section(&mut self, ui: &mut egui::Ui, analysis: &DebriefAnalysis) {
         // From your own best lap, whichever lap is A. The theoretical best of one lap is itself.
-        let mut own = analysis.laps.iter().filter(|l| l.lap_number != G61_LAP);
-        let theo = self.cached_theo_best.filter(|_| own.nth(1).is_some());
+        let theo = self.cached_theo_best.filter(|_| self.several_laps());
         if theo.is_none() && analysis.fuel.is_none() {
             return;
         }
@@ -2062,11 +2070,21 @@ impl StintDebriefApp {
         let track_len = analysis.meta.track_length_meters;
         let laps = compared_laps(analysis);
         let b = b.filter(|b| b.lap_number != a.lap_number);
+        let typical = self.several_laps();
         ui.horizontal(|ui| {
             // As high as the buttons beside it, so the panels' first rows line up.
             ui.set_height(ui.spacing().interact_size.y);
-            ui.label(RichText::new("Corner losses").size(15.0).strong())
-                .on_hover_text(format!("Your {laps} laps against lap A"));
+            if typical {
+                ui.label(RichText::new("Corner losses").size(15.0).strong())
+                    .on_hover_text(format!("Your {laps} laps against lap A"));
+            } else {
+                let title = if b.is_some() {
+                    "Corner losses"
+                } else {
+                    "Corners"
+                };
+                ui.label(RichText::new(title).size(15.0).strong());
+            }
         });
 
         // Each corner with what lap B loses there.
@@ -2081,9 +2099,8 @@ impl StintDebriefApp {
                 (seg.clone(), lost)
             })
             .collect();
-        // One lap of yours has no median of its own.
-        let typical = b.is_none() || self.cached_segments.iter().any(|s| s.clean_lap_count > 1);
         let sort_mode = match self.sort_mode {
+            SortMode::LapB | SortMode::Median if b.is_none() && !typical => SortMode::TrackOrder,
             SortMode::LapB if b.is_none() => SortMode::Median,
             SortMode::Median if !typical => SortMode::LapB,
             mode => mode,
