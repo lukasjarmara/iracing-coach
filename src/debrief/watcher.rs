@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -114,7 +114,7 @@ impl IbtFolderWatcher {
 
 /// True while iRacing (or another writer) still holds the `.ibt` open for writing.
 #[cfg(windows)]
-fn is_open_for_write(path: &std::path::Path) -> bool {
+fn is_open_for_write(path: &Path) -> bool {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
     // Allow concurrent readers (Garage 61 uploader, antivirus) and deletes,
@@ -131,29 +131,37 @@ fn is_open_for_write(path: &std::path::Path) -> bool {
 }
 
 #[cfg(not(windows))]
-fn is_open_for_write(_path: &std::path::Path) -> bool {
+fn is_open_for_write(_path: &Path) -> bool {
     false
 }
 
-/// CSV files that appear in Downloads after `start`.
+/// CSV files that browsers download after `start`.
 pub struct NewDownloads {
-    dir: PathBuf,
+    pub dirs: Vec<PathBuf>,
     seen: HashSet<PathBuf>,
 }
 
 impl NewDownloads {
-    pub fn start() -> Option<Self> {
-        Some(Self::in_dir(downloads_dir()?))
+    pub fn start() -> Self {
+        let mut dirs = Vec::from_iter(downloads_dir());
+        let app_data = |name| std::env::var_os(name).map(PathBuf::from);
+        if let (Some(local), Some(roaming)) = (app_data("LOCALAPPDATA"), app_data("APPDATA")) {
+            dirs.extend(browser_download_dirs(&local, &roaming));
+        }
+        Self::in_dirs(dirs)
     }
 
-    fn in_dir(dir: PathBuf) -> Self {
-        let seen = csv_files(&dir).collect();
-        Self { dir, seen }
+    fn in_dirs(mut dirs: Vec<PathBuf>) -> Self {
+        // One folder under two spellings would give its files twice.
+        let mut known = HashSet::new();
+        dirs.retain(|d| d.canonicalize().is_ok_and(|d| known.insert(d)));
+        let seen = dirs.iter().flat_map(|d| csv_files(d)).collect();
+        Self { dirs, seen }
     }
 
     /// A finished download, once. A browser can hold its place with an empty file.
     pub fn take(&mut self) -> Option<PathBuf> {
-        let new = csv_files(&self.dir).find(|p| {
+        let new = self.dirs.iter().flat_map(|d| csv_files(d)).find(|p| {
             !self.seen.contains(p)
                 && std::fs::metadata(p).is_ok_and(|m| m.len() > 0)
                 && !is_open_for_write(p)
@@ -163,7 +171,51 @@ impl NewDownloads {
     }
 }
 
-fn csv_files(dir: &std::path::Path) -> impl Iterator<Item = PathBuf> {
+/// The folders set in the browsers for downloads, which need not be the one of Windows.
+fn browser_download_dirs(local: &Path, roaming: &Path) -> Vec<PathBuf> {
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct Preferences {
+        download: Download,
+        savefile: Download,
+    }
+    #[derive(Default, serde::Deserialize)]
+    #[serde(default)]
+    struct Download {
+        default_directory: Option<PathBuf>,
+        prompt_for_download: bool,
+    }
+    let in_profiles = |profiles: PathBuf, file: &'static str| {
+        let profiles = std::fs::read_dir(profiles).into_iter().flatten().flatten();
+        profiles.filter_map(move |p| std::fs::read_to_string(p.path().join(file)).ok())
+    };
+
+    let mut dirs = Vec::new();
+    for browser in [
+        "Google/Chrome",
+        "Microsoft/Edge",
+        "BraveSoftware/Brave-Browser",
+    ] {
+        for text in in_profiles(local.join(browser).join("User Data"), "Preferences") {
+            let Ok(p) = serde_json::from_str::<Preferences>(&text) else {
+                continue;
+            };
+            // Asked where to save, people mostly keep the last folder.
+            let last = p.savefile.default_directory;
+            dirs.extend(last.filter(|_| p.download.prompt_for_download));
+            dirs.extend(p.download.default_directory);
+        }
+    }
+    for text in in_profiles(roaming.join("Mozilla/Firefox/Profiles"), "prefs.js") {
+        dirs.extend(text.lines().filter_map(|line| {
+            let dir = line.strip_prefix(r#"user_pref("browser.download.dir", "#)?;
+            serde_json::from_str::<PathBuf>(dir.strip_suffix(");")?).ok()
+        }));
+    }
+    dirs
+}
+
+fn csv_files(dir: &Path) -> impl Iterator<Item = PathBuf> {
     let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
     files
         .map(|e| e.path())
@@ -218,13 +270,37 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let file = |name: &str| dir.path().join(name);
         std::fs::write(file("old.csv"), "x").unwrap();
-        let mut downloads = NewDownloads::in_dir(dir.path().to_path_buf());
+        let twice = vec![dir.path().to_path_buf(), dir.path().join(".")];
+        let mut downloads = NewDownloads::in_dirs(twice);
         std::fs::write(file("lap.csv"), "").unwrap();
         std::fs::write(file("lap.csv.part"), "x").unwrap();
         assert_eq!(downloads.take(), None);
         std::fs::rename(file("lap.csv.part"), file("lap.csv")).unwrap();
         assert_eq!(downloads.take(), Some(file("lap.csv")));
         assert_eq!(downloads.take(), None);
+    }
+
+    #[test]
+    fn reads_where_browsers_save_downloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |path: &str, text: &str| {
+            let path = dir.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        file("Google/Chrome/User Data/Local State", "{}");
+        file("Google/Chrome/User Data/Default/Preferences", "{}");
+        file(
+            "Google/Chrome/User Data/Profile 3/Preferences",
+            r#"{"download":{"default_directory":"F:\\Downloads"},
+                "savefile":{"default_directory":"D:\\Pictures"}}"#,
+        );
+        file(
+            "Mozilla/Firefox/Profiles/x.default/prefs.js",
+            "user_pref(\"browser.download.dir\", \"G:\\\\Laps\");\r\n",
+        );
+        let found = browser_download_dirs(dir.path(), dir.path());
+        assert_eq!(found, [r"F:\Downloads", r"G:\Laps"].map(PathBuf::from));
     }
 
     #[test]

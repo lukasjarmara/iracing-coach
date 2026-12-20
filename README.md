@@ -11,6 +11,12 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.19.1
+
+- **Downloaded laps are found where your browser saves them.** The app only looked in the Windows Downloads folder, so a lap saved anywhere else never opened. It now also uses the download folders set in Chrome, Edge, Brave and Firefox, and **Fastest laps** shows where it is waiting.
+- **Compare looks at your session, not at one lap.** It also loads up to nine other clean laps of the same session, so the median loss, the laps slower, how much your laps vary and the lap times say something. With only one lap, the columns and charts that need more are left out.
+- **Kept laps show the driver's name** instead of the whole file name.
+
 ## What's new in 0.19.0
 
 - **Compare your fastest lap with another driver's.** **Fastest laps** next to each track now ranks your lap among your teammates', and **Compare** opens one of theirs against yours. For anyone else's lap, **Open Garage 61** goes straight to the laps of that track and car. Download the CSV of the one you want while the list is open: the app finds it in Downloads, comes to the front with it against yours and keeps it in the list for that car and track. **Choose a CSV…** takes a file you already have. No recording has to be open. Garage 61 gives apps no laps of drivers outside your teams unless it approves the app for that.
