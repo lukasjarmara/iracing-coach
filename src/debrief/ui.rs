@@ -1801,7 +1801,9 @@ impl StintDebriefApp {
         let [from, to] = self.zoomed;
         let apex = |s: &CornerSegment| s.apex_pct * track_len;
         let in_view = all.clone().filter(|s| (from..=to).contains(&apex(s)));
+        // Of equal ones `max_by` takes the last, and a lap on its own loses nothing anywhere.
         in_view
+            .rev()
             .max_by(|a, b| a.median_loss_sec.total_cmp(&b.median_loss_sec))
             .or_else(|| {
                 let away = |s: &CornerSegment| (apex(s) - (from + to) / 2.0).abs();
