@@ -11,6 +11,16 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.19.0
+
+- **Compare your fastest lap with another driver's.** **Fastest laps** next to each track now ranks your lap among your teammates', and **Compare** opens one of theirs against yours. For anyone else's lap, **Open Garage 61** goes straight to the laps of that track and car. Download the CSV of the one you want while the list is open: the app finds it in Downloads, comes to the front with it against yours and keeps it in the list for that car and track. **Choose a CSV…** takes a file you already have. No recording has to be open. Garage 61 gives apps no laps of drivers outside your teams unless it approves the app for that.
+- **Your laps are split into sessions.** Practice, qualifying and race each have their own heading, the latest session first.
+- **Your fastest lap stands out.** Its time is next to the track, and the lap itself is highlighted at the top when you open the track. The list starts with all tracks folded.
+- **You can tell the pedals of two laps apart.** Throttle and brake are separate charts now, with lap A in blue and lap B in orange like everywhere else, and a yellow glow where ABS was on. With **Split pedals** off they share a chart, where lap A is now only shaded.
+- **Use as lap A** only shows for laps from the track that is open.
+- **Lap times of Garage 61 laps are exact.** They were estimated from the speed and could be a tenth off.
+- **A Garage 61 lap shows its track and car** in the top bar instead of a long ID.
+
 ## What's new in 0.18.2
 
 - **My recent laps are the recent ones.** The Garage 61 popup listed the 15 fastest laps of a few tracks in no order, so a short track from last week could hide everything since. It now lists the last 8 combinations of track and car you drove, the latest on top and unfolded. Each has all your clean laps from the period the list covers, the newest first and the fastest marked. Click a track to see its laps.

@@ -501,6 +501,7 @@ impl eframe::App for MainApp {
         // Minimized: keep the window idle (playback would repaint every frame).
         if ctx.input(|i| i.viewport().minimized) == Some(true) {
             self.debrief.pause_playback();
+            self.debrief.poll_download(ctx);
             return;
         }
         self.debrief
