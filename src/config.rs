@@ -67,6 +67,8 @@ pub struct Config {
     /// Optional local Garage 61 CSV used instead of downloading.
     pub reference_csv: Option<String>,
     pub cache_dir: String,
+    /// The last lap opened in the debrief was picked from Garage 61, not from a file.
+    pub open_from_garage61: bool,
     pub sample_hz: f64,
     pub overlay: OverlayConfig,
 }
@@ -89,6 +91,7 @@ impl Default for Config {
             g61_max_age: Some(-1),
             reference_csv: None,
             cache_dir: "cache".to_string(),
+            open_from_garage61: false,
             sample_hz: crate::telemetry::DEFAULT_HZ,
             overlay: OverlayConfig::default(),
         }

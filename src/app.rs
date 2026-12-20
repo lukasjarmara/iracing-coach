@@ -292,6 +292,7 @@ impl MainApp {
 fn apply_settings(debrief: &mut StintDebriefApp, config: &Path) {
     let cfg = Config::load_file(config).ok().flatten().unwrap_or_default();
     debrief.set_settings_token(&cfg.garage61_token);
+    debrief.set_open_from_g61(cfg.open_from_garage61);
     // The coach runs from the exe's folder, so its relative cache dir starts there.
     let base = config.parent().unwrap_or(Path::new("."));
     debrief.set_overlay_cache(base.join(cfg.cache_dir));
@@ -301,6 +302,17 @@ fn apply_settings(debrief: &mut StintDebriefApp, config: &Path) {
 fn save_token(config: &Path, token: &str) -> anyhow::Result<()> {
     Config::edit_file(config, true, |fields| {
         fields.insert("garage61_token".into(), token.into());
+        Ok(())
+    })
+}
+
+/// Without a settings file this is only kept until the app closes: creating one would skip setup.
+fn save_open_from_g61(config: &Path, from_g61: bool) -> anyhow::Result<()> {
+    if !config.exists() {
+        return Ok(());
+    }
+    Config::edit_file(config, false, |fields| {
+        fields.insert("open_from_garage61".into(), from_g61.into());
         Ok(())
     })
 }
@@ -501,6 +513,11 @@ impl eframe::App for MainApp {
                     .show_error(format!("Could not save the Garage 61 token: {e:#}")),
             }
         }
+        if let Some(from_g61) = self.debrief.take_open_from_g61_to_save() {
+            if let Err(e) = save_open_from_g61(shell.coach.config_path(), from_g61) {
+                eprintln!("[config] {e:#}");
+            }
+        }
         if self.debrief.take_overlay_changed() && shell.coach.state() == CoachState::Running {
             shell.coach.restart();
         }
@@ -523,6 +540,20 @@ mod tests {
             size: 1,
             sha256: String::new(),
         }
+    }
+
+    #[test]
+    fn the_last_way_to_open_a_lap_is_kept_without_skipping_setup() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config.json");
+        save_open_from_g61(&config, true).unwrap();
+        assert!(!config.exists());
+
+        std::fs::write(&config, r#"{"garage61_token":"t"}"#).unwrap();
+        save_open_from_g61(&config, true).unwrap();
+        let saved = Config::load_file(&config).unwrap().unwrap();
+        assert!(saved.open_from_garage61);
+        assert_eq!(saved.garage61_token, "t");
     }
 
     fn status(state: UpdateState) -> UpdateStatus {

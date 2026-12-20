@@ -182,64 +182,103 @@ struct ApiStatsResponse {
     driving_statistics: Vec<ApiStatItem>,
 }
 
+/// One car, track and day of driving.
 #[derive(Deserialize)]
 struct ApiStatItem {
+    /// `2026-12-19`
+    #[serde(default)]
+    day: String,
     track: i64,
-    #[serde(rename = "lapsDriven", default)]
-    laps_driven: i64,
+    car: i64,
+    #[serde(rename = "cleanLapsDriven", default)]
+    clean_laps: i64,
 }
 
-/// Fetches the authenticated driver's most recent laps with telemetry from Garage 61.
-/// Automatically discovers the most recently driven track from `/api/v1/me/statistics`.
-pub fn list_g61_laps(bearer_token: &str, limit: usize) -> Result<Vec<G61LapSummary>, String> {
+/// How many car and track combinations "My recent laps" goes back.
+const RECENT_COMBOS: usize = 8;
+
+/// The search for your clean laps of the combinations you drove last, as a `/laps` query.
+/// Garage 61 promises no order for the statistics, so the day decides.
+fn recent_laps_query(stats_json: &str) -> Result<Option<String>, String> {
+    let stats: ApiStatsResponse = serde_json::from_str(stats_json)
+        .map_err(|e| format!("Invalid Garage 61 statistics JSON: {}", e))?;
+    let mut driven = stats.driving_statistics;
+    driven.retain(|s| s.clean_laps > 0);
+    driven.sort_by(|a, b| b.day.cmp(&a.day));
+    let mut combos: Vec<&ApiStatItem> = Vec::new();
+    for s in &driven {
+        if !combos.iter().any(|c| (c.track, c.car) == (s.track, s.car)) {
+            combos.push(s);
+        }
+    }
+    combos.truncate(RECENT_COMBOS);
+    let Some(oldest) = combos.last() else {
+        return Ok(None);
+    };
+    let ids = |id: fn(&ApiStatItem) -> i64| {
+        let mut ids: Vec<i64> = combos.iter().map(|c| id(c)).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    // Without `after`, the fastest laps of all time would fill the list.
+    Ok(Some(format!(
+        "drivers=me&tracks={}&cars={}&group=none&after={}T00:00:00Z&limit=1000",
+        ids(|c| c.track),
+        ids(|c| c.car),
+        oldest.day
+    )))
+}
+
+/// Groups laps by track and car: the group driven last comes first, and so does the last lap
+/// in each group.
+fn newest_first(mut laps: Vec<G61LapSummary>) -> Vec<G61LapSummary> {
+    let combo = |l: &G61LapSummary| (l.track_id, l.car_id);
+    let mut last_driven: HashMap<(i64, i64), String> = HashMap::new();
+    for l in &laps {
+        let last = last_driven.entry(combo(l)).or_default();
+        if l.start_time > *last {
+            last.clone_from(&l.start_time);
+        }
+    }
+    laps.sort_by(|a, b| {
+        (&last_driven[&combo(b)], combo(b), &b.start_time).cmp(&(
+            &last_driven[&combo(a)],
+            combo(a),
+            &a.start_time,
+        ))
+    });
+    laps
+}
+
+/// Your clean laps of the cars and tracks you drove last, see `newest_first`.
+pub fn list_g61_laps(bearer_token: &str) -> Result<Vec<G61LapSummary>, String> {
     let token = bearer_token.trim();
     if token.is_empty() {
         return Err("Garage 61 token is required.".to_string());
     }
 
-    // 1. Discover recently driven track(s) because /api/v1/laps requires `tracks`
-    let stats_resp = g61_get("https://garage61.net/api/v1/me/statistics?limit=10", token)?
+    // `/laps` needs to know the tracks.
+    let stats = g61_get("https://garage61.net/api/v1/me/statistics", token)?
         .call()
         .map_err(|e| match e {
             ureq::Error::Status(401, _) | ureq::Error::Status(403, _) => TOKEN_REJECTED.to_string(),
             other => format!("Failed fetching Garage 61 statistics: {}", other),
-        })?;
-    let stats_body = stats_resp
+        })?
         .into_string()
         .map_err(|e| format!("Failed reading Garage 61 statistics: {}", e))?;
-    let stats: ApiStatsResponse = serde_json::from_str(&stats_body)
-        .map_err(|e| format!("Invalid Garage 61 statistics JSON: {}", e))?;
-
-    let mut track_ids: Vec<i64> = Vec::new();
-    for item in stats.driving_statistics {
-        if item.laps_driven > 0 && !track_ids.contains(&item.track) {
-            track_ids.push(item.track);
-            if track_ids.len() >= 3 {
-                break;
-            }
-        }
-    }
-    if track_ids.is_empty() {
+    let Some(query) = recent_laps_query(&stats)? else {
         return Ok(Vec::new());
-    }
-    let tracks_param = track_ids
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join(",");
-
-    let url = format!(
-        "https://garage61.net/api/v1/laps?drivers=me&tracks={}&group=none&limit={}",
-        tracks_param,
-        limit.clamp(1, 50)
-    );
-    let resp = g61_get(&url, token)?
+    };
+    let body = g61_get(&format!("https://garage61.net/api/v1/laps?{query}"), token)?
         .call()
-        .map_err(|e| format!("Failed listing Garage 61 laps: {}", e))?;
-    let body = resp
+        .map_err(|e| format!("Failed listing Garage 61 laps: {}", e))?
         .into_string()
         .map_err(|e| format!("Failed reading Garage 61 /laps body: {}", e))?;
-    parse_g61_laps_json(&body)
+    Ok(newest_first(parse_g61_laps_json(&body)?))
 }
 
 /// Fastest lap per driver on one track + car combination, among the laps this token may see
@@ -1143,6 +1182,44 @@ pub fn lap_to_g61_csv(lap: &ResampledLap) -> String {
 mod tests {
     use super::*;
     use std::io::{Read, Write};
+
+    #[test]
+    fn recent_laps_are_the_last_driven_not_the_fastest() {
+        // Garage 61 sends the days in no particular order.
+        let stats = r#"{"drivingStatistics":[
+            {"day":"2026-12-14","track":451,"car":147,"lapsDriven":20,"cleanLapsDriven":12},
+            {"day":"2026-12-19","track":7,"car":3,"lapsDriven":34,"cleanLapsDriven":28},
+            {"day":"2026-12-18","track":9,"car":3,"lapsDriven":4,"cleanLapsDriven":0},
+            {"day":"2026-12-17","track":7,"car":3,"lapsDriven":5,"cleanLapsDriven":5}]}"#;
+        assert_eq!(
+            recent_laps_query(stats).unwrap().unwrap(),
+            "drivers=me&tracks=7,451&cars=3,147&group=none&after=2026-12-14T00:00:00Z&limit=1000"
+        );
+        assert_eq!(
+            recent_laps_query(r#"{"drivingStatistics":[]}"#).unwrap(),
+            None
+        );
+
+        // And the laps fastest first.
+        let lap = |id: &str, time: f64, track: i64, start: &str| {
+            format!(
+                r#"{{"id":"{id}","lapTime":{time},"startTime":"{start}","clean":true,
+                    "car":{{"id":3,"name":"FIA F4"}},"track":{{"id":{track},"name":"T","variant":""}}}}"#
+            )
+        };
+        let json = format!(
+            r#"{{"items":[{}]}}"#,
+            [
+                lap("cadwell", 42.3, 451, "2026-12-14T20:00:00Z"),
+                lap("best", 60.2, 7, "2026-12-19T18:10:00Z"),
+                lap("last", 61.0, 7, "2026-12-19T18:40:00Z"),
+            ]
+            .join(",")
+        );
+        let laps = newest_first(parse_g61_laps_json(&json).unwrap());
+        let ids: Vec<&str> = laps.iter().map(|l| l.id.as_str()).collect();
+        assert_eq!(ids, ["last", "best", "cadwell"]);
+    }
 
     #[test]
     fn a_token_is_accepted_only_when_garage61_says_so() {
