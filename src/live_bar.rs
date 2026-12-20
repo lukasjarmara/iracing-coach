@@ -186,9 +186,8 @@ impl LiveBar {
                             ui.add(
                                 egui::Label::new(RichText::new(place).color(INK_COLOR).strong())
                                     .truncate(),
-                            )
-                        })
-                        .inner;
+                            );
+                        });
                         ui.add_space(12.0);
                         let text = if let Some(e) = &self.error {
                             RichText::new(e).color(theme::BRAKE_RED)
