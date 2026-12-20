@@ -860,6 +860,13 @@ impl StintDebriefApp {
         self.replace_segments(segs);
     }
 
+    /// Keeps looking for the Garage 61 lap being downloaded while the window is minimized.
+    pub fn poll_download(&mut self, ctx: &egui::Context) {
+        if self.g61_open && self.g61_mine.is_some() {
+            self.poll_background(ctx);
+        }
+    }
+
     fn poll_background(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.pending_rx {
             // A damaged file can panic the loader; that must not leave it loading forever.
