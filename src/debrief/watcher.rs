@@ -143,11 +143,18 @@ pub struct NewDownloads {
 
 impl NewDownloads {
     pub fn start() -> Self {
-        let mut dirs = Vec::from_iter(downloads_dir());
+        let downloads = downloads_dir().unwrap_or_default();
         let app_data = |name| std::env::var_os(name).map(PathBuf::from);
-        if let (Some(local), Some(roaming)) = (app_data("LOCALAPPDATA"), app_data("APPDATA")) {
-            dirs.extend(browser_download_dirs(&local, &roaming));
-        }
+        let dirs = match (
+            default_browser(),
+            app_data("LOCALAPPDATA"),
+            app_data("APPDATA"),
+        ) {
+            (Some(browser), Some(local), Some(roaming)) => {
+                browser_download_dirs(&browser, &local, &roaming, &downloads)
+            }
+            _ => vec![downloads],
+        };
         Self::in_dirs(dirs)
     }
 
@@ -171,8 +178,32 @@ impl NewDownloads {
     }
 }
 
-/// The folders set in the browsers for downloads, which need not be the one of Windows.
-fn browser_download_dirs(local: &Path, roaming: &Path) -> Vec<PathBuf> {
+/// Where the browser Windows calls `prog_id` saves downloads, for each of its profiles:
+/// the folder set in it, or the `downloads` of Windows.
+fn browser_download_dirs(
+    prog_id: &str,
+    local: &Path,
+    roaming: &Path,
+    downloads: &Path,
+) -> Vec<PathBuf> {
+    let chromium = [
+        ("ChromeHTML", "Google/Chrome"),
+        ("MSEdgeHTM", "Microsoft/Edge"),
+        ("BraveHTML", "BraveSoftware/Brave-Browser"),
+    ];
+    let mut dirs = Vec::new();
+    if let Some((_, folder)) = chromium.iter().find(|(id, _)| prog_id.starts_with(id)) {
+        dirs = chromium_dirs(&local.join(folder).join("User Data"), downloads);
+    } else if prog_id.starts_with("Firefox") {
+        dirs = firefox_dirs(&roaming.join("Mozilla/Firefox/Profiles"), downloads);
+    }
+    if dirs.is_empty() {
+        dirs.push(downloads.to_path_buf());
+    }
+    dirs
+}
+
+fn chromium_dirs(user_data: &Path, downloads: &Path) -> Vec<PathBuf> {
     #[derive(Default, serde::Deserialize)]
     #[serde(default)]
     struct Preferences {
@@ -185,34 +216,68 @@ fn browser_download_dirs(local: &Path, roaming: &Path) -> Vec<PathBuf> {
         default_directory: Option<PathBuf>,
         prompt_for_download: bool,
     }
-    let in_profiles = |profiles: PathBuf, file: &'static str| {
-        let profiles = std::fs::read_dir(profiles).into_iter().flatten().flatten();
-        profiles.filter_map(move |p| std::fs::read_to_string(p.path().join(file)).ok())
-    };
+    let read = |path: PathBuf| std::fs::read_to_string(path).unwrap_or_default();
+    let state: serde_json::Value =
+        serde_json::from_str(&read(user_data.join("Local State"))).unwrap_or_default();
+    let profiles = state["profile"]["info_cache"].as_object();
 
     let mut dirs = Vec::new();
-    for browser in [
-        "Google/Chrome",
-        "Microsoft/Edge",
-        "BraveSoftware/Brave-Browser",
-    ] {
-        for text in in_profiles(local.join(browser).join("User Data"), "Preferences") {
-            let Ok(p) = serde_json::from_str::<Preferences>(&text) else {
-                continue;
-            };
-            // Asked where to save, people mostly keep the last folder.
-            let last = p.savefile.default_directory;
-            dirs.extend(last.filter(|_| p.download.prompt_for_download));
-            dirs.extend(p.download.default_directory);
-        }
-    }
-    for text in in_profiles(roaming.join("Mozilla/Firefox/Profiles"), "prefs.js") {
-        dirs.extend(text.lines().filter_map(|line| {
-            let dir = line.strip_prefix(r#"user_pref("browser.download.dir", "#)?;
-            serde_json::from_str::<PathBuf>(dir.strip_suffix(");")?).ok()
-        }));
+    for profile in profiles.into_iter().flat_map(|p| p.keys()) {
+        let text = read(user_data.join(profile).join("Preferences"));
+        let p: Preferences = serde_json::from_str(&text).unwrap_or_default();
+        // Asked where to save, people mostly keep the last folder.
+        let last = p.savefile.default_directory;
+        dirs.extend(last.filter(|_| p.download.prompt_for_download));
+        let set = p.download.default_directory;
+        dirs.push(set.unwrap_or_else(|| downloads.to_path_buf()));
     }
     dirs
+}
+
+fn firefox_dirs(profiles: &Path, downloads: &Path) -> Vec<PathBuf> {
+    let profiles = std::fs::read_dir(profiles).into_iter().flatten().flatten();
+    let prefs = profiles.filter_map(|p| std::fs::read_to_string(p.path().join("prefs.js")).ok());
+    prefs
+        .map(|text| {
+            let pref = |name: &str| {
+                let start = format!("user_pref(\"{name}\", ");
+                text.lines()
+                    .find_map(|l| l.strip_prefix(&start)?.strip_suffix(");"))
+            };
+            // 2 is a folder of the user's choice.
+            pref("browser.download.folderList")
+                .filter(|&list| list == "2")
+                .and_then(|_| serde_json::from_str(pref("browser.download.dir")?).ok())
+                .unwrap_or_else(|| downloads.to_path_buf())
+        })
+        .collect()
+}
+
+/// The name Windows has for the browser that opens links, such as `ChromeHTML`.
+#[cfg(windows)]
+fn default_browser() -> Option<String> {
+    use windows_sys::Win32::UI::Shell::{AssocQueryStringW, ASSOCF_IS_PROTOCOL, ASSOCSTR_PROGID};
+    let https: Vec<u16> = "https\0".encode_utf16().collect();
+    let mut name = [0u16; 256];
+    let mut len = name.len() as u32;
+    // SAFETY: `https` is NUL-terminated and `len` is the size of `name`.
+    let result = unsafe {
+        AssocQueryStringW(
+            ASSOCF_IS_PROTOCOL,
+            ASSOCSTR_PROGID,
+            https.as_ptr(),
+            std::ptr::null(),
+            name.as_mut_ptr(),
+            &mut len,
+        )
+    };
+    let end = name.iter().position(|&c| c == 0)?;
+    (result == 0).then(|| String::from_utf16_lossy(&name[..end]))
+}
+
+#[cfg(not(windows))]
+fn default_browser() -> Option<String> {
+    None
 }
 
 fn csv_files(dir: &Path) -> impl Iterator<Item = PathBuf> {
@@ -223,7 +288,7 @@ fn csv_files(dir: &Path) -> impl Iterator<Item = PathBuf> {
 }
 
 #[cfg(windows)]
-fn documents_dir() -> Option<PathBuf> {
+pub(crate) fn documents_dir() -> Option<PathBuf> {
     known_folder(&windows_sys::Win32::UI::Shell::FOLDERID_Documents)
 }
 
@@ -252,7 +317,7 @@ fn known_folder(id: &windows_sys::core::GUID) -> Option<PathBuf> {
 }
 
 #[cfg(not(windows))]
-fn documents_dir() -> Option<PathBuf> {
+pub(crate) fn documents_dir() -> Option<PathBuf> {
     Some(PathBuf::from(std::env::var_os("HOME")?).join("Documents"))
 }
 
@@ -281,26 +346,41 @@ mod tests {
     }
 
     #[test]
-    fn reads_where_browsers_save_downloads() {
+    fn reads_where_the_default_browser_saves_downloads() {
         let dir = tempfile::tempdir().unwrap();
         let file = |path: &str, text: &str| {
             let path = dir.path().join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         };
-        file("Google/Chrome/User Data/Local State", "{}");
-        file("Google/Chrome/User Data/Default/Preferences", "{}");
-        file(
-            "Google/Chrome/User Data/Profile 3/Preferences",
+        let chrome =
+            |path: &str, text: &str| file(&format!("Google/Chrome/User Data/{path}"), text);
+        chrome("System Profile/Preferences", "{}");
+        chrome(
+            "Local State",
+            r#"{"profile":{"info_cache":{"Default":{},"Profile 3":{}}}}"#,
+        );
+        chrome(
+            "Default/Preferences",
             r#"{"download":{"default_directory":"F:\\Downloads"},
                 "savefile":{"default_directory":"D:\\Pictures"}}"#,
         );
+        chrome("Profile 3/Preferences", "{}");
         file(
             "Mozilla/Firefox/Profiles/x.default/prefs.js",
-            "user_pref(\"browser.download.dir\", \"G:\\\\Laps\");\r\n",
+            "user_pref(\"browser.download.dir\", \"G:\\\\Laps\");\r\n\
+             user_pref(\"browser.download.folderList\", 2);\r\n",
         );
-        let found = browser_download_dirs(dir.path(), dir.path());
-        assert_eq!(found, [r"F:\Downloads", r"G:\Laps"].map(PathBuf::from));
+        let dirs = |browser| {
+            browser_download_dirs(browser, dir.path(), dir.path(), Path::new("Downloads"))
+        };
+        assert_eq!(
+            dirs("ChromeHTML"),
+            [r"F:\Downloads", "Downloads"].map(PathBuf::from)
+        );
+        assert_eq!(dirs("FirefoxURL-308046B0AF4A39CB"), [Path::new(r"G:\Laps")]);
+        assert_eq!(dirs("MSEdgeHTM"), [Path::new("Downloads")]);
+        assert_eq!(dirs("OperaStable"), [Path::new("Downloads")]);
     }
 
     #[test]

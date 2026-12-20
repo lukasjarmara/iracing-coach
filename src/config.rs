@@ -4,7 +4,7 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -114,6 +114,22 @@ impl Config {
             .with_context(|| format!("parsing {}", path.display()))
     }
 
+    /// The file as it is, with keys this version does not know.
+    pub(crate) fn read_fields(path: &Path) -> Result<Option<Map<String, Value>>> {
+        Self::read_file(path)?
+            .map(|text| serde_json::from_str(without_bom(&text)))
+            .transpose()
+            .with_context(|| format!("parsing {}", path.display()))
+    }
+
+    /// `cache_dir`, which is relative to the folder of the settings file at `config`.
+    pub fn cache_dir_from(&self, config: &Path) -> PathBuf {
+        config
+            .parent()
+            .unwrap_or(Path::new(""))
+            .join(&self.cache_dir)
+    }
+
     fn read_file(path: &Path) -> Result<Option<String>> {
         match std::fs::read_to_string(path) {
             Ok(text) => Ok(Some(text)),
@@ -167,7 +183,7 @@ impl Config {
         Self::write_file(self, path, false)
     }
 
-    fn write_file(value: &impl Serialize, path: &Path, replace: bool) -> Result<()> {
+    pub(crate) fn write_file(value: &impl Serialize, path: &Path, replace: bool) -> Result<()> {
         let directory = path
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())

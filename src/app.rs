@@ -3,6 +3,7 @@
 
 use crate::config::Config;
 use crate::debrief::ui::StintDebriefApp;
+use crate::storage;
 use crate::supervisor::{CoachState, Supervisor};
 use crate::theme::{self, BRAKE_RED, GAIN_GREEN, INK_MUTED};
 use crate::update::{self, Release};
@@ -234,7 +235,7 @@ impl Updater {
 pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
     let exe = std::env::current_exe()?;
     update::cleanup_stale_updates(&exe);
-    let config = exe.with_file_name("config.json");
+    let config = storage::config_path(&exe);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1360.0, 860.0])
@@ -293,9 +294,7 @@ fn apply_settings(debrief: &mut StintDebriefApp, config: &Path) {
     let cfg = Config::load_file(config).ok().flatten().unwrap_or_default();
     debrief.set_settings_token(&cfg.garage61_token);
     debrief.set_open_from_g61(cfg.open_from_garage61);
-    // The coach runs from the exe's folder, so its relative cache dir starts there.
-    let base = config.parent().unwrap_or(Path::new("."));
-    debrief.set_overlay_cache(base.join(cfg.cache_dir));
+    debrief.set_overlay_cache(cfg.cache_dir_from(config));
     debrief.set_overlay_csv(cfg.reference_csv.as_deref());
 }
 
