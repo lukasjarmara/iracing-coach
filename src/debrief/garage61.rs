@@ -784,13 +784,22 @@ pub fn analyze_g61_csv_laps(
     laps_in: &[(String, String)],
     track_length_meters: f64,
 ) -> Result<DebriefAnalysis, String> {
+    let numbered: Vec<(i32, &str)> = (1..).zip(laps_in.iter().map(|l| l.1.as_str())).collect();
+    let mut analysis = analyze_g61_stint(&numbered, track_length_meters)?;
+    if let [(label, _)] = laps_in {
+        analysis.meta.track_name = format!("Garage 61 — {label}");
+    }
+    Ok(analysis)
+}
+
+/// Builds a `DebriefAnalysis` from the CSVs of one session's laps, by ascending lap number.
+pub fn analyze_g61_stint(
+    laps_in: &[(i32, &str)],
+    track_length_meters: f64,
+) -> Result<DebriefAnalysis, String> {
     let mut parsed_laps = Vec::with_capacity(laps_in.len());
-    for (idx, (_label, csv)) in laps_in.iter().enumerate() {
-        parsed_laps.push(parse_single_g61_csv(
-            csv,
-            (idx + 1) as i32,
-            track_length_meters,
-        )?);
+    for (number, csv) in laps_in {
+        parsed_laps.push(parse_single_g61_csv(csv, *number, track_length_meters)?);
     }
 
     let total_samples: usize = parsed_laps.iter().map(|l| l.sample_count).sum();
@@ -870,11 +879,7 @@ pub fn analyze_g61_csv_laps(
         time_cursor += pl.lap_time_sec + 1.0;
     }
 
-    let track_name = if laps_in.len() == 1 {
-        format!("Garage 61 — {}", laps_in[0].0)
-    } else {
-        format!("Garage 61 ({} imported laps)", laps_in.len())
-    };
+    let track_name = format!("Garage 61 ({} imported laps)", laps_in.len());
 
     let missing_optional = parsed_laps
         .first()

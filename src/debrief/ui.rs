@@ -6,9 +6,9 @@ use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke, Vec2};
 
 use crate::debrief::charts::{self, plot_turn_labels, Charts, DRAG_ZOOM_REQ, Y};
 use crate::debrief::garage61::{
-    analyze_g61_csv_laps, check_g61_token, fetch_g61_lap_csv, lap_is_from_car, list_g61_fast_laps,
-    list_g61_laps, overlay_g61_reference_lap, parse_g61_csv_files, G61LapSummary, G61_TOKEN_PAGE,
-    TOKEN_REJECTED,
+    analyze_g61_csv_laps, analyze_g61_stint, check_g61_token, fetch_g61_lap_csv, lap_is_from_car,
+    list_g61_fast_laps, list_g61_laps, overlay_g61_reference_lap, parse_g61_csv_files,
+    G61LapSummary, G61_TOKEN_PAGE, TOKEN_REJECTED,
 };
 use crate::debrief::ibt::analyzer::{
     analyze_ibt, analyze_sessions, comparable_laps, compare_corner, compute_segments_and_envelope,
@@ -675,6 +675,7 @@ impl StintDebriefApp {
     fn spawn_compare_g61(&mut self, mine: G61LapSummary, rival: Rival, ctx: egui::Context) {
         let token = self.g61_token.clone();
         let kept_dir = self.kept_dir(&mine);
+        let others = session_laps(&mine, &self.g61_laps);
         self.opening_from_g61 = Some(true);
         self.loading = true;
         self.error = None;
@@ -691,8 +692,16 @@ impl StintDebriefApp {
                         (csv, (None, None))
                     }
                 };
-                let (id, my_csv) = fetch_g61_lap_csv(&mine.id, &token)?;
-                let loaded = compare_session(&mine, &id, my_csv, &csv, conditions)?;
+                let mut laps = vec![(mine.clone(), fetch_g61_lap_csv(&mine.id, &token)?.1)];
+                // The comparison works without these.
+                let fetch = |l: G61LapSummary| Some((fetch_g61_lap_csv(&l.id, &token).ok()?.1, l));
+                laps.extend(thread::scope(|s| {
+                    let running: Vec<_> =
+                        others.into_iter().map(|l| s.spawn(|| fetch(l))).collect();
+                    let done = running.into_iter().filter_map(|t| t.join().ok().flatten());
+                    done.map(|(csv, l)| (l, csv)).collect::<Vec<_>>()
+                }));
+                let loaded = compare_session(&mine, laps, &csv, conditions)?;
                 let kept = match (&rival, kept_dir) {
                     (Rival::Csv(path), Some(dir)) => keep_lap(&dir, path, &csv),
                     _ => Ok(()),
@@ -2066,10 +2075,14 @@ impl StintDebriefApp {
                 (seg.clone(), lost)
             })
             .collect();
-        if b.is_none() && self.sort_mode == SortMode::LapB {
-            self.sort_mode = SortMode::Median;
-        }
-        match self.sort_mode {
+        // One lap of yours has no median of its own.
+        let typical = b.is_none() || self.cached_segments.iter().any(|s| s.clean_lap_count > 1);
+        let sort_mode = match self.sort_mode {
+            SortMode::LapB if b.is_none() => SortMode::Median,
+            SortMode::Median if !typical => SortMode::LapB,
+            mode => mode,
+        };
+        match sort_mode {
             SortMode::TrackOrder => sorted.sort_by_key(|(s, _)| s.index),
             SortMode::Median => {
                 sorted.sort_by(|(a, _), (b, _)| b.median_loss_sec.total_cmp(&a.median_loss_sec))
@@ -2080,12 +2093,20 @@ impl StintDebriefApp {
         let w = ui.available_width();
         let cols = [0.46, 0.7].map(|f| w * f);
         let last = w - 6.0;
-        let slower = [Cell::head(last, "Laps slower", INK_MUTED).right()];
-        let head = table_row(ui, None, &slower)
-            .on_hover_text(format!(
+        let lap_b = if typical {
+            (cols[0] + 12.0, cols[1])
+        } else {
+            (70.0, last)
+        };
+        let head = if typical {
+            let slower = [Cell::head(last, "Laps slower", INK_MUTED).right()];
+            table_row(ui, None, &slower).on_hover_text(format!(
                 "How many {laps} laps lose more than 0.04 s to lap A"
             ))
-            .rect;
+        } else {
+            table_row(ui, None, &[])
+        };
+        let head = head.rect;
         let median = format!("Time lost to lap A in a typical {laps} lap");
         for (mode, name, from, to, hint) in [
             (SortMode::TrackOrder, "Turn", 0.0, 60.0, "In track order"),
@@ -2093,18 +2114,18 @@ impl StintDebriefApp {
             (
                 SortMode::LapB,
                 "Lap B",
-                cols[0] + 12.0,
-                cols[1],
+                lap_b.0,
+                lap_b.1,
                 "Time lap B loses to lap A",
             ),
         ] {
-            if mode == SortMode::LapB && b.is_none() {
+            if mode == SortMode::LapB && b.is_none() || mode == SortMode::Median && !typical {
                 continue;
             }
             let x = head.left();
             let area = egui::Rect::from_x_y_ranges(x + from..=x + to, head.y_range());
             let resp = ui.interact(area, ui.id().with(name), egui::Sense::click());
-            let sorted_by = self.sort_mode == mode;
+            let sorted_by = sort_mode == mode;
             resp.widget_info(|| {
                 egui::WidgetInfo::selected(egui::WidgetType::Button, true, sorted_by, name)
             });
@@ -2136,18 +2157,16 @@ impl StintDebriefApp {
             .show(ui, |ui| {
                 for (seg, lost) in &sorted {
                     let laps = format!("{}/{}", seg.recurrence_count, seg.clean_lap_count);
-                    let mut row = vec![
-                        Cell::text(6.0, &seg.label),
-                        Cell::number(
-                            cols[0],
-                            &format_delta(Some(seg.median_loss_sec), 3),
-                            loss_color(seg.median_loss_sec, 0.04),
-                        ),
-                        Cell::number(last, &laps, INK_COLOR),
-                    ];
+                    let median = format_delta(Some(seg.median_loss_sec), 3);
+                    let mut row = vec![Cell::text(6.0, &seg.label)];
+                    if typical {
+                        let color = loss_color(seg.median_loss_sec, 0.04);
+                        row.push(Cell::number(cols[0], &median, color));
+                        row.push(Cell::number(last, &laps, INK_COLOR));
+                    }
                     if b.is_some() {
                         let text = format_delta(Some(*lost), 3);
-                        row.push(Cell::number(cols[1], &text, loss_color(*lost, 0.04)));
+                        row.push(Cell::number(lap_b.1, &text, loss_color(*lost, 0.04)));
                     }
                     let is_shown = shown.is_some_and(|s| s.id == seg.id);
                     if table_row(ui, Some((&seg.label, is_shown)), &row).clicked() {
@@ -2956,14 +2975,25 @@ fn g61_session(
     let byte_len = csv.len() as u64;
     let mut analysis = analyze_g61_csv_laps(&[(lap_id.to_string(), csv)], 5000.0)?;
     if let Some(l) = listed {
-        let track = format!("{} {}", l.track_name, l.track_variant);
-        analysis.meta.track_name = track.trim().to_string();
-        analysis.meta.car_name = l.car_name.clone();
         for lap in &mut analysis.laps {
             set_conditions(lap, listed_conditions(l));
         }
     }
-    Ok(LoadedSession {
+    Ok(g61_loaded(analysis, lap_id, byte_len, listed))
+}
+
+fn g61_loaded(
+    mut analysis: DebriefAnalysis,
+    lap_id: &str,
+    byte_len: u64,
+    listed: Option<&G61LapSummary>,
+) -> LoadedSession {
+    if let Some(l) = listed {
+        let track = format!("{} {}", l.track_name, l.track_variant);
+        analysis.meta.track_name = track.trim().to_string();
+        analysis.meta.car_name = l.car_name.clone();
+    }
+    LoadedSession {
         analysis,
         file_name: format!("g61_{lap_id}.csv"),
         byte_len,
@@ -2971,21 +3001,49 @@ fn g61_session(
         session_idx: 0,
         g61_other_car: false,
         g61_track: listed.and_then(|l| l.iracing_track),
-    })
+    }
 }
 
-/// Your Garage 61 lap as B with another driver's as A.
+/// Your other laps of the session `mine` is from, at most nine and the closest to it.
+fn session_laps(mine: &G61LapSummary, laps: &[G61LapSummary]) -> Vec<G61LapSummary> {
+    let combo = |l: &G61LapSummary| (l.track_id, l.car_id);
+    let mut others: Vec<_> = laps
+        .iter()
+        .filter(|l| combo(l) == combo(mine) && l.session == mine.session)
+        .filter(|l| l.lap_number != mine.lap_number && l.clean && l.can_view_telemetry)
+        .cloned()
+        .collect();
+    others.sort_by_key(|l| (l.lap_number - mine.lap_number).abs());
+    others.truncate(9);
+    others
+}
+
+/// Your Garage 61 lap as B with another driver's as A. `laps` has yours and others of its
+/// session, which show where you usually lose time.
 fn compare_session(
     mine: &G61LapSummary,
-    lap_id: &str,
-    my_csv: String,
+    mut laps: Vec<(G61LapSummary, String)>,
     rival_csv: &str,
     rival_conditions: Conditions,
 ) -> Result<LoadedSession, String> {
-    let mut loaded = g61_session(lap_id, my_csv, Some(mine))?;
-    loaded.analysis.default_comp_lap = loaded.analysis.default_ref_lap;
-    import_g61_lap(&mut loaded.analysis, rival_csv, rival_conditions)?;
-    Ok(loaded)
+    laps.sort_by_key(|(l, _)| l.lap_number);
+    let csvs: Vec<(i32, &str)> = laps
+        .iter()
+        .map(|(l, csv)| (l.lap_number as i32, csv.as_str()))
+        .collect();
+    let mut analysis = analyze_g61_stint(&csvs, 5000.0)?;
+    for lap in &mut analysis.laps {
+        if let Some((l, _)) = laps
+            .iter()
+            .find(|(l, _)| l.lap_number as i32 == lap.lap_number)
+        {
+            set_conditions(lap, listed_conditions(l));
+        }
+    }
+    analysis.default_comp_lap = Some(mine.lap_number as i32);
+    import_g61_lap(&mut analysis, rival_csv, rival_conditions)?;
+    let byte_len = laps.iter().map(|(_, csv)| csv.len() as u64).sum();
+    Ok(g61_loaded(analysis, &mine.id, byte_len, Some(mine)))
 }
 
 /// Keeps a file that was compared, so it only has to be downloaded once.
