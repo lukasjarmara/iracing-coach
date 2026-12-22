@@ -688,7 +688,7 @@ impl StintDebriefApp {
         let (track_id, car_id) = (mine.track_id, mine.car_id);
         let kept_dir = self.kept_dir(&mine);
         self.g61_mine = Some(mine.clone());
-        self.g61_downloads = Some(NewDownloads::start());
+        self.g61_downloads = Some(NewDownloads::start("csv"));
         self.g61_rivals.clear();
         self.g61_kept.clear();
         self.loading = true;

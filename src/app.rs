@@ -4,6 +4,7 @@
 use crate::config::Config;
 use crate::debrief::ui::StintDebriefApp;
 use crate::live_bar::LiveBar;
+use crate::setups::SetupBar;
 use crate::storage;
 use crate::supervisor::{CoachState, Supervisor};
 use crate::theme::{self, BRAKE_RED, GAIN_GREEN, INK_MUTED};
@@ -255,6 +256,7 @@ pub fn run(initial_file: Option<PathBuf>) -> anyhow::Result<()> {
 struct MainApp {
     debrief: StintDebriefApp,
     live: LiveBar,
+    setups: SetupBar,
     shell: Shell,
 }
 
@@ -284,6 +286,7 @@ impl MainApp {
         Self {
             debrief,
             live,
+            setups: SetupBar::start(cc.egui_ctx.clone()),
             shell: Shell {
                 coach,
                 updater,
@@ -513,6 +516,7 @@ impl eframe::App for MainApp {
             // The Laps panel shows the lap picked for this car and track too.
             apply_settings(&mut self.debrief, &mut self.live, shell.coach.config_path());
         }
+        self.setups.poll(ctx, self.live.live());
 
         // Minimized: keep the window idle (playback would repaint every frame).
         if ctx.input(|i| i.viewport().minimized) == Some(true) {
@@ -520,11 +524,14 @@ impl eframe::App for MainApp {
             self.debrief.poll_download(ctx);
             return;
         }
-        let live = &mut self.live;
+        let (live, setups) = (&mut self.live, &mut self.setups);
         self.debrief.render_ui_with(
             ctx,
             &mut |ui: &mut egui::Ui| shell.app_bar(ui),
-            &mut |ctx: &egui::Context| live.show(ctx),
+            &mut |ctx: &egui::Context| {
+                live.show(ctx);
+                setups.show(ctx);
+            },
         );
         if let Some(token) = self.debrief.take_g61_token_to_save() {
             match save_token(shell.coach.config_path(), &token) {

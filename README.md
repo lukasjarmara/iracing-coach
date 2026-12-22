@@ -11,6 +11,10 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.23.0
+
+- **Downloaded setups go into iRacing by themselves.** While the app is open, a setup (`.sto`) that you download in your default browser is copied to iRacing's setup folder of the car you are in. When you are not in a car, the app asks which one it is for. Load it in iRacing under **Garage > My Setups**. Setups already there are never overwritten, and `.zip` files have to be unpacked by hand. Garage 61 setups arrive through **Add to my setups** and the Garage 61 agent, without a download.
+
 ## What's new in 0.22.0
 
 - **Your best lap is saved while you follow another one.** Until now only laps driven without a picked or Garage 61 lap could become your best lap. Now every faster clean lap is saved, so after **Back to automatic** the coach can beep from it at once, unless your settings name a reference CSV or Garage 61 has a lap for that car and track.

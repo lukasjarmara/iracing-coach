@@ -48,6 +48,11 @@ impl LiveBar {
         self.read_at = None;
     }
 
+    /// The car and track the coach is in.
+    pub fn live(&self) -> Option<&LiveCombo> {
+        self.live.as_ref()
+    }
+
     /// The coach must restart to use the lap picked here.
     pub fn take_changed(&mut self) -> bool {
         std::mem::take(&mut self.changed)
@@ -155,7 +160,7 @@ impl LiveBar {
         // Files already there are not the lap about to be downloaded.
         self.download = Some(Download {
             combo,
-            files: NewDownloads::start(),
+            files: NewDownloads::start("csv"),
             since: Instant::now(),
         });
         self.error = None;

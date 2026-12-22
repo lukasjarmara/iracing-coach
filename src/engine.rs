@@ -410,6 +410,9 @@ pub struct LiveCombo {
     pub car_id: i32,
     pub track_id: i32,
     pub car: String,
+    /// The car's folder in iRacing's `setups`.
+    #[serde(default)]
+    pub car_folder: String,
     pub track: String,
     pub track_length_m: Option<f64>,
     pub beeps_from: Option<String>,
@@ -475,6 +478,7 @@ pub struct CoachEngine {
     session_track_m: Option<f64>,
     /// `(car_id, track_id)` of the live session.
     combo: Option<(i32, i32)>,
+    car_folder: String,
     /// The known turns of `combo`.
     turns: Option<Vec<Corner>>,
     wet: bool,
@@ -529,6 +533,7 @@ impl CoachEngine {
             own_best_s: None,
             session_track_m: None,
             combo: None,
+            car_folder: String::new(),
             turns: None,
             wet: false,
             nim,
@@ -626,6 +631,7 @@ impl CoachEngine {
                 car_id,
                 track_id,
                 car: st.car.clone(),
+                car_folder: self.car_folder.clone(),
                 track: st.track.clone(),
                 track_length_m: self.session_track_m,
                 beeps_from: self.reference.as_ref().map(|r| r.source.clone()),
@@ -697,6 +703,12 @@ impl CoachEngine {
                 Ok(lap) => lap,
                 Err(e) => return eprintln!("[REF] own lap not usable: {e:#}"),
             };
+            // A lap that is there but cannot be opened now could be the faster one.
+            if let Err(e) = std::fs::File::open(&path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return eprintln!("[REF] your best lap could not be read: {e}");
+                }
+            }
             let saved = Reference::load(&path, track_m, &cfg, None);
             if saved.is_ok_and(|s| s.lookup.lap_time_s <= lap.lookup.lap_time_s) {
                 return;
@@ -761,6 +773,7 @@ impl CoachEngine {
 
     pub fn set_session(&mut self, si: &SessionInfo) {
         self.session_track_m = Some(f64::from(si.track_length_m));
+        self.car_folder = si.car_path.clone();
         // An update can come without the IDs; the car and track are still the same.
         if let Some(combo) = si.combo().filter(|c| self.combo != Some(*c)) {
             self.combo = Some(combo);

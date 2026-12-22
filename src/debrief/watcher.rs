@@ -179,14 +179,15 @@ fn is_open_for_write(_path: &Path) -> bool {
     false
 }
 
-/// CSV files that browsers download after `start`.
+/// Files of one type that browsers download after `start`.
 pub struct NewDownloads {
     pub dirs: Vec<PathBuf>,
+    extension: &'static str,
     seen: HashSet<PathBuf>,
 }
 
 impl NewDownloads {
-    pub fn start() -> Self {
+    pub fn start(extension: &'static str) -> Self {
         let downloads = downloads_dir().unwrap_or_default();
         let app_data = |name| std::env::var_os(name).map(PathBuf::from);
         let dirs = match (
@@ -199,20 +200,26 @@ impl NewDownloads {
             }
             _ => vec![downloads],
         };
-        Self::in_dirs(dirs)
+        Self::in_dirs(dirs, extension)
     }
 
-    fn in_dirs(mut dirs: Vec<PathBuf>) -> Self {
+    pub(crate) fn in_dirs(mut dirs: Vec<PathBuf>, extension: &'static str) -> Self {
         // One folder under two spellings would give its files twice.
         let mut known = HashSet::new();
         dirs.retain(|d| d.canonicalize().is_ok_and(|d| known.insert(d)));
-        let seen = dirs.iter().flat_map(|d| csv_files(d)).collect();
-        Self { dirs, seen }
+        let seen = files(&dirs, extension).collect();
+        Self {
+            dirs,
+            extension,
+            seen,
+        }
     }
 
     /// A finished download, once. A browser can hold its place with an empty file.
     pub fn take(&mut self) -> Option<PathBuf> {
-        let new = self.dirs.iter().flat_map(|d| csv_files(d)).find(|p| {
+        // Once deleted, the same name is a new download.
+        self.seen.retain(|p| p.exists());
+        let new = files(&self.dirs, self.extension).find(|p| {
             !self.seen.contains(p)
                 && std::fs::metadata(p).is_ok_and(|m| m.len() > 0)
                 && !is_open_for_write(p)
@@ -319,11 +326,12 @@ fn default_browser() -> Option<String> {
     None
 }
 
-fn csv_files(dir: &Path) -> impl Iterator<Item = PathBuf> {
-    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
-    files
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")))
+fn files<'a>(dirs: &'a [PathBuf], extension: &'a str) -> impl Iterator<Item = PathBuf> + 'a {
+    let entries = dirs.iter().flat_map(std::fs::read_dir).flatten().flatten();
+    entries.map(|e| e.path()).filter(move |p| {
+        p.extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case(extension))
+    })
 }
 
 #[cfg(windows)]
@@ -375,13 +383,17 @@ mod tests {
         let file = |name: &str| dir.path().join(name);
         std::fs::write(file("old.csv"), "x").unwrap();
         let twice = vec![dir.path().to_path_buf(), dir.path().join(".")];
-        let mut downloads = NewDownloads::in_dirs(twice);
+        let mut downloads = NewDownloads::in_dirs(twice, "csv");
         std::fs::write(file("lap.csv"), "").unwrap();
         std::fs::write(file("lap.csv.part"), "x").unwrap();
         assert_eq!(downloads.take(), None);
         std::fs::rename(file("lap.csv.part"), file("lap.csv")).unwrap();
         assert_eq!(downloads.take(), Some(file("lap.csv")));
         assert_eq!(downloads.take(), None);
+        std::fs::remove_file(file("lap.csv")).unwrap();
+        assert_eq!(downloads.take(), None);
+        std::fs::write(file("lap.csv"), "y").unwrap();
+        assert_eq!(downloads.take(), Some(file("lap.csv")));
     }
 
     #[test]

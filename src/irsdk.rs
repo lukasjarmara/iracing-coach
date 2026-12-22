@@ -392,6 +392,8 @@ pub struct SessionInfo {
     pub track_id: Option<i32>,
     pub driver_car_idx: i32,
     pub car_screen_name: String,
+    /// The car's folder in iRacing's `setups` (`CarPath`).
+    pub car_path: String,
     /// The player's name.
     pub user_name: String,
     /// iRacing `CarID` of the player's car (`DriverInfo.Drivers[CarIdx == DriverCarIdx]`).
@@ -572,6 +574,9 @@ impl SessionInfo {
             driver_car_idx,
             car_screen_name: me
                 .and_then(|d| d.get("CarScreenName").cloned())
+                .unwrap_or_default(),
+            car_path: me
+                .and_then(|d| d.get("CarPath").cloned())
                 .unwrap_or_default(),
             user_name: me
                 .and_then(|d| d.get("UserName").cloned())
@@ -1051,7 +1056,7 @@ mod tests {
 
     #[test]
     fn session_yaml_extracts_track_and_player_car() {
-        let yaml = "---\nWeekendInfo:\n TrackName: limerock 2019 full\n TrackID: 476   # layout id\n TrackDisplayName: \"Lime Rock Park\"\n TrackDisplayNameShort: Lime Rock\n TrackLength: 2.41 km\n WeekendOptions:\n  TrackID: 999\nDriverInfo:\n DriverCarIdx: 1\n Drivers:\n - CarIdx: 0\n   UserName: Pace Car\n   CarScreenName: safety pcporsche911cup\n   CarID: 11\n - CarScreenName: 'Mazda MX-5 Cup'\n   CarID: 67 # player\n   UserName: \"Driver #1\"\n   CarIdx: 1\nSplitTimeInfo:\n Sectors:\n - CarIdx: 1\n   CarID: 5\n   CarScreenName: Nope\n\0garbage";
+        let yaml = "---\nWeekendInfo:\n TrackName: limerock 2019 full\n TrackID: 476   # layout id\n TrackDisplayName: \"Lime Rock Park\"\n TrackDisplayNameShort: Lime Rock\n TrackLength: 2.41 km\n WeekendOptions:\n  TrackID: 999\nDriverInfo:\n DriverCarIdx: 1\n Drivers:\n - CarIdx: 0\n   UserName: Pace Car\n   CarScreenName: safety pcporsche911cup\n   CarID: 11\n - CarScreenName: 'Mazda MX-5 Cup'\n   CarPath: mx5 mx52016\n   CarID: 67 # player\n   UserName: \"Driver #1\"\n   CarIdx: 1\nSplitTimeInfo:\n Sectors:\n - CarIdx: 1\n   CarID: 5\n   CarScreenName: Nope\n\0garbage";
         let info = SessionInfo::parse(&decode_cstr(yaml.as_bytes()));
         assert_eq!(info.track_display_name, "Lime Rock Park");
         assert!((info.track_length_m - 2410.0).abs() < 0.5);
@@ -1062,6 +1067,7 @@ mod tests {
         );
         assert_eq!(info.driver_car_idx, 1);
         assert_eq!(info.car_screen_name, "Mazda MX-5 Cup");
+        assert_eq!(info.car_path, "mx5 mx52016");
         assert_eq!(info.car_id, Some(67));
         assert_eq!(info.combo(), Some((67, 476)));
     }
