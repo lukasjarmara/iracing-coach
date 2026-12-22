@@ -1,7 +1,8 @@
 //! A debrief lap picked as the overlay's reference for one car and track. The coach finds it
 //! by `(CarID, TrackID)`, so it never plays beeps from another track.
 
-use super::ibt::types::ResampledLap;
+use super::garage61::overlay_g61_reference_lap;
+use super::ibt::types::{DebriefAnalysis, ResampledLap};
 use crate::config::Config;
 use crate::engine::{chosen_reference_path, fits_track, Reference};
 use crate::telemetry::{self, Sample};
@@ -83,6 +84,35 @@ pub fn chosen_label(cache_dir: &Path, combo: (i32, i32)) -> Option<String> {
     let path = chosen_reference_path(cache_dir, combo.0, combo.1);
     path.is_file()
         .then(|| std::fs::read_to_string(label_path(&path)).unwrap_or_else(|_| "Picked lap".into()))
+}
+
+/// Opens the sessions of `recording` with the lap picked for the beeps as lap A and your best
+/// lap as B. Not when it was picked after the recording: the beeps followed another lap then.
+pub fn compare_with_picked(cache_dir: &Path, recording: &Path, sessions: &mut [DebriefAnalysis]) {
+    let Some(combo) = sessions.first().and_then(|s| s.meta.combo) else {
+        return;
+    };
+    let path = chosen_reference_path(cache_dir, combo.0, combo.1);
+    let written = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
+    let (Some(picked), Some(recorded)) = (written(&label_path(&path)), written(recording)) else {
+        return;
+    };
+    if picked > recorded {
+        return;
+    }
+    let (Some(label), Ok(csv)) = (
+        chosen_label(cache_dir, combo),
+        std::fs::read_to_string(&path),
+    ) else {
+        return;
+    };
+    for s in sessions.iter_mut().filter(|s| s.clean_lap_count > 0) {
+        let mine = s.default_ref_lap;
+        if overlay_g61_reference_lap(s, &csv).is_ok() {
+            s.default_comp_lap = mine;
+            s.picked_label = Some(label.clone());
+        }
+    }
 }
 
 /// Back to the automatic reference (Garage 61 or the configured CSV).

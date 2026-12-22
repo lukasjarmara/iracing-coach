@@ -1034,6 +1034,22 @@ pub fn compute_segments_and_envelope(
     (segments, envelope, Some(theoretical_best_sec))
 }
 
+/// Where the brake is let go in a corner, between bins. The hardest braking is before `slowest`;
+/// trail braking can run past it, up to `end`. `None` when the brake is pressed again after.
+fn brake_release(brake: &[f32], from: usize, slowest: usize, end: usize) -> Option<f64> {
+    const OFF_PCT: f32 = 8.0;
+    let hardest = (from..=slowest).max_by(|&x, &y| brake[x].total_cmp(&brake[y]))?;
+    if brake[hardest] < 12.0 {
+        return None;
+    }
+    let off = (hardest + 1..=end).find(|&i| brake[i] < OFF_PCT)?;
+    if brake[off..=end].iter().any(|b| *b >= 12.0) {
+        return None;
+    }
+    let part = (brake[off - 1] - OFF_PCT) / (brake[off - 1] - brake[off]);
+    Some((off - 1) as f64 + f64::from(part))
+}
+
 /// Lap B against lap A through one corner. Times are B − A in seconds, so positive is lost.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CornerCompare {
@@ -1045,6 +1061,8 @@ pub struct CornerCompare {
     pub straight_sec: f64,
     /// Positive = B later. `None` when either lap doesn't do it here.
     pub brake_m: Option<f64>,
+    /// Where the brake is let go.
+    pub release_m: Option<f64>,
     pub throttle_m: Option<f64>,
     pub min_speed_kph: f64,
     /// Where the window ends.
@@ -1104,6 +1122,10 @@ pub fn compare_corner(
         brake_m: meters(
             brake_point(&a.brake_pct, from, start, slow_a),
             brake_point(&b.brake_pct, from, start, slow_b),
+        ),
+        release_m: meters(
+            brake_release(&a.brake_pct, from, slow_a, end),
+            brake_release(&b.brake_pct, from, slow_b, end),
         ),
         throttle_m: meters(
             rises_through(&a.throttle_pct, slow_a, end, 55.0),
@@ -1503,6 +1525,7 @@ pub fn analyze_ibt(parsed: &ParsedIbt) -> DebriefAnalysis {
         resampled_laps,
         default_ref_lap,
         default_comp_lap,
+        picked_label: None,
         best_clean_lap_sec,
         theoretical_best_sec,
         potential_gain_sec,
@@ -1818,6 +1841,20 @@ mod tests {
         torque[..20].fill(-peak_nm);
         ch.steer_torque_nm = Some(torque);
         p
+    }
+
+    #[test]
+    fn brake_release_is_the_end_of_the_corners_braking() {
+        let release = |brake: &[f32]| super::brake_release(brake, 0, 4, brake.len() - 1);
+        // Trail braking past the slowest point.
+        assert_eq!(
+            release(&[0.0, 90.0, 60.0, 40.0, 24.0, 12.0, 4.0, 0.0]),
+            Some(5.5)
+        );
+        assert_eq!(release(&[0.0, 9.0, 0.0, 0.0, 0.0, 0.0]), None, "no braking");
+        let twice = [0.0, 90.0, 0.0, 0.0, 50.0, 0.0];
+        assert_eq!(release(&twice), None, "braked twice");
+        assert_eq!(release(&[0.0, 90.0, 60.0, 40.0, 30.0]), None, "still on");
     }
 
     #[test]

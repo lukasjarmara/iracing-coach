@@ -214,6 +214,28 @@ mod tests {
         );
         assert!(!r.cues.is_empty());
 
+        // A recording made with it opens against it.
+        let recording = dir.path().join("stint.ibt");
+        let opened = |after_pick: i64| {
+            let picked = std::fs::metadata(path.with_extension("txt")).unwrap();
+            let at = picked.modified().unwrap();
+            let step = std::time::Duration::from_secs(after_pick.unsigned_abs());
+            let at = if after_pick < 0 { at - step } else { at + step };
+            let file = std::fs::File::create(&recording).unwrap();
+            file.set_modified(at).unwrap();
+            let mut sessions = vec![d.clone()];
+            overlay_lap::compare_with_picked(dir.path(), &recording, &mut sessions);
+            sessions.remove(0)
+        };
+        let s = opened(60);
+        assert_eq!(
+            (s.default_ref_lap, s.default_comp_lap),
+            (Some(G61_LAP), Some(n))
+        );
+        assert_eq!(s.picked_label.as_deref(), Some("Lap 3"));
+        let s = opened(-60);
+        assert_eq!(s.default_ref_lap, Some(n), "picked after the recording");
+
         overlay_lap::clear(dir.path(), combo).unwrap();
         assert!(overlay_lap::chosen_label(dir.path(), combo).is_none());
     }

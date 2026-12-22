@@ -1203,6 +1203,7 @@ pub fn overlay_g61_reference_lap(
     analysis.envelope = env;
     analysis.theoretical_best_sec = theo;
     analysis.default_ref_lap = Some(ref_lap_num);
+    analysis.picked_label = None;
 
     Ok(ref_lap_num)
 }

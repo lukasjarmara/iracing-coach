@@ -11,6 +11,11 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.20.0
+
+- **The debrief opens against the lap you practiced with.** When you picked a lap for the beeps, the recording opens with that lap as A and your fastest clean lap as B, under the driver's name when it is a Garage 61 file. A lap picked after the recording is not used, and lap A can be changed as before.
+- **Off the brake.** The corner panel says how many meters earlier or later you let go of the brake, next to where you started braking. It is left out when either lap braked twice in the corner.
+
 ## What's new in 0.19.5
 
 - **No more silent corners.** Two braking points less than 3.5% of a lap apart counted as one, and the second got no beep, even after seconds flat out. They now count as one only when the reference stays off full throttle in between.

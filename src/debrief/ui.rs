@@ -457,6 +457,7 @@ impl StintDebriefApp {
         self.error = None;
         let (tx, rx) = mpsc::channel();
         self.pending_rx = Some(rx);
+        let cache_dir = self.overlay_cache.clone();
 
         thread::spawn(move || {
             let file_name = path
@@ -485,7 +486,10 @@ impl StintDebriefApp {
             } else {
                 match parse_ibt_file(&path) {
                     Ok((parsed, byte_len)) => {
-                        let sessions = analyze_sessions(&parsed);
+                        let mut sessions = analyze_sessions(&parsed);
+                        if let Some(dir) = cache_dir {
+                            overlay_lap::compare_with_picked(&dir, &path, &mut sessions);
+                        }
                         // Open the latest session that has clean laps (usually the race).
                         let session_idx = sessions
                             .iter()
@@ -1706,7 +1710,11 @@ impl StintDebriefApp {
             ui.horizontal(|ui| {
                 if let Some(a) = self.ref_lap {
                     let same_car = a != G61_LAP || !session.g61_other_car;
-                    if self.overlay_choice.as_deref() != Some(&*lap_label_text(analysis, a))
+                    let on_overlay = self.overlay_choice.as_ref().is_some_and(|c| {
+                        *c == lap_label_text(analysis, a)
+                            || a == G61_LAP && Some(c) == analysis.picked_label.as_ref()
+                    });
+                    if !on_overlay
                         && ui
                             .add_enabled(same_car, egui::Button::new("Use lap A"))
                             .on_hover_text(
@@ -2918,6 +2926,7 @@ fn corner_facts(c: &CornerCompare) -> Vec<(&'static str, String, Color32)> {
     };
     let mut facts = Vec::new();
     facts.extend(c.brake_m.map(|m| ("Braking", shift(m), INK_COLOR)));
+    facts.extend(c.release_m.map(|m| ("Off the brake", shift(m), INK_COLOR)));
     facts.extend(
         c.throttle_m
             .map(|m| ("Back on throttle", shift(m), INK_COLOR)),
@@ -2968,7 +2977,14 @@ fn has_balance(lap: Option<&ResampledLap>) -> bool {
 
 fn lap_label_text(analysis: &DebriefAnalysis, lap_num: i32) -> String {
     let tag = if lap_num == G61_LAP {
-        "Garage 61".to_string()
+        match analysis.picked_label.as_deref() {
+            // Named by `lap_label_text` in the debrief of an earlier recording.
+            Some(own) if own.starts_with("Lap ") => "Earlier lap",
+            Some(file) if file.starts_with("Garage 61 - ") => driver_of(file),
+            Some(_) => "Picked lap",
+            None => "Garage 61",
+        }
+        .to_string()
     } else {
         format!("Lap {}", lap_num)
     };

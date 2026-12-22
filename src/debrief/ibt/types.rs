@@ -305,6 +305,8 @@ pub struct DebriefAnalysis {
     pub resampled_laps: BTreeMap<i32, ResampledLap>,
     pub default_ref_lap: Option<i32>,
     pub default_comp_lap: Option<i32>,
+    /// What the `G61_LAP` was called when it was picked for the beeps, if that is what it is.
+    pub picked_label: Option<String>,
     pub best_clean_lap_sec: Option<f64>,
     pub theoretical_best_sec: Option<f64>,
     pub potential_gain_sec: Option<f64>,
