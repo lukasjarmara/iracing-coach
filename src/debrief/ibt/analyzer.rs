@@ -1034,15 +1034,18 @@ pub fn compute_segments_and_envelope(
     (segments, envelope, Some(theoretical_best_sec))
 }
 
-/// Where the brake is let go in a corner, between bins. The hardest braking is before `slowest`;
-/// trail braking can run past it, up to `end`. `None` when the brake is pressed again after.
-fn brake_release(brake: &[f32], from: usize, slowest: usize, end: usize) -> Option<f64> {
+/// Where the braking that starts at `brake_point` is let go. Trail braking can run past the
+/// slowest point, up to `end`. `None` when the brake is pressed again after.
+fn brake_release(
+    brake: &[f32],
+    from: usize,
+    start: usize,
+    slowest: usize,
+    end: usize,
+) -> Option<f64> {
     const OFF_PCT: f32 = 8.0;
-    let hardest = (from..=slowest).max_by(|&x, &y| brake[x].total_cmp(&brake[y]))?;
-    if brake[hardest] < 12.0 {
-        return None;
-    }
-    let off = (hardest + 1..=end).find(|&i| brake[i] < OFF_PCT)?;
+    let on = brake_point(brake, from, start, slowest)?.ceil() as usize;
+    let off = (on + 1..=end).find(|&i| brake[i] < OFF_PCT)?;
     if brake[off..=end].iter().any(|b| *b >= 12.0) {
         return None;
     }
@@ -1110,8 +1113,9 @@ pub fn compare_corner(
         let on = l.abs_active.as_ref()?;
         let bins = (from + 1..=end).filter(|&i| on[i]);
         Some(
+            // Not `sum`: of no bins that is -0.0.
             bins.map(|i| f64::from(l.elapsed_time[i] - l.elapsed_time[i - 1]))
-                .sum(),
+                .fold(0.0, |t, dt| t + dt),
         )
     };
     CornerCompare {
@@ -1124,8 +1128,8 @@ pub fn compare_corner(
             brake_point(&b.brake_pct, from, start, slow_b),
         ),
         release_m: meters(
-            brake_release(&a.brake_pct, from, slow_a, end),
-            brake_release(&b.brake_pct, from, slow_b, end),
+            brake_release(&a.brake_pct, from, start, slow_a, end),
+            brake_release(&b.brake_pct, from, start, slow_b, end),
         ),
         throttle_m: meters(
             rises_through(&a.throttle_pct, slow_a, end, 55.0),
@@ -1845,15 +1849,19 @@ mod tests {
 
     #[test]
     fn brake_release_is_the_end_of_the_corners_braking() {
-        let release = |brake: &[f32]| super::brake_release(brake, 0, 4, brake.len() - 1);
+        let release = |brake: &[f32]| super::brake_release(brake, 0, 1, 4, brake.len() - 1);
         // Trail braking past the slowest point.
         assert_eq!(
             release(&[0.0, 90.0, 60.0, 40.0, 24.0, 12.0, 4.0, 0.0]),
             Some(5.5)
         );
         assert_eq!(release(&[0.0, 9.0, 0.0, 0.0, 0.0, 0.0]), None, "no braking");
-        let twice = [0.0, 90.0, 0.0, 0.0, 50.0, 0.0];
-        assert_eq!(release(&twice), None, "braked twice");
+        for twice in [
+            [0.0, 90.0, 0.0, 0.0, 50.0, 0.0],
+            [0.0, 50.0, 0.0, 0.0, 90.0, 0.0],
+        ] {
+            assert_eq!(release(&twice), None, "braked twice");
+        }
         assert_eq!(release(&[0.0, 90.0, 60.0, 40.0, 30.0]), None, "still on");
     }
 
