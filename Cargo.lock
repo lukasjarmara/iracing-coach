@@ -1735,7 +1735,7 @@ dependencies = [
 
 [[package]]
 name = "iracing-coach"
-version = "0.19.4"
+version = "0.19.5"
 dependencies = [
  "anyhow",
  "clap",

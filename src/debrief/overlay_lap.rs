@@ -3,9 +3,9 @@
 
 use super::ibt::types::ResampledLap;
 use crate::config::Config;
-use crate::engine::{chosen_reference_path, Reference};
+use crate::engine::{chosen_reference_path, fits_track, Reference};
 use crate::telemetry::{self, Sample};
-use anyhow::{Context, Result};
+use anyhow::{ensure, Context, Result};
 use std::path::{Path, PathBuf};
 
 /// The lap in the coach's reference CSV format.
@@ -39,8 +39,18 @@ pub fn choose(cache_dir: &Path, combo: (i32, i32), lap: &ResampledLap, label: &s
 }
 
 /// Saves the lap in `csv` (a Garage 61 export or a lap saved by the coach) as the overlay
-/// reference for `combo`.
-pub fn choose_csv(cache_dir: &Path, combo: (i32, i32), csv: &Path, label: &str) -> Result<()> {
+/// reference for `combo`, on a track of `track_length_m`.
+pub fn choose_csv(
+    cache_dir: &Path,
+    combo: (i32, i32),
+    track_length_m: Option<f64>,
+    csv: &Path,
+    label: &str,
+) -> Result<()> {
+    ensure!(
+        fits_track(csv, track_length_m),
+        "{label} is a lap of another track"
+    );
     publish(cache_dir, combo, label, |staged| {
         std::fs::copy(csv, staged).with_context(|| format!("copying {}", csv.display()))?;
         Ok(())

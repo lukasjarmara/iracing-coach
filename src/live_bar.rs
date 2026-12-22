@@ -14,6 +14,8 @@ use std::time::{Duration, Instant, SystemTime};
 const READ_EVERY: Duration = Duration::from_secs(1);
 /// A Garage 61 download is waited for this long.
 const WAIT_FOR_DOWNLOAD: Duration = Duration::from_secs(15 * 60);
+/// The coach is back this soon after a pick.
+const RESTART: Duration = Duration::from_secs(10);
 
 struct Download {
     combo: (i32, i32),
@@ -52,6 +54,11 @@ impl LiveBar {
     /// Runs every frame, minimized too: a Garage 61 download can land at any time.
     pub fn poll(&mut self, ctx: &egui::Context, coach_running: bool) {
         if !coach_running {
+            let since_pick = self.picked_at.and_then(|t| t.elapsed().ok());
+            if since_pick.is_some_and(|t| t < RESTART) {
+                ctx.request_repaint_after(READ_EVERY);
+                return;
+            }
             self.live = None;
             self.download = None;
             self.page = None;
@@ -124,7 +131,8 @@ impl LiveBar {
             || "the lap you picked".into(),
             |n| n.to_string_lossy().into_owned(),
         );
-        match overlay_lap::choose_csv(dir, combo, csv, &label) {
+        let track_length_m = self.live.as_ref().and_then(|l| l.track_length_m);
+        match overlay_lap::choose_csv(dir, combo, track_length_m, csv, &label) {
             Ok(()) => self.picked_now(Some(label)),
             Err(e) => self.error = Some(format!("{e:#}")),
         }

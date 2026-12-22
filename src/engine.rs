@@ -12,6 +12,7 @@ use crate::overlay::{lock, NextCueHud, SharedState, TracePoint};
 use crate::telemetry::{
     build_cues, compare_laps, cue_windows, detect_corners, estimate_track_length_m, lap_csv,
     load_g61_csv, validate_reference_coverage, Corner, CornerCue, LapComparison, RefLookup, Sample,
+    DEFAULT_HZ,
 };
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
@@ -51,6 +52,22 @@ pub struct Reference {
     pub lookup: Arc<RefLookup>,
     pub track_length_m: f64,
     pub source: String,
+    /// Found on Garage 61 by the coach, not picked by the driver: a fast dry lap.
+    pub automatic: bool,
+}
+
+/// Laps of one track come out within about 2% of its length.
+const TRACK_LENGTH_TOLERANCE: f64 = 0.1;
+
+/// False when the lap in `csv` is from a track of another length.
+pub fn fits_track(csv: &Path, track_length_m: Option<f64>) -> bool {
+    let Some(track) = track_length_m.filter(|l| *l > 100.0) else {
+        return true;
+    };
+    // An unreadable lap gets its own error where it is loaded.
+    load_g61_csv(csv, DEFAULT_HZ).map_or(true, |lap| {
+        (estimate_track_length_m(&lap) / track - 1.0).abs() <= TRACK_LENGTH_TOLERANCE
+    })
 }
 
 impl Reference {
@@ -79,6 +96,7 @@ impl Reference {
             lookup: Arc::new(lookup),
             track_length_m: len,
             source: source.to_string(),
+            automatic: false,
         })
     }
 
@@ -194,6 +212,7 @@ fn resolve_reference_with_client(
             |n| n.to_string_lossy().into_owned(),
         )
     };
+    let mut automatic = false;
     let (path, source): (PathBuf, String) = if let Some(p) = cli_ref {
         (p.to_path_buf(), file_name(p))
     } else if let Some(p) = chosen {
@@ -204,6 +223,8 @@ fn resolve_reference_with_client(
         .reference_csv
         .as_deref()
         .filter(|p| !p.trim().is_empty())
+        // One lap for every track: it is only of use on its own.
+        .filter(|p| fits_track(Path::new(p), track_len))
     {
         (PathBuf::from(p), file_name(Path::new(p)))
     } else if let Some((car_id, track_id)) = combo {
@@ -214,6 +235,7 @@ fn resolve_reference_with_client(
             cfg.g61_max_age,
             cfg.sample_hz,
         )?;
+        automatic = true;
         (path, "a Garage 61 lap".into())
     } else {
         bail!("iRacing did not report CarID/TrackID yet");
@@ -223,6 +245,7 @@ fn resolve_reference_with_client(
     let known = turns.is_some();
     let mut r = Reference::load(&path, track_len, cfg, turns)?;
     r.source = source;
+    r.automatic = automatic;
     if let Some(combo) = combo.filter(|_| !known) {
         save_turns(cache_dir, combo, &r.corners);
     }
@@ -388,6 +411,7 @@ pub struct LiveCombo {
     pub track_id: i32,
     pub car: String,
     pub track: String,
+    pub track_length_m: Option<f64>,
     pub beeps_from: Option<String>,
     pub lap_s: Option<f64>,
 }
@@ -444,6 +468,8 @@ pub struct CoachEngine {
     player: BeepPlayer,
     scheduler: Option<BeepScheduler>,
     reference: Option<Reference>,
+    /// The Garage 61 lap, put aside while the track is wet.
+    dry_reference: Option<Reference>,
     /// Lap time of the reference when it is the driver's own best lap.
     own_best_s: Option<f64>,
     session_track_m: Option<f64>,
@@ -499,6 +525,7 @@ impl CoachEngine {
             state,
             scheduler: None,
             reference: None,
+            dry_reference: None,
             own_best_s: None,
             session_track_m: None,
             combo: None,
@@ -530,6 +557,23 @@ impl CoachEngine {
 
     pub fn reference(&self) -> Option<&Reference> {
         self.reference.as_ref()
+    }
+
+    /// The lap found for this car and track. Dry braking points are no use in the rain.
+    fn use_found_lap(&mut self, r: Reference) {
+        if r.automatic && self.wet {
+            self.dry_reference = Some(r);
+            if self.reference.is_none() {
+                self.set_status(NO_REFERENCE, true);
+            }
+            return;
+        }
+        let status = {
+            let st = lock(&self.state);
+            format!("LIVE {} \u{b7} {}", st.track, st.car)
+        };
+        self.set_status(&status, true);
+        self.set_reference(Some(r));
     }
 
     pub fn set_reference(&mut self, r: Option<Reference>) {
@@ -583,6 +627,7 @@ impl CoachEngine {
                 track_id,
                 car: st.car.clone(),
                 track: st.track.clone(),
+                track_length_m: self.session_track_m,
                 beeps_from: self.reference.as_ref().map(|r| r.source.clone()),
                 lap_s: self.reference.as_ref().map(|r| r.lookup.lap_time_s),
             }
@@ -697,6 +742,7 @@ impl CoachEngine {
         if let Some(combo) = si.combo().filter(|c| self.combo != Some(*c)) {
             self.combo = Some(combo);
             self.turns = None;
+            self.dry_reference = None;
             self.reset_lap_tracking();
         }
         {
@@ -712,6 +758,7 @@ impl CoachEngine {
         self.reset_session_progress();
         self.combo = None;
         self.turns = None;
+        self.dry_reference = None;
         self.publish_live();
         let mut st = lock(&self.state);
         st.status = msg.to_string();
@@ -780,9 +827,16 @@ impl CoachEngine {
         }
         if s.wet != self.wet {
             self.wet = s.wet;
-            if self.own_best_s.is_some() {
+            let found = self.reference.as_ref().is_some_and(|r| r.automatic);
+            if found {
+                self.dry_reference = self.reference.take();
+            }
+            if found || self.own_best_s.is_some() {
                 self.set_reference(None);
                 self.set_status(NO_REFERENCE, true);
+            }
+            if let Some(r) = self.dry_reference.take_if(|_| !s.wet) {
+                self.use_found_lap(r);
             }
             if self.reference.is_none() {
                 self.lap_valid = false;
@@ -1164,12 +1218,7 @@ pub fn run_live(
         match result {
             Some(Ok(r)) => {
                 print!("{}", r.describe());
-                let (track, car) = {
-                    let st = lock(&engine.state);
-                    (st.track.clone(), st.car.clone())
-                };
-                engine.set_status(&format!("LIVE {track} \u{b7} {car}"), true);
-                engine.set_reference(Some(r));
+                engine.use_found_lap(r);
                 combo.state = RefState::Resolved;
             }
             Some(Err(e)) => {
@@ -1685,6 +1734,27 @@ mod tests {
         frame.wet = false;
         next.tick(&frame);
         assert_eq!(next.own_best_s, Some(dry));
+
+        // A Garage 61 lap is a dry one too; a lap the driver picked stays.
+        let found = |automatic| Reference {
+            automatic,
+            ..next_reference(&lap)
+        };
+        next.use_found_lap(found(true));
+        frame.wet = true;
+        next.tick(&frame);
+        assert!(next.reference().is_none(), "dry braking points in the rain");
+        frame.wet = false;
+        next.tick(&frame);
+        assert!(next.reference().is_some_and(|r| r.automatic));
+        next.use_found_lap(found(false));
+        frame.wet = true;
+        next.tick(&frame);
+        assert!(next.reference().is_some());
+    }
+
+    fn next_reference(lap: &[Sample]) -> Reference {
+        Reference::from_samples(lap.to_vec(), Some(3000.0), &Config::default(), "x", None).unwrap()
     }
 
     #[test]

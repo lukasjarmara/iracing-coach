@@ -7,6 +7,7 @@
 use crate::telemetry::at_line;
 use anyhow::{bail, Result};
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 pub const MEM_MAP_NAME: &str = "Local\\IRSDKMemMapFileName";
 pub const DATA_VALID_EVENT_NAME: &str = "Local\\IRSDKDataValidEvent";
@@ -601,10 +602,15 @@ const SESSION_INFO_UPDATE_OFFSET: usize = 12;
 /// Copy attempts per poll before giving up on a frame iRacing keeps rewriting.
 const MAX_FRAME_ATTEMPTS: usize = 4;
 
+/// No new frame for this long: iRacing crashed. Our own handle keeps its memory, which still
+/// says connected, alive.
+const STALLED: Duration = Duration::from_secs(30);
+
 /// High-level reader: connect, pick the latest buffer, decode channels.
 pub struct IrsdkReader {
     conn: Option<platform::IrsdkConnection>,
     frames: FrameReader,
+    last_frame: Instant,
 }
 
 impl Default for IrsdkReader {
@@ -618,6 +624,7 @@ impl IrsdkReader {
         IrsdkReader {
             conn: None,
             frames: FrameReader::default(),
+            last_frame: Instant::now(),
         }
     }
 
@@ -625,7 +632,10 @@ impl IrsdkReader {
     pub fn poll(&mut self, timeout_ms: u32) -> IrsdkEvent {
         if self.conn.is_none() {
             match platform::IrsdkConnection::open() {
-                Ok(c) => self.conn = Some(c),
+                Ok(c) => {
+                    self.conn = Some(c);
+                    self.last_frame = Instant::now();
+                }
                 Err(e) => return IrsdkEvent::Disconnected(format!("{e:#}")),
             }
         }
@@ -633,7 +643,12 @@ impl IrsdkReader {
             return IrsdkEvent::Disconnected("not connected".into());
         };
         conn.wait_for_data(timeout_ms);
-        let ev = self.frames.read(conn);
+        let mut ev = self.frames.read(conn);
+        if !matches!(ev, IrsdkEvent::NoNewData) {
+            self.last_frame = Instant::now();
+        } else if self.last_frame.elapsed() > STALLED {
+            ev = IrsdkEvent::Disconnected("iRacing stopped sending telemetry".into());
+        }
         if matches!(ev, IrsdkEvent::Disconnected(_)) {
             self.conn = None;
             self.frames = FrameReader::default();

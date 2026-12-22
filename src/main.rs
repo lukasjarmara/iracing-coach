@@ -32,6 +32,10 @@ struct Cli {
     #[arg(long, conflicts_with = "replay")]
     live: bool,
 
+    /// Set by the main window: stop when it is gone (stdin closes).
+    #[arg(long, hide = true, requires = "live")]
+    with_window: bool,
+
     /// Replay a Garage 61 lap CSV instead of reading iRacing.
     #[arg(long, value_name = "LAP_CSV")]
     replay: Option<PathBuf>,
@@ -232,6 +236,14 @@ fn run(cli: Cli) -> Result<()> {
             &cfg,
             config_path,
         );
+    }
+
+    if cli.with_window {
+        std::thread::spawn(|| {
+            // An orphan would beep along with the coach of the next window.
+            let _ = std::io::copy(&mut std::io::stdin(), &mut std::io::sink());
+            std::process::exit(0);
+        });
     }
 
     // Live mode (default).

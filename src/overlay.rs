@@ -352,6 +352,8 @@ pub fn run_overlay(state: SharedState, opts: OverlayOptions) -> anyhow::Result<(
                 hwnd,
                 #[cfg(windows)]
                 last_win32: None,
+                #[cfg(windows)]
+                win32_failed: false,
             }))
         }),
     )
@@ -366,6 +368,8 @@ struct OverlayApp {
     hwnd: windows_sys::Win32::Foundation::HWND,
     #[cfg(windows)]
     last_win32: Option<Instant>,
+    #[cfg(windows)]
+    win32_failed: bool,
 }
 
 impl OverlayApp {
@@ -380,10 +384,12 @@ impl OverlayApp {
             ctx.request_repaint();
         }
         let alpha = self.opts.overlay.background_alpha.clamp(120, 255);
-        if let Err(err) = win32::apply(self.hwnd, alpha, !self.opts.unlock, raise) {
+        // Tried again on the next frame. Closing the overlay would end the beeps too.
+        let applied = win32::apply(self.hwnd, alpha, !self.opts.unlock, raise);
+        if let (Err(err), false) = (&applied, self.win32_failed) {
             eprintln!("[overlay] {err:#}");
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
+        self.win32_failed = applied.is_err();
         if raise {
             self.last_win32 = Some(now);
         }

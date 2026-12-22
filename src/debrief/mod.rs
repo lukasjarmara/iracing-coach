@@ -193,6 +193,11 @@ mod tests {
         );
 
         let path = crate::engine::chosen_reference_path(dir.path(), combo.0, combo.1);
+        let from_file = |track| {
+            overlay_lap::choose_csv(&dir.path().join("to"), combo, Some(track), &path, "Lap 3")
+        };
+        assert!(from_file(7000.0).is_ok());
+        assert!(from_file(3000.0).is_err(), "a lap of another track");
         let r =
             crate::engine::Reference::load(&path, Some(7000.0), &Default::default(), None).unwrap();
         assert!(

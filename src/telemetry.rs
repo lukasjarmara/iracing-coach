@@ -296,9 +296,12 @@ impl CornerCue {
 
 /// Shorter touches of the brake pedal are not braking (just under three 60 Hz samples).
 const MIN_BRAKE_S: f64 = 0.049;
+/// Flat out this long between two touches of the brake: they are for different corners.
+const FLAT_BETWEEN_CORNERS_S: f64 = 0.3;
 
 /// Auto-detect braking events: rising edge at `min_brake_pct`, release below 4%,
-/// events separated by less than `min_gap_pct` lap distance (trail-brake taps) merge.
+/// events separated by less than `min_gap_pct` lap distance (trail-brake taps) merge,
+/// unless the driver was flat out in between.
 /// `turn` is provisionally the event's sequence number; `build_cues` assigns real turns.
 ///
 /// The lap is treated as circular: braking that is still on at the end of the lap and
@@ -332,11 +335,23 @@ pub fn extract_brake_zones(
         raw.push((start, n - 1));
     }
 
+    let flat_s = |a: usize, b: usize| -> f64 {
+        samples[a..=b]
+            .windows(2)
+            .filter(|w| w[0].throttle >= 0.90)
+            .map(|w| w[1].elapsed_s - w[0].elapsed_s)
+            .sum()
+    };
     // (start, end) index pairs; `end < start` = wraps across S/F.
     let mut merged: Vec<(usize, usize)> = Vec::new();
     for (a, b) in raw {
         match merged.last_mut() {
-            Some(last) if samples[a].dist - samples[last.1].dist < min_gap_pct => last.1 = b,
+            Some(last)
+                if samples[a].dist - samples[last.1].dist < min_gap_pct
+                    && flat_s(last.1, a) < FLAT_BETWEEN_CORNERS_S =>
+            {
+                last.1 = b
+            }
             _ => merged.push((a, b)),
         }
     }
@@ -345,22 +360,25 @@ pub fn extract_brake_zones(
         let (ta, tb) = merged[merged.len() - 1];
         let (ha, hb) = merged[0];
         let gap = (1.0 - samples[tb].dist).max(0.0) + samples[ha].dist.max(0.0);
-        if gap < min_gap_pct {
+        if gap < min_gap_pct && flat_s(tb, n - 1) + flat_s(0, ha) < FLAT_BETWEEN_CORNERS_S {
             merged.pop();
             merged[0] = (ta, hb);
             merged.rotate_left(1);
         }
     }
 
+    let starts: Vec<f64> = merged.iter().map(|&(a, _)| samples[a].dist).collect();
     merged
         .into_iter()
         .enumerate()
         .map(|(k, (a, b))| {
             let wraps = b < a;
             // Look slightly past release (+5.5% lap) to capture apex gear & min speed,
-            // continuing across S/F when the window runs past the line.
+            // continuing across S/F when the window runs past the line. The next braking is
+            // for another corner.
             let end_unwrapped = samples[b].dist + if wraps { 1.0 } else { 0.0 };
-            let window = circular_window(samples, a, end_unwrapped + 0.055);
+            let to_next = (starts[(k + 1) % starts.len()] - samples[b].dist).rem_euclid(1.0);
+            let window = circular_window(samples, a, end_unwrapped + to_next.min(0.055));
             let braking: Vec<&Sample> = if wraps {
                 samples[a..].iter().chain(&samples[..=b]).collect()
             } else {
@@ -1724,6 +1742,20 @@ mod tests {
         let mut braking = mk(&[0.8, 0.2, 0.0, 0.0, 0.5, 1.0]);
         braking[2].brake = 0.8;
         assert_eq!(count(&braking), 0, "lift before braking is not a pump");
+    }
+
+    #[test]
+    fn corners_close_together_each_keep_their_braking_point() {
+        let mut lap = synthetic_lap(5000.0, &[(0.5, 0.7, 0.005), (0.53, 0.6, 0.005)], 1.0);
+        for s in &mut lap {
+            s.throttle = if s.brake > 0.0 { 0.0 } else { 1.0 };
+        }
+        assert_eq!(extract_brake_zones(&lap, 12.0, 0.035).len(), 2);
+        // Off the throttle in between, it is one corner.
+        for s in lap.iter_mut().filter(|s| (0.5..0.54).contains(&s.dist)) {
+            s.throttle = 0.0;
+        }
+        assert_eq!(extract_brake_zones(&lap, 12.0, 0.035).len(), 1);
     }
 
     #[test]

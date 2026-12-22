@@ -11,6 +11,13 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.19.5
+
+- **No more silent corners.** Two braking points less than 3.5% of a lap apart counted as one, and the second got no beep, even after seconds flat out. They now count as one only when the reference stays off full throttle in between.
+- **No dry braking points in the rain.** When iRacing declares the track wet, the coach puts the Garage 61 lap it found aside and follows your best wet lap. A lap you picked yourself stays.
+- **A lap from another track is refused.** **Lap file…** compares the length of the lap with the track. A reference CSV from the settings is skipped on tracks it does not fit.
+- **The coach keeps going, and stops when it should.** A failed attempt to keep the overlay on top no longer ends the beeps. After an iRacing crash the overlay no longer stays frozen. A coach whose main window was killed stops too, so it cannot beep along with the next one.
+
 ## What's new in 0.19.4
 
 - **Pick the lap for the beeps while you're in the car.** As soon as you're in a car on a track, a bar under the top bar shows the car, the track and the lap the beeps follow. **Pick a Garage 61 lap** opens that car and track on Garage 61; the CSV you download is used right away. **Lap file…** takes a CSV you already have. **Back to automatic** undoes it.

@@ -319,8 +319,11 @@ impl Supervisor {
     fn spawn_coach(&self) -> std::io::Result<Child> {
         let log = File::create(self.log_path())?;
         let mut cmd = Command::new(&self.exe);
-        cmd.arg("--live").arg("--config").arg(&self.config);
+        cmd.args(["--live", "--with-window", "--config"])
+            .arg(&self.config);
         prepare(&mut cmd, &self.exe);
+        // Closes when this process ends, however it ends, and the coach stops with it.
+        cmd.stdin(Stdio::piped());
         cmd.stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log));
         cmd.spawn()
