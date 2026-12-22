@@ -11,6 +11,10 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.22.0
+
+- **Your best lap is saved while you follow another one.** Until now only laps driven without a picked or Garage 61 lap could become your best lap. Now every faster clean lap is saved, so after **Back to automatic** the coach can beep from it at once, unless your settings name a reference CSV or Garage 61 has a lap for that car and track.
+
 ## What's new in 0.21.0
 
 - **Quiet when nobody races.** Under a full-course yellow, on the pace lap and on the cool-down lap the coach does not beep, talk or compare. Those laps never become your best lap. It starts again at the green, and the delta returns at the next start/finish. A local yellow changes nothing.

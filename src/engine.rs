@@ -636,18 +636,18 @@ impl CoachEngine {
     }
 
     /// With no other reference for this car and track, the driver's best lap so far becomes it.
-    /// It is saved for the next time this car is driven here.
+    /// It is saved for the next time this car is driven here, also while another lap is followed.
     fn learn_own_lap(&mut self, lap_time_s: f64, incidents: i32) {
-        let wanted = match self.own_best_s {
-            Some(best) => lap_time_s < best,
-            None => self.reference.is_none(),
-        };
-        if !wanted
-            || !self.lap_from_line
+        if !self.lap_from_line
             || !self.lap_warm
             || !self.lap_complete()
             || incidents > self.lap_incidents
+            || self.own_best_s.is_some_and(|best| lap_time_s >= best)
         {
+            return;
+        }
+        if self.own_best_s.is_none() && self.reference.is_some() {
+            self.save_if_best();
             return;
         }
         let samples = std::mem::take(&mut self.lap_buf);
@@ -682,6 +682,29 @@ impl CoachEngine {
             }
             Err(e) => eprintln!("[REF] own lap not usable: {e:#}"),
         }
+    }
+
+    /// Save the lap just driven unless the one saved earlier is as fast.
+    fn save_if_best(&mut self) {
+        let Some(path) = self.own_lap_path() else {
+            return;
+        };
+        let samples = std::mem::take(&mut self.lap_buf);
+        let (cfg, track_m) = (self.cfg.clone(), self.session_track_m);
+        // Off this thread: reading the saved lap must not delay beeps.
+        let _ = std::thread::Builder::new().spawn(move || {
+            let lap = match Reference::from_samples(samples, track_m, &cfg, "", None) {
+                Ok(lap) => lap,
+                Err(e) => return eprintln!("[REF] own lap not usable: {e:#}"),
+            };
+            let saved = Reference::load(&path, track_m, &cfg, None);
+            if saved.is_ok_and(|s| s.lookup.lap_time_s <= lap.lookup.lap_time_s) {
+                return;
+            }
+            if let Err(e) = write_atomic(&path, lap_csv(&lap.samples).as_bytes()) {
+                eprintln!("[REF] could not save your best lap: {e:#}");
+            }
+        });
     }
 
     fn saved_turns(&self) -> Option<Vec<Corner>> {
@@ -835,6 +858,8 @@ impl CoachEngine {
         }
         if s.wet != self.wet {
             self.wet = s.wet;
+            // Half dry and half wet: no best lap for either.
+            self.lap_valid = false;
             let found = self.reference.as_ref().is_some_and(|r| r.automatic);
             if found {
                 self.dry_reference = self.reference.take();
@@ -847,7 +872,6 @@ impl CoachEngine {
                 self.use_found_lap(r);
             }
             if self.reference.is_none() {
-                self.lap_valid = false;
                 self.load_own_lap();
             }
         }
@@ -1865,6 +1889,61 @@ mod tests {
         frame.wet = true;
         next.tick(&frame);
         assert!(next.reference().is_some());
+    }
+
+    #[test]
+    fn own_best_lap_is_saved_while_another_lap_is_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let lap = |slow| synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], slow);
+        let (mut e, _) = engine_with(&lap(1.3), false);
+        e.cfg.cache_dir = dir.path().to_string_lossy().into_owned();
+        e.combo = Some((1, 2));
+        let lap_time = |slow| lap(slow).last().unwrap().elapsed_s;
+        // Written after the lap itself.
+        let wait_for = |wet, slow| {
+            let path = own_lap_path(dir.path(), (1, 2), wet);
+            let deadline = Instant::now() + Duration::from_secs(10);
+            loop {
+                let saved = Reference::load(&path, Some(3000.0), &Config::default(), None);
+                let saved = saved.map(|r| r.lookup.lap_time_s).ok();
+                if saved.is_some_and(|s| (s - lap_time(slow)).abs() < 0.05) {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "{saved:?}, not lap {slow}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let (mut t, mut incidents) = (0.0, 0);
+        // Each lap is judged when the next one starts.
+        let mut drive = |slow: f64, wet_from: f64, spun: bool| {
+            let l = lap(slow);
+            for (i, s) in l.iter().enumerate() {
+                incidents += i32::from(spun && i == l.len() / 2);
+                let mut frame = live(s, t + s.elapsed_s);
+                frame.wet = s.dist >= wet_from;
+                frame.incidents = incidents;
+                e.tick(&frame);
+            }
+            t += l.last().unwrap().elapsed_s + 1.0 / 60.0;
+        };
+        let dry = 2.0;
+        drive(0.7, dry, false); // cold tyres
+        drive(1.0, dry, false);
+        drive(0.9, dry, false);
+        wait_for(false, 1.0);
+        drive(0.8, dry, true);
+        wait_for(false, 0.9);
+        drive(1.1, dry, false);
+        drive(0.7, 0.5, false); // half dry, half wet
+        drive(1.2, 0.0, false);
+        drive(1.2, 0.0, false);
+        wait_for(true, 1.2);
+        wait_for(false, 0.9);
+
+        assert_eq!(e.reference().unwrap().source, "test");
+        e.set_reference(None);
+        e.load_own_lap();
+        assert!(e.own_best_s.is_some());
     }
 
     fn next_reference(lap: &[Sample]) -> Reference {
