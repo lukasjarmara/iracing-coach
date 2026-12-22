@@ -268,7 +268,7 @@ impl StintDebriefApp {
         let watcher = IbtFolderWatcher::default_iracing_telemetry_dir()
             .and_then(|dir| IbtFolderWatcher::start(dir, ctx.clone()).ok());
 
-        let app = Self {
+        let mut app = Self {
             session: None,
             loading: false,
             error: None,
@@ -460,11 +460,13 @@ impl StintDebriefApp {
     }
 
     /// Lists the recordings of the folder again.
-    fn refresh_recent(&self, ctx: &egui::Context) {
+    fn refresh_recent(&mut self, ctx: &egui::Context) {
         let dir = match &self.watcher {
             Some(w) => Some(w.watch_dir.clone()),
             None => IbtFolderWatcher::default_iracing_telemetry_dir(),
         };
+        // A list of its own: an earlier, slower search must not overwrite this one.
+        self.recent = Arc::new(Mutex::new(self.recent()));
         let (recent, ctx) = (self.recent.clone(), ctx.clone());
         thread::spawn(move || {
             let found = dir.map_or_else(Vec::new, |d| recent_recordings(&d, RECENT_RECORDINGS));
