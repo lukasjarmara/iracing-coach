@@ -11,6 +11,14 @@ An ultra-lightweight Windows **iRacing career pace coach** in a single native `.
 
 Telemetry and beeps run at 60 Hz on their own thread, separate from the UI, so overlay rendering can never delay a cue. While driving the app typically uses under 1% CPU and about 30 MB of RAM.
 
+## What's new in 0.21.0
+
+- **Quiet when nobody races.** Under a full-course yellow, on the pace lap and on the cool-down lap the coach does not beep, talk or compare. Those laps never become your best lap. It starts again at the green, and the delta returns at the next start/finish. A local yellow changes nothing.
+- **No advice after a spin.** A lap with an incident gets no radio call.
+- **Corner losses include the straight after the corner.** A slow exit costs most of its time there. On ten road courses this changed which corner cost the most in 21 of 54 laps. **Entry**, **Exit** and **Straight after** now add up to the figure beside the corner.
+- **Your latest recordings, one click away.** The start screen and the arrow next to **Choose another lap** list the last five in iRacing's telemetry folder that have a full lap.
+- **One odd lap no longer spoils "Your laps vary".** The minimum speed there is now the usual spread, like braking, not the gap between your slowest and fastest.
+
 ## What's new in 0.20.0
 
 - **The debrief opens against the lap you practiced with.** When you picked a lap for the beeps, the recording opens with that lap as A and your fastest clean lap as B, under the driver's name when it is a Garage 61 file. A lap picked after the recording is not used, and lap A can be changed as before.

@@ -240,6 +240,7 @@ pub struct CornerSegment {
     pub apex_pct: f64,
     pub start_meters: f64,
     pub end_meters: f64,
+    /// This and the times and losses below run from the corner's start to the next corner.
     pub best_time_sec: f64,
     /// The fastest lap through here, when that isn't the reference lap.
     pub faster_lap: Option<i32>,

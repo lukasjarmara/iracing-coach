@@ -2,10 +2,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+
+use crate::debrief::ibt::parser::track_and_car;
 
 /// Passive OS-level directory watcher for iRacing `.ibt` files.
 /// Uses 0% CPU while driving and emits a path only once file size stabilizes.
@@ -110,6 +112,48 @@ impl IbtFolderWatcher {
             .into_iter()
             .find(|dir| dir.is_dir())
     }
+}
+
+/// A recording in the telemetry folder.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recording {
+    pub path: PathBuf,
+    pub track: String,
+    pub car: String,
+    pub at: SystemTime,
+}
+
+/// The newest `count` recordings with a full lap under `dir`, the latest first.
+pub fn recent_recordings(dir: &Path, count: usize) -> Vec<Recording> {
+    let mut files = Vec::new();
+    let mut dirs = vec![dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            match entry.metadata() {
+                Ok(m) if m.is_dir() => dirs.push(path),
+                Ok(m)
+                    if path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("ibt")) =>
+                {
+                    files.extend(m.modified().map(|at| (at, path)));
+                }
+                _ => {}
+            }
+        }
+    }
+    files.sort_by(|a, b| b.cmp(a));
+    let read = |(at, path): (SystemTime, PathBuf)| {
+        let (track, car) = track_and_car(&path)?;
+        Some(Recording {
+            path,
+            track,
+            car,
+            at,
+        })
+    };
+    files.into_iter().filter_map(read).take(count).collect()
 }
 
 /// True while iRacing (or another writer) still holds the `.ibt` open for writing.
@@ -375,6 +419,35 @@ mod tests {
         assert_eq!(dirs("FirefoxURL-308046B0AF4A39CB"), [Path::new(r"G:\Laps")]);
         assert_eq!(dirs("MSEdgeHTM"), [Path::new("Downloads")]);
         assert_eq!(dirs("OperaStable"), [Path::new("Downloads")]);
+    }
+
+    #[test]
+    fn lists_the_latest_recordings_that_have_a_full_lap() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str, laps: i32, age_h: u64| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let mut bytes = crate::debrief::ibt::sample::generate_sample_ibt_bytes(2);
+            bytes[136..140].copy_from_slice(&laps.to_le_bytes());
+            std::fs::write(&path, bytes).unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            let at = SystemTime::now() - Duration::from_secs(age_h * 3600);
+            file.set_modified(at).unwrap();
+            path
+        };
+        let old = write("old.ibt", 9, 50);
+        let new = write("race/new.IBT", 2, 1);
+        write("oldest.ibt", 9, 90);
+        write("out_lap.ibt", 1, 0);
+        std::fs::write(dir.path().join("broken.ibt"), "x").unwrap();
+        std::fs::write(dir.path().join("lap.csv"), "x").unwrap();
+
+        let found = recent_recordings(dir.path(), 2);
+        assert_eq!(
+            found.iter().map(|r| &r.path).collect::<Vec<_>>(),
+            [&new, &old]
+        );
+        assert!(!found[0].track.is_empty() && !found[0].car.is_empty());
     }
 
     #[test]

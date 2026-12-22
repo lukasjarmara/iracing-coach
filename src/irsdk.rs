@@ -345,7 +345,15 @@ pub struct LiveSample {
     pub incidents: i32,
     /// iRacing declared the track wet (rain tires allowed).
     pub wet: bool,
+    /// Nobody races: full-course yellow, pace lap or cool-down.
+    pub neutralized: bool,
 }
+
+/// `SessionFlags`: caution | cautionWaving. A local yellow has other bits.
+const FULL_COURSE_YELLOW: i32 = 0xC000;
+/// `SessionState`: warm-up, parade laps and cool-down. The checkered state (5) is not here: it
+/// starts with the leader's finish, while the driver may still be on their last lap.
+const NOT_RACING: [i32; 3] = [2, 3, 6];
 
 impl LiveSample {
     pub fn from_buffer(vars: &VarMap, buf: &[u8]) -> Self {
@@ -365,6 +373,12 @@ impl LiveSample {
             abs_active: vars.bool(buf, "BrakeABSactive").unwrap_or(false),
             incidents: vars.i32(buf, "PlayerCarMyIncidentCount").unwrap_or(0),
             wet: vars.bool(buf, "WeatherDeclaredWet").unwrap_or(false),
+            neutralized: vars
+                .i32(buf, "SessionFlags")
+                .is_some_and(|f| f & FULL_COURSE_YELLOW != 0)
+                || vars
+                    .i32(buf, "SessionState")
+                    .is_some_and(|s| NOT_RACING.contains(&s)),
         }
     }
 }

@@ -794,6 +794,14 @@ impl CoachEngine {
         self.pending_radio = None;
     }
 
+    /// This lap no longer counts, up to the next start/finish.
+    fn drop_lap(&mut self) {
+        self.new_lap_seq();
+        self.lap_valid = false;
+        self.lap_start = None;
+        self.lap_buf.clear();
+    }
+
     fn reset_lap_tracking(&mut self) {
         if self.last_pct.is_some() || self.lap_start.is_some() {
             self.new_lap_seq();
@@ -858,7 +866,7 @@ impl CoachEngine {
             return None;
         }
         if self.last_time == Some(s.session_time) && self.last_pct == Some(pct) {
-            self.lap_valid &= !s.on_pit_road;
+            self.lap_valid &= !(s.on_pit_road || s.neutralized);
             return None;
         }
 
@@ -870,13 +878,15 @@ impl CoachEngine {
         // 1) Beeps first: nothing below can delay a cue.
         let mut cue = None;
         if let Some(sch) = &mut self.scheduler {
-            if jumped {
+            if jumped || s.neutralized {
                 sch.reset();
             }
-            if let Some(ev) = sch.update(pct, s.speed, s.session_time) {
-                if !s.on_pit_road {
-                    self.player.play(ev.tone);
-                    cue = Some(ev);
+            if !s.neutralized {
+                if let Some(ev) = sch.update(pct, s.speed, s.session_time) {
+                    if !s.on_pit_road {
+                        self.player.play(ev.tone);
+                        cue = Some(ev);
+                    }
                 }
             }
         }
@@ -927,22 +937,21 @@ impl CoachEngine {
                 self.wraps += 1;
                 self.start_lap(crossing);
                 self.lap_from_line = true;
-                if let Some(cmp) = cmp {
+                // After a spin or an off the biggest loss says nothing about the driving.
+                if let Some(cmp) = cmp.filter(|_| s.incidents <= self.lap_incidents) {
                     self.dispatch_radio(cmp);
                 }
             }
-            _ if jumped => {
-                // This lap no longer counts.
-                self.new_lap_seq();
-                self.lap_valid = false;
-                self.lap_start = None;
-                self.lap_buf.clear();
-            }
+            _ if jumped => self.drop_lap(),
             // Not from a standstill: the time since the line is unknown there.
             None if pct < 0.02 && s.speed > 5.0 => {
                 self.start_lap(s.session_time - f64::from(pct) * len / f64::from(s.speed))
             }
             _ => {}
+        }
+        if s.neutralized {
+            // Slow on purpose. The next lap from the line counts again.
+            self.drop_lap();
         }
         if self.lap_buf.is_empty() {
             self.lap_incidents = s.incidents;
@@ -1024,6 +1033,7 @@ impl CoachEngine {
         let next_cue = self
             .scheduler
             .as_ref()
+            .filter(|_| !s.neutralized)
             .and_then(|sch| sch.next_cue(pct))
             .map(|nc| NextCueHud {
                 turn: nc.cue.turn,
@@ -1343,6 +1353,7 @@ pub fn run_replay(
                 abs_active: s.abs_active.unwrap_or(false),
                 incidents: 0,
                 wet: false,
+                neutralized: false,
             });
         }
         if !loop_forever {
@@ -1624,6 +1635,86 @@ mod tests {
             e.tick(&live(s, 3.0 * lap_s + s.elapsed_s));
         }
         assert!(e.reference().is_some(), "the next lap");
+    }
+
+    /// Laps of 1.0 at racing speed; the frames for which `yellow` holds are neutralized.
+    fn drive_laps(
+        e: &mut CoachEngine,
+        lap: &[Sample],
+        laps: usize,
+        yellow: impl Fn(f64) -> bool,
+        mut each: impl FnMut(&CoachEngine, f64, bool),
+    ) {
+        let lap_s = lap.last().unwrap().elapsed_s + 1.0 / 60.0;
+        for n in 0..laps {
+            for s in lap {
+                let at = n as f64 + s.dist;
+                let mut frame = live(s, n as f64 * lap_s + s.elapsed_s);
+                frame.neutralized = yellow(at);
+                let beeped = e.tick(&frame).is_some();
+                each(e, at, beeped);
+            }
+        }
+    }
+
+    #[test]
+    fn the_coach_is_quiet_under_a_full_course_yellow() {
+        let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02), (0.7, 0.9, 0.02)], 1.0);
+        let (mut e, state) = engine_with(&lap, true);
+        let mut beeps = Vec::new();
+        // Yellow from the middle of lap 1 to the middle of lap 2.
+        let yellow = |at| (1.5..2.5).contains(&at);
+        drive_laps(&mut e, &lap, 5, yellow, |e, at, beeped| {
+            if beeped {
+                beeps.push(at);
+            }
+            let hud = lock(&state);
+            assert_eq!(hud.next_cue.is_none(), yellow(at), "{at}");
+            // The lap that ended under yellow has no delta, the next full one does.
+            assert_eq!(hud.delta_s.is_none(), (1.5..3.0).contains(&at), "{at}");
+            assert_eq!(e.lap_valid, !(1.5..3.0).contains(&at), "{at}");
+        });
+        let on = |from: f64, to: f64| beeps.iter().filter(|b| (from..to).contains(*b)).count();
+        assert_eq!(on(0.0, 1.0), 6);
+        assert_eq!(on(1.0, 2.0), 3, "only the corner before the yellow");
+        assert_eq!(on(2.0, 3.0), 3, "only the corner after the green");
+        assert_eq!(on(3.0, 4.0), 6);
+    }
+
+    #[test]
+    fn a_pace_lap_is_not_the_reference() {
+        let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
+        let (mut e, _) = engine_with(&lap, false);
+        e.set_reference(None);
+        // Green just before the third lap.
+        drive_laps(
+            &mut e,
+            &lap,
+            4,
+            |at| at < 1.98,
+            |e, at, _| {
+                assert_eq!(e.reference().is_some(), at >= 3.0, "{at}");
+            },
+        );
+    }
+
+    #[test]
+    fn no_radio_call_after_a_lap_with_an_incident() {
+        let reference = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
+        let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 0.9);
+        let lap_s = lap.last().unwrap().elapsed_s + 1.0 / 60.0;
+        for spun in [false, true] {
+            let (mut e, state) = engine_with(&reference, true);
+            for n in 0..2 {
+                for s in lap.iter().take(if n == 0 { lap.len() } else { 5 }) {
+                    let mut frame = live(s, f64::from(n) * lap_s + s.elapsed_s);
+                    frame.incidents = i32::from(spun && (n == 1 || s.dist > 0.4));
+                    e.tick(&frame);
+                }
+            }
+            assert_eq!(lock(&state).radio.is_none(), spun);
+            assert!(e.last_comparison.is_some(), "the lap time still counts");
+        }
     }
 
     #[test]

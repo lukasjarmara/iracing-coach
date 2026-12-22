@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::SystemTime;
 
 use eframe::egui::{self, Color32, CornerRadius, FontId, RichText, Stroke, Vec2};
 
@@ -23,7 +25,7 @@ use crate::debrief::ibt::types::{
 };
 use crate::debrief::ibt::{format_bytes, format_delta, format_lap_time};
 use crate::debrief::overlay_lap;
-use crate::debrief::watcher::{IbtFolderWatcher, NewDownloads};
+use crate::debrief::watcher::{recent_recordings, IbtFolderWatcher, NewDownloads, Recording};
 use crate::engine::{load_turns, save_turns};
 use crate::theme::{self, *};
 
@@ -183,6 +185,8 @@ pub struct StintDebriefApp {
     error: Option<String>,
     pending_rx: Option<Receiver<LoadResult>>,
     watcher: Option<IbtFolderWatcher>,
+    /// The latest recordings, the newest first.
+    recent: Arc<Mutex<Vec<Recording>>>,
 
     ref_lap: Option<i32>,  // Lap A
     comp_lap: Option<i32>, // Lap B
@@ -264,12 +268,13 @@ impl StintDebriefApp {
         let watcher = IbtFolderWatcher::default_iracing_telemetry_dir()
             .and_then(|dir| IbtFolderWatcher::start(dir, ctx.clone()).ok());
 
-        Self {
+        let app = Self {
             session: None,
             loading: false,
             error: None,
             pending_rx: None,
             watcher,
+            recent: Arc::default(),
             ref_lap: None,
             comp_lap: None,
             cached_segments: Vec::new(),
@@ -307,7 +312,9 @@ impl StintDebriefApp {
             overlay_csv: None,
             overlay_error: None,
             overlay_changed: false,
-        }
+        };
+        app.refresh_recent(ctx);
+        app
     }
 
     #[cfg(test)]
@@ -450,6 +457,35 @@ impl StintDebriefApp {
                 c.difference(ui, "p_line", title, 1, "m", 1.0, &off);
             }
         }
+    }
+
+    /// Lists the recordings of the folder again.
+    fn refresh_recent(&self, ctx: &egui::Context) {
+        let dir = match &self.watcher {
+            Some(w) => Some(w.watch_dir.clone()),
+            None => IbtFolderWatcher::default_iracing_telemetry_dir(),
+        };
+        let Some(dir) = dir else {
+            return;
+        };
+        let (recent, ctx) = (self.recent.clone(), ctx.clone());
+        thread::spawn(move || {
+            let found = recent_recordings(&dir, RECENT_RECORDINGS);
+            *recent.lock().unwrap_or_else(|e| e.into_inner()) = found;
+            ctx.request_repaint();
+        });
+    }
+
+    fn recent(&self) -> Vec<Recording> {
+        self.recent
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn open_recording(&mut self, path: PathBuf, ctx: &egui::Context) {
+        self.opening_from_g61 = Some(false);
+        self.spawn_load_file(path, ctx.clone());
     }
 
     fn spawn_load_file(&mut self, path: PathBuf, ctx: egui::Context) {
@@ -1013,6 +1049,7 @@ impl StintDebriefApp {
         if !self.loading && !self.g61_open {
             if let Some(ref watcher) = self.watcher {
                 if let Some(path) = watcher.try_recv_ready() {
+                    self.refresh_recent(ctx);
                     self.spawn_load_file(path, ctx.clone());
                 }
             }
@@ -1229,15 +1266,17 @@ impl StintDebriefApp {
             .add_filter("Telemetry (.ibt, Garage 61 .csv)", &["ibt", "csv"])
             .pick_file()
         {
-            self.opening_from_g61 = Some(false);
-            self.spawn_load_file(path, ctx.clone());
+            self.open_recording(path, ctx);
         }
     }
 
     fn pick_watch_folder(&mut self, ctx: &egui::Context) {
         if let Some(dir) = rfd::FileDialog::new().pick_folder() {
             match IbtFolderWatcher::start(dir, ctx.clone()) {
-                Ok(w) => self.watcher = Some(w),
+                Ok(w) => {
+                    self.watcher = Some(w);
+                    self.refresh_recent(ctx);
+                }
                 Err(e) => self.error = Some(e),
             }
         }
@@ -1277,6 +1316,22 @@ impl StintDebriefApp {
 
     fn open_menu(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let open = self.session.as_ref().map(|s| s.file_name.as_str());
+        let mut recent = self.recent();
+        // Long names widen the menu.
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+        recent.retain(|r| r.path.file_name().and_then(|n| n.to_str()) != open);
+        for r in &recent {
+            let button = egui::Button::new(combo_text(&r.track, &r.car)).shortcut_text(ago(r.at));
+            let row = ui.add(button).on_hover_text(r.path.display().to_string());
+            if row.clicked() {
+                ui.close_menu();
+                self.open_recording(r.path.clone(), &ctx);
+            }
+        }
+        if !recent.is_empty() {
+            ui.separator();
+        }
         if ui.button("Garage 61 laps").clicked() {
             ui.close_menu();
             self.open_g61(&ctx);
@@ -1371,6 +1426,29 @@ impl StintDebriefApp {
             }
             ui.label(RichText::new("Open a recording").size(24.0).strong());
             ui.add_space(14.0);
+            let recent = self.recent();
+            if !recent.is_empty() {
+                panel(ui, Vec2::new(636.0, 0.0), |ui| {
+                    for r in recent {
+                        let cells = [
+                            Cell::text(6.0, &r.track),
+                            Cell::text(300.0, &r.car),
+                            Cell {
+                                color: INK_MUTED,
+                                ..Cell::text(ui.available_width() - 6.0, &ago(r.at)).right()
+                            },
+                        ];
+                        let name = format!("{} {}", r.track, r.car);
+                        if table_row(ui, Some((&name, false)), &cells)
+                            .on_hover_text(r.path.display().to_string())
+                            .clicked()
+                        {
+                            self.open_recording(r.path, ctx);
+                        }
+                    }
+                });
+                ui.add_space(16.0);
+            }
             let size = Vec2::new(220.0, 36.0);
             let from_g61 = self.open_from_g61;
             let name = |g61| {
@@ -2115,8 +2193,7 @@ impl StintDebriefApp {
             .iter()
             .map(|seg| {
                 let lost = b.map_or(0.0, |b| {
-                    let c = compare_corner(a, b, &self.cached_segments, seg, track_len);
-                    c.entry_sec + c.exit_sec
+                    compare_corner(a, b, &self.cached_segments, seg, track_len).total_sec()
                 });
                 (seg.clone(), lost)
             })
@@ -2152,7 +2229,7 @@ impl StintDebriefApp {
             table_row(ui, None, &[])
         };
         let head = head.rect;
-        let median = format!("Time lost to lap A in a typical {laps} lap");
+        let median = format!("Time lost to lap A up to the next corner, in a typical {laps} lap");
         for (mode, name, from, to, hint) in [
             (SortMode::TrackOrder, "Turn", 0.0, 60.0, "In track order"),
             (SortMode::Median, "Median vs A", 70.0, cols[0], &median),
@@ -2161,7 +2238,7 @@ impl StintDebriefApp {
                 "Lap B",
                 lap_b.0,
                 lap_b.1,
-                "Time lap B loses to lap A",
+                "Time lap B loses to lap A up to the next corner",
             ),
         ] {
             if mode == SortMode::LapB && b.is_none() || mode == SortMode::Median && !typical {
@@ -2277,8 +2354,7 @@ impl StintDebriefApp {
             return;
         };
         let c = compare_corner(a, b, &self.cached_segments, seg, track_len);
-        // The straight stays out, as it does in the table of losses.
-        let total = c.entry_sec + c.exit_sec;
+        let total = c.total_sec();
         ui.horizontal(|ui| {
             ui.label(RichText::new(&seg.label).size(19.0).strong());
             let text = match total {
@@ -2331,7 +2407,7 @@ impl StintDebriefApp {
                         .map(|m| format!("braking ±{m:.0} m")),
                     // 0 when fewer than two laps count.
                     (seg.apex_speed_spread_kph > 0.0)
-                        .then(|| format!("min speed range {:.0} km/h", seg.apex_speed_spread_kph)),
+                        .then(|| format!("min speed ±{:.0} km/h", seg.apex_speed_spread_kph)),
                 ]
                 .into_iter()
                 .flatten()
@@ -2535,6 +2611,8 @@ fn compared_laps(analysis: &DebriefAnalysis) -> &'static str {
 }
 
 const GAP: f32 = 10.0;
+/// How many of the latest recordings are offered.
+const RECENT_RECORDINGS: usize = 5;
 const ROW_H: f32 = 21.0;
 /// From this width on, the open corner sits next to the corner table.
 const SIDE_BY_SIDE: f32 = 960.0;
@@ -2688,8 +2766,23 @@ fn table_row(ui: &mut egui::Ui, pick: Option<(&str, bool)>, cells: &[Cell]) -> e
 /// The track and car of a Garage 61 lap.
 fn g61_combo_text(lap: &G61LapSummary) -> egui::text::LayoutJob {
     let track = format!("{} {}", lap.track_name, lap.track_variant);
+    combo_text(track.trim(), &lap.car_name)
+}
+
+/// How long ago, `3 h ago`.
+fn ago(at: SystemTime) -> String {
+    let minutes = at.elapsed().unwrap_or_default().as_secs() / 60;
+    match minutes {
+        0..60 => format!("{minutes} min ago"),
+        60..1440 => format!("{} h ago", minutes / 60),
+        1440..2880 => "1 day ago".to_string(),
+        _ => format!("{} days ago", minutes / 1440),
+    }
+}
+
+fn combo_text(track: &str, car: &str) -> egui::text::LayoutJob {
     let mut text = egui::text::LayoutJob::default();
-    for (part, color) in [(track.trim(), INK_COLOR), (&lap.car_name, INK_MUTED)] {
+    for (part, color) in [(track, INK_COLOR), (car, INK_MUTED)] {
         let font = egui::TextFormat::simple(FontId::proportional(14.0), color);
         text.append(part, if text.is_empty() { 0.0 } else { 10.0 }, font);
     }

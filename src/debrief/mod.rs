@@ -129,7 +129,7 @@ pub fn print_cli_debrief(args: &[String]) -> Result<(), String> {
     println!();
     println!(
         "{:<6} {:<13} {:>9} {:>9} {:>12} {:>10} {:>10}",
-        "Corner", "Distance", "Median loss", "Max loss", "Recurrence", "Brake ±m", "Apex km/h"
+        "Corner", "Distance", "Median loss", "Max loss", "Recurrence", "Brake ±m", "Apex ±km/h"
     );
     let mut segs = d.segments.clone();
     segs.sort_by(|a, b| b.median_loss_sec.total_cmp(&a.median_loss_sec));

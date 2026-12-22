@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use memmap2::Mmap;
@@ -143,6 +144,28 @@ fn parse_track_length_meters(raw: Option<String>) -> f64 {
     } else {
         5000.0
     }
+}
+
+/// The track and car of an `.ibt` file, from its header alone. `None` without a full lap.
+pub fn track_and_car(path: &Path) -> Option<(String, String)> {
+    let mut file = File::open(path).ok()?;
+    let mut head = [0u8; HEADER_SIZE + DISK_SUBHEADER_SIZE];
+    file.read_exact(&mut head).ok()?;
+    // One is the lap out of the pits. iRacing fills this in when the recording ends.
+    if read_i32_le(&head, 136) < 2 {
+        return None;
+    }
+    let len = usize::try_from(read_i32_le(&head, 16)).ok()?;
+    let offset = u64::try_from(read_i32_le(&head, 20)).ok()?;
+    if len > 16 << 20 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut yaml = vec![0u8; len];
+    file.read_exact(&mut yaml).ok()?;
+    let info = crate::irsdk::SessionInfo::parse(&crate::irsdk::decode_session_yaml(&yaml));
+    let known = !info.track_display_name.is_empty() && !info.car_screen_name.is_empty();
+    known.then_some((info.track_display_name, info.car_screen_name))
 }
 
 /// Memory-maps an `.ibt` file directly from disk (zero full-file copy into RAM) and parses it.

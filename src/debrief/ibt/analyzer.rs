@@ -879,8 +879,14 @@ pub fn compute_segments_and_envelope(
         .iter()
         .enumerate()
         .map(|(idx, w)| {
-            let ref_time_sec =
-                (ref_lap.elapsed_time[w.end_bin] - ref_lap.elapsed_time[w.start_bin]) as f64;
+            // A slow exit costs most of its time on the straight, so that counts too, up to the
+            // next corner or the finish line.
+            let until = windows
+                .get(idx + 1)
+                .map_or(ref_lap.bins - 1, |n| n.start_bin.max(w.end_bin));
+            let time =
+                |l: &ResampledLap| f64::from(l.elapsed_time[until] - l.elapsed_time[w.start_bin]);
+            let ref_time_sec = time(ref_lap);
 
             let mut clean_times = Vec::new();
             let mut best_other: Option<(i32, f64)> = None;
@@ -891,7 +897,7 @@ pub fn compute_segments_and_envelope(
 
             for &lap_num in &valid_clean {
                 let r = &resampled_laps[&lap_num];
-                let seg_time = (r.elapsed_time[w.end_bin] - r.elapsed_time[w.start_bin]) as f64;
+                let seg_time = time(r);
                 let loss = seg_time - ref_time_sec;
                 clean_times.push(seg_time);
                 if lap_num != ref_lap_number {
@@ -946,12 +952,7 @@ pub fn compute_segments_and_envelope(
                 None
             };
             let apex_speed_spread_kph = if apex_speeds.len() >= 2 {
-                let min_s = apex_speeds.iter().copied().fold(f64::INFINITY, f64::min);
-                let max_s = apex_speeds
-                    .iter()
-                    .copied()
-                    .fold(f64::NEG_INFINITY, f64::max);
-                max_s - min_s
+                robust_spread(&apex_speeds)
             } else {
                 0.0
             };
@@ -1076,6 +1077,13 @@ pub struct CornerCompare {
     pub wider_m: Option<[f64; 3]>,
     /// Seconds with ABS working, A then B, when both laps have the channel.
     pub abs_sec: Option<(f64, f64)>,
+}
+
+impl CornerCompare {
+    /// Everything lost from this corner to the next one.
+    pub fn total_sec(&self) -> f64 {
+        self.entry_sec + self.exit_sec + self.straight_sec
+    }
 }
 
 pub fn compare_corner(
@@ -1762,6 +1770,33 @@ mod tests {
         assert!(off.iter().all(|m| (m + 2.0).abs() < 0.05), "right of A");
         let wider = compare_corner(&a, &b, &an.segments, &an.segments[0], 628.0).wider_m;
         assert!(wider.unwrap().iter().all(|m| (m - 2.0).abs() < 0.05));
+    }
+
+    #[test]
+    fn corners_account_for_the_whole_lap_from_the_first_one() {
+        let p = parse_ibt_bytes(&generate_sample_ibt_bytes(5)).unwrap();
+        let an = super::analyze_ibt(&p);
+        let a = &an.resampled_laps[&an.default_ref_lap.unwrap()];
+        let laps = super::comparable_laps(&an.laps, &an.resampled_laps);
+        let others = laps.iter().filter(|n| **n != a.lap_number);
+        let losses = |seg| {
+            let lap = |n| &an.resampled_laps[n];
+            let lost = |n| compare_corner(a, lap(n), &an.segments, seg, 5000.0).total_sec();
+            others.clone().map(lost).collect::<Vec<f64>>()
+        };
+        let first = (an.segments[0].start_pct * (a.bins - 1) as f64).round() as usize;
+        let mut sums = vec![0.0; others.clone().count()];
+        for seg in &an.segments {
+            let lost = losses(seg);
+            assert!((super::median(&lost) - seg.median_loss_sec).abs() < 1e-4);
+            sums.iter_mut().zip(&lost).for_each(|(s, l)| *s += l);
+        }
+        assert!(sums.len() > 1);
+        for (n, sum) in others.zip(sums) {
+            let b = &an.resampled_laps[n];
+            let from = |l: &super::ResampledLap| l.elapsed_time[l.bins - 1] - l.elapsed_time[first];
+            assert!((f64::from(from(b) - from(a)) - sum).abs() < 1e-3);
+        }
     }
 
     #[test]
