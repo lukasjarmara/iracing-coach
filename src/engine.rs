@@ -12,7 +12,6 @@ use crate::overlay::{lock, NextCueHud, SharedState, TracePoint};
 use crate::telemetry::{
     build_cues, compare_laps, cue_windows, detect_corners, estimate_track_length_m, lap_csv,
     load_g61_csv, validate_reference_coverage, Corner, CornerCue, LapComparison, RefLookup, Sample,
-    DEFAULT_HZ,
 };
 use anyhow::{anyhow, bail, Result};
 use serde::{Deserialize, Serialize};
@@ -60,12 +59,12 @@ pub struct Reference {
 const TRACK_LENGTH_TOLERANCE: f64 = 0.1;
 
 /// False when the lap in `csv` is from a track of another length.
-pub fn fits_track(csv: &Path, track_length_m: Option<f64>) -> bool {
+pub fn fits_track(csv: &Path, hz: f64, track_length_m: Option<f64>) -> bool {
     let Some(track) = track_length_m.filter(|l| *l > 100.0) else {
         return true;
     };
     // An unreadable lap gets its own error where it is loaded.
-    load_g61_csv(csv, DEFAULT_HZ).map_or(true, |lap| {
+    load_g61_csv(csv, hz).map_or(true, |lap| {
         (estimate_track_length_m(&lap) / track - 1.0).abs() <= TRACK_LENGTH_TOLERANCE
     })
 }
@@ -224,7 +223,7 @@ fn resolve_reference_with_client(
         .as_deref()
         .filter(|p| !p.trim().is_empty())
         // One lap for every track: it is only of use on its own.
-        .filter(|p| fits_track(Path::new(p), track_len))
+        .filter(|p| fits_track(Path::new(p), cfg.sample_hz, track_len))
     {
         (PathBuf::from(p), file_name(Path::new(p)))
     } else if let Some((car_id, track_id)) = combo {
@@ -332,6 +331,7 @@ impl ComboTracker {
     /// New session info. Returns true when the combo changed (caller drops the old ref).
     pub fn observe(&mut self, key: (i32, i32), track_len: Option<f64>) -> bool {
         if self.key == Some(key) {
+            self.track_len = self.track_len.or(track_len);
             return false;
         }
         *self = ComboTracker {

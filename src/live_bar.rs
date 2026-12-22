@@ -27,6 +27,7 @@ struct Download {
 pub struct LiveBar {
     cache_dir: Option<PathBuf>,
     token: String,
+    sample_hz: f64,
     live: Option<LiveCombo>,
     read_at: Option<Instant>,
     /// Until the coach rewrites `live.json`, it still names the lap from before a pick.
@@ -40,7 +41,8 @@ pub struct LiveBar {
 }
 
 impl LiveBar {
-    pub fn set_settings(&mut self, cache_dir: PathBuf, token: &str) {
+    pub fn set_settings(&mut self, cache_dir: PathBuf, token: &str, sample_hz: f64) {
+        self.sample_hz = sample_hz;
         self.cache_dir = Some(cache_dir);
         self.token = token.trim().to_string();
         self.read_at = None;
@@ -132,7 +134,7 @@ impl LiveBar {
             |n| n.to_string_lossy().into_owned(),
         );
         let track_length_m = self.live.as_ref().and_then(|l| l.track_length_m);
-        match overlay_lap::choose_csv(dir, combo, track_length_m, csv, &label) {
+        match overlay_lap::choose_csv(dir, combo, track_length_m, self.sample_hz, csv, &label) {
             Ok(()) => self.picked_now(Some(label)),
             Err(e) => self.error = Some(format!("{e:#}")),
         }

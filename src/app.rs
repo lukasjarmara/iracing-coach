@@ -296,7 +296,11 @@ impl MainApp {
 /// Hands the debrief what it shares with the coach.
 fn apply_settings(debrief: &mut StintDebriefApp, live: &mut LiveBar, config: &Path) {
     let cfg = Config::load_file(config).ok().flatten().unwrap_or_default();
-    live.set_settings(cfg.cache_dir_from(config), &cfg.garage61_token);
+    live.set_settings(
+        cfg.cache_dir_from(config),
+        &cfg.garage61_token,
+        cfg.sample_hz,
+    );
     debrief.set_settings_token(&cfg.garage61_token);
     debrief.set_open_from_g61(cfg.open_from_garage61);
     debrief.set_overlay_cache(cfg.cache_dir_from(config));

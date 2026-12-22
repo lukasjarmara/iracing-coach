@@ -39,16 +39,17 @@ pub fn choose(cache_dir: &Path, combo: (i32, i32), lap: &ResampledLap, label: &s
 }
 
 /// Saves the lap in `csv` (a Garage 61 export or a lap saved by the coach) as the overlay
-/// reference for `combo`, on a track of `track_length_m`.
+/// reference for `combo`, on a track of `track_length_m`. `hz` is for a lap without times.
 pub fn choose_csv(
     cache_dir: &Path,
     combo: (i32, i32),
     track_length_m: Option<f64>,
+    hz: f64,
     csv: &Path,
     label: &str,
 ) -> Result<()> {
     ensure!(
-        fits_track(csv, track_length_m),
+        fits_track(csv, hz, track_length_m),
         "{label} is a lap of another track"
     );
     publish(cache_dir, combo, label, |staged| {
