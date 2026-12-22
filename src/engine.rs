@@ -910,7 +910,8 @@ impl CoachEngine {
             }
         }
 
-        // 2) Lap boundaries.
+        // 2) Lap boundaries. A lap that ends neutralized does not count either.
+        self.lap_valid &= !s.neutralized;
         let mut corner_done = None;
         let len = self.track_len();
         match self.last_pct {
@@ -952,6 +953,12 @@ impl CoachEngine {
         if s.neutralized {
             // Slow on purpose. The next lap from the line counts again.
             self.drop_lap();
+            let mut st = lock(&self.state);
+            st.last_lap_delta_s = None;
+            st.corner = None;
+            st.radio = None;
+            self.corner_at = None;
+            self.radio_at = None;
         }
         if self.lap_buf.is_empty() {
             self.lap_incidents = s.incidents;
@@ -1670,6 +1677,13 @@ mod tests {
             }
             let hud = lock(&state);
             assert_eq!(hud.next_cue.is_none(), yellow(at), "{at}");
+            if yellow(at) {
+                assert!(
+                    hud.last_lap_delta_s.is_none() && hud.corner.is_none(),
+                    "{at}"
+                );
+                assert!(hud.radio.is_none(), "{at}");
+            }
             // The lap that ended under yellow has no delta, the next full one does.
             assert_eq!(hud.delta_s.is_none(), (1.5..3.0).contains(&at), "{at}");
             assert_eq!(e.lap_valid, !(1.5..3.0).contains(&at), "{at}");
@@ -1679,6 +1693,15 @@ mod tests {
         assert_eq!(on(1.0, 2.0), 3, "only the corner before the yellow");
         assert_eq!(on(2.0, 3.0), 3, "only the corner after the green");
         assert_eq!(on(3.0, 4.0), 6);
+    }
+
+    #[test]
+    fn a_lap_that_ends_under_yellow_does_not_count() {
+        let lap = synthetic_lap(3000.0, &[(0.3, 0.9, 0.02)], 1.0);
+        let (mut e, _) = engine_with(&lap, false);
+        // The yellow comes out on the frame that crosses the line.
+        drive_laps(&mut e, &lap, 2, |at| at >= 1.0, |_, _, _| {});
+        assert!(e.last_comparison.is_none());
     }
 
     #[test]

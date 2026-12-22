@@ -951,11 +951,7 @@ pub fn compute_segments_and_envelope(
             } else {
                 None
             };
-            let apex_speed_spread_kph = if apex_speeds.len() >= 2 {
-                robust_spread(&apex_speeds)
-            } else {
-                0.0
-            };
+            let apex_speed_spread_kph = robust_spread(&apex_speeds);
             let throttle_pickup_spread_meters = if throttle_pts_m.len() >= 2 {
                 Some(robust_spread(&throttle_pts_m))
             } else {

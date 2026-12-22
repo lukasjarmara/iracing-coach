@@ -465,12 +465,9 @@ impl StintDebriefApp {
             Some(w) => Some(w.watch_dir.clone()),
             None => IbtFolderWatcher::default_iracing_telemetry_dir(),
         };
-        let Some(dir) = dir else {
-            return;
-        };
         let (recent, ctx) = (self.recent.clone(), ctx.clone());
         thread::spawn(move || {
-            let found = recent_recordings(&dir, RECENT_RECORDINGS);
+            let found = dir.map_or_else(Vec::new, |d| recent_recordings(&d, RECENT_RECORDINGS));
             *recent.lock().unwrap_or_else(|e| e.into_inner()) = found;
             ctx.request_repaint();
         });
@@ -1316,11 +1313,9 @@ impl StintDebriefApp {
 
     fn open_menu(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        let open = self.session.as_ref().map(|s| s.file_name.as_str());
-        let mut recent = self.recent();
+        let recent = self.recent();
         // Long names widen the menu.
         ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-        recent.retain(|r| r.path.file_name().and_then(|n| n.to_str()) != open);
         for r in &recent {
             let button = egui::Button::new(combo_text(&r.track, &r.car)).shortcut_text(ago(r.at));
             let row = ui.add(button).on_hover_text(r.path.display().to_string());
@@ -1354,6 +1349,7 @@ impl StintDebriefApp {
             {
                 ui.close_menu();
                 self.watcher = None;
+                self.refresh_recent(&ctx);
             }
         } else if ui.button("Open new recordings from a folder…").clicked() {
             ui.close_menu();
@@ -1485,6 +1481,7 @@ impl StintDebriefApp {
                 ui.label(RichText::new(text).color(INK_MUTED));
                 if ui.link("Stop opening new recordings").clicked() {
                     self.watcher = None;
+                    self.refresh_recent(ctx);
                 }
             } else {
                 ui.label(RichText::new(drop).color(INK_MUTED));
